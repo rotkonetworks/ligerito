@@ -5,6 +5,7 @@ members = [
     "ligerito-binary-fields",
     "ligerito-merkle",
     "ligerito-reed-solomon",
+    "ligerito-veil",
 ]
 
 [workspace.package]

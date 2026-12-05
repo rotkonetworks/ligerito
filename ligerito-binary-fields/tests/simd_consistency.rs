@@ -1,6 +1,6 @@
 //! SIMD paths must agree with plain shift-and-add reference arithmetic.
-//! Run with `RUSTFLAGS="-C target-cpu=native"` to exercise the
-//! PCLMULQDQ / VPCLMULQDQ code.
+//! Runtime feature detection exercises PCLMULQDQ / AVX2 / AVX-512 / NEON+PMULL
+//! automatically under plain `cargo test --features hardware-accel` (no `RUSTFLAGS` required).
 
 use ligerito_binary_fields::{BinaryElem128, BinaryElem32, BinaryFieldElement};
 
@@ -50,14 +50,14 @@ fn field_mul_matches_reference() {
     }
 }
 
-#[cfg(all(feature = "hardware-accel", target_arch = "x86_64", target_feature = "pclmulqdq"))]
+#[cfg(all(feature = "hardware-accel", target_arch = "x86_64"))]
 #[test]
 fn fft_butterfly_tiers_match_definition() {
     use ligerito_binary_fields::simd;
     type F = BinaryElem32;
     let mut r = rng();
-    let has_avx2 = is_x86_feature_detected!("vpclmulqdq") && is_x86_feature_detected!("avx2");
-    let has_avx512 = has_avx2 && is_x86_feature_detected!("avx512f");
+    let has_avx2 = simd::NativeX86V3::new().is_some();
+    let has_avx512 = simd::NativeX86V4::new().is_some();
     let mut tiers: Vec<(&str, fn(&mut [F], &mut [F], F))> = vec![
         ("dispatch", simd::fft_butterfly_gf32),
         ("fast", simd::fft_butterfly_gf32_fast),

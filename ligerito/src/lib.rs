@@ -179,14 +179,18 @@ pub use data_structures::*;
 
 // Prover exports (only with prover feature)
 #[cfg(feature = "prover")]
-pub use prover::{prove, prove_sha256, prove_with_evaluations, prove_with_transcript};
+pub use prover::{
+    prove, prove_blake3, prove_sha256, prove_with_evaluations, prove_with_transcript,
+};
 
 // Verifier exports (always available)
 pub use sumcheck_verifier::SumcheckError;
-pub use transcript::{FiatShamir, Sha256Transcript, Transcript, TranscriptType};
+pub use transcript::{
+    Blake3Transcript, FiatShamir, Sha256Transcript, Transcript, TranscriptType,
+};
 pub use verifier::{
-    verify, verify_complete, verify_complete_sha256, verify_debug, verify_sha256,
-    verify_with_evaluations, verify_with_transcript,
+    verify, verify_blake3, verify_complete, verify_complete_blake3, verify_complete_sha256,
+    verify_debug, verify_sha256, verify_with_evaluations, verify_with_transcript,
 };
 
 #[cfg(feature = "postcard-serde")]

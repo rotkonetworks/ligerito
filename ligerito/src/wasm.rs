@@ -55,13 +55,14 @@ macro_rules! console_log {
 /// Create transcript based on type string
 fn create_transcript(transcript_type: &str) -> Result<FiatShamir, JsValue> {
     match transcript_type {
+        "blake3" => Ok(FiatShamir::new_blake3()),
         "sha256" => Ok(FiatShamir::new_sha256(0)),
         #[cfg(feature = "transcript-merlin")]
         "merlin" => Ok(FiatShamir::new_merlin()),
         #[cfg(feature = "transcript-blake2b")]
         "blake2b" => Ok(FiatShamir::new_blake2b()),
         _ => Err(JsValue::from_str(&format!(
-            "Unsupported transcript: {}. Available: sha256{}{}",
+            "Unsupported transcript: {}. Available: blake3, sha256{}{}",
             transcript_type,
             if cfg!(feature = "transcript-merlin") {
                 ", merlin"
@@ -99,7 +100,7 @@ pub fn prove(
     config_size: u8,
     transcript: Option<String>,
 ) -> Result<Vec<u8>, JsValue> {
-    let transcript_type = transcript.as_deref().unwrap_or("sha256");
+    let transcript_type = transcript.as_deref().unwrap_or("blake3");
     let fs = create_transcript(transcript_type)?;
 
     // Convert to BinaryElem32
@@ -168,7 +169,7 @@ pub fn verify(
     config_size: u8,
     transcript: Option<String>,
 ) -> Result<bool, JsValue> {
-    let transcript_type = transcript.as_deref().unwrap_or("sha256");
+    let transcript_type = transcript.as_deref().unwrap_or("blake3");
     let fs = create_transcript(transcript_type)?;
 
     // Deserialize proof with explicit type
@@ -243,7 +244,7 @@ pub fn generate_and_prove(
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
-    let transcript_type = transcript.as_deref().unwrap_or("sha256");
+    let transcript_type = transcript.as_deref().unwrap_or("blake3");
     let fs = create_transcript(transcript_type)?;
 
     let size: usize = 1 << config_size;

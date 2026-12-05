@@ -15,7 +15,10 @@ pub mod simd;
 pub use elem::{BinaryElem128, BinaryElem16, BinaryElem32, BinaryElem64};
 pub use fast_inverse::{batch_invert_gf128, batch_invert_gf128_in_place, invert_gf128};
 pub use poly::{BinaryPoly128, BinaryPoly16, BinaryPoly256, BinaryPoly32, BinaryPoly64};
-pub use simd::{batch_add_gf128, batch_mul_gf128};
+pub use simd::{
+    axpy_gf128, batch_add_gf128, batch_mul_gf128, fft_butterfly_gf128_fast,
+    fft_butterfly_gf128_zero, fft_layer_gf128_half1, fft_layer_gf128_half2, mul_gf128_fast,
+};
 
 // Re-export traits with conditional Send + Sync
 #[cfg(feature = "std")]

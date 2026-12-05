@@ -50,7 +50,10 @@ pub fn prove_batch(tree: &CompleteMerkleTree, queries: &[usize]) -> BatchedMerkl
     BatchedMerkleProof { siblings }
 }
 
-/// Verify a batched proof (0-based indices)
+/// Verify a batched proof (0-based strictly sorted, distinct, in-bounds indices).
+///
+/// Formally verified in `lean/VeilLigerito/LigeritoMerkle.lean`
+/// (`ligerito_verifyBatch_sound` and `ligerito_verifyBatch_complete`).
 pub fn verify_batch<T: Pod + Send + Sync>(
     root: &MerkleRoot,
     proof: &BatchedMerkleProof,
@@ -62,13 +65,28 @@ pub fn verify_batch<T: Pod + Send + Sync>(
         return false;
     };
 
-    if depth == 0 {
-        // Single leaf tree
-        if leaves.len() == 1 && leaf_indices.len() == 1 && leaf_indices[0] == 0 {
-            let leaf_hash = hash_leaf(&leaves[0]);
-            return leaf_hash == expected_root;
-        }
+    if leaves.is_empty() || leaves.len() != leaf_indices.len() {
         return false;
+    }
+
+    let Some(num_leaves) = 1usize.checked_shl(depth as u32) else {
+        return false;
+    };
+
+    // Enforce strictly ascending, in-bounds query indices (`0 <= q_0 < q_1 < ... < 2^depth`).
+    if leaf_indices.iter().any(|&idx| idx >= num_leaves) {
+        return false;
+    }
+    if leaf_indices.windows(2).any(|w| w[0] >= w[1]) {
+        return false;
+    }
+
+    if depth == 0 {
+        // Single-leaf tree: `num_leaves == 1`, so `leaf_indices == [0]`.
+        if !proof.siblings.is_empty() {
+            return false;
+        }
+        return hash_leaf(&leaves[0]) == expected_root;
     }
 
     // Hash leaves (parallel when feature is enabled)
@@ -91,20 +109,25 @@ pub fn verify_batch<T: Pod + Send + Sync>(
 
     // Process each layer
     for _ in 0..depth {
-        let (next_cnt, next_proof_cnt) = verify_ith_layer(
+        let Some((next_cnt, next_proof_cnt)) = verify_ith_layer(
             &mut layer,
             &mut queries,
             curr_cnt,
             &proof.siblings,
             proof_cnt,
-        );
+        ) else {
+            return false;
+        };
 
         curr_cnt = next_cnt;
         proof_cnt = next_proof_cnt;
     }
 
-    // Check if we've consumed all proof elements and reached the expected root
-    curr_cnt == 1 && proof_cnt == proof.siblings.len() && layer[0] == expected_root
+    // Check that we consumed all siblings, arrived at root index 0, and matched the root hash.
+    curr_cnt == 1
+        && queries[0] == 0
+        && proof_cnt == proof.siblings.len()
+        && layer[0] == expected_root
 }
 
 fn ith_layer(
@@ -148,7 +171,7 @@ fn verify_ith_layer(
     curr_cnt: usize,
     proof: &[Hash],
     mut proof_cnt: usize,
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
     let mut next_cnt = 0;
     let mut i = 0;
 
@@ -160,8 +183,8 @@ fn verify_ith_layer(
         next_cnt += 1;
 
         if i == curr_cnt - 1 {
+            let pp = *proof.get(proof_cnt)?;
             proof_cnt += 1;
-            let pp = proof.get(proof_cnt - 1).copied().unwrap_or_default();
             layer[next_cnt - 1] = if !query.is_multiple_of(2) {
                 hash_siblings(&pp, &layer[i])
             } else {
@@ -171,13 +194,13 @@ fn verify_ith_layer(
         }
 
         if !query.is_multiple_of(2) {
+            let pp = *proof.get(proof_cnt)?;
             proof_cnt += 1;
-            let pp = proof.get(proof_cnt - 1).copied().unwrap_or_default();
             layer[next_cnt - 1] = hash_siblings(&pp, &layer[i]);
             i += 1;
         } else if queries[i + 1] != sibling {
+            let pp = *proof.get(proof_cnt)?;
             proof_cnt += 1;
-            let pp = proof.get(proof_cnt - 1).copied().unwrap_or_default();
             layer[next_cnt - 1] = hash_siblings(&layer[i], &pp);
             i += 1;
         } else {
@@ -186,5 +209,5 @@ fn verify_ith_layer(
         }
     }
 
-    (next_cnt, proof_cnt)
+    Some((next_cnt, proof_cnt))
 }

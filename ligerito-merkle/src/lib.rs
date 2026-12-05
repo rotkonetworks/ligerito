@@ -586,4 +586,53 @@ mod tests {
 
         assert_eq!(root, tree.get_root().root.unwrap());
     }
+
+    #[test]
+    fn test_verify_rejects_malformed_inputs() {
+        let leaves: Vec<u64> = (0..8).collect();
+        let tree = build_merkle_tree(&leaves);
+        let root = tree.get_root();
+        let depth = tree.get_depth();
+
+        // Valid proof for index 0
+        let proof0 = tree.prove(&[0]);
+        assert!(verify(&root, &proof0, depth, &[leaves[0]], &[0]));
+
+        // Out-of-range index `1 << depth` (same low bits as 0!) MUST be rejected
+        assert!(!verify(&root, &proof0, depth, &[leaves[0]], &[1 << depth]));
+        assert!(!verify(&root, &proof0, depth, &[leaves[0]], &[999]));
+
+        // Mismatched lengths (must return false, never panic)
+        assert!(!verify::<u64>(&root, &proof0, depth, &[], &[0]));
+        assert!(!verify(&root, &proof0, depth, &[leaves[0]], &[0, 1]));
+        assert!(!verify(&root, &proof0, depth, &[leaves[0], leaves[1]], &[0]));
+
+        // Duplicate or unsorted indices MUST be rejected
+        let proof01 = tree.prove(&[0, 1]);
+        assert!(verify(&root, &proof01, depth, &[leaves[0], leaves[1]], &[0, 1]));
+        assert!(!verify(&root, &proof01, depth, &[leaves[1], leaves[0]], &[1, 0]));
+        assert!(!verify(&root, &proof01, depth, &[leaves[0], leaves[0]], &[0, 0]));
+
+        // Truncated or trailing-garbage sibling proofs MUST be rejected
+        let mut short_proof = proof0.clone();
+        short_proof.siblings.pop();
+        assert!(!verify(&root, &short_proof, depth, &[leaves[0]], &[0]));
+
+        let mut extra_proof = proof0.clone();
+        extra_proof.siblings.push([0u8; 32]);
+        assert!(!verify(&root, &extra_proof, depth, &[leaves[0]], &[0]));
+
+        // Depth-0 single-leaf tree rejects extra siblings
+        let single_tree = build_merkle_tree(&[42u64]);
+        let single_root = single_tree.get_root();
+        let single_proof = single_tree.prove(&[0]);
+        assert!(verify(&single_root, &single_proof, 0, &[42u64], &[0]));
+        assert!(!verify(
+            &single_root,
+            &BatchedMerkleProof { siblings: vec![[0u8; 32]] },
+            0,
+            &[42u64],
+            &[0],
+        ));
+    }
 }

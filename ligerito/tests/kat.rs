@@ -38,6 +38,7 @@ fn transcript_lines(name: &str, mut fs: impl Transcript, out: &mut String) {
 
 fn compute() -> String {
     let mut out = String::new();
+    transcript_lines("blake3", FiatShamir::new_blake3(), &mut out);
     transcript_lines("sha256", FiatShamir::new_sha256(0), &mut out);
     #[cfg(feature = "transcript-merlin")]
     transcript_lines("merlin", FiatShamir::new_merlin(), &mut out);
@@ -107,6 +108,7 @@ fn challenges_use_all_128_bits() {
         }
         assert_eq!((or_lo, or_hi), (u64::MAX, u64::MAX), "{name}: challenge bits stuck at zero");
     }
+    check("blake3", FiatShamir::new_blake3());
     check("sha256", FiatShamir::new_sha256(0));
     #[cfg(feature = "transcript-merlin")]
     check("merlin", FiatShamir::new_merlin());

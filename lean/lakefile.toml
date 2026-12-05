@@ -1,0 +1,6 @@
+name = "veil_ligerito"
+version = "0.1.0"
+defaultTargets = ["VeilLigerito"]
+
+[[lean_lib]]
+name = "VeilLigerito"

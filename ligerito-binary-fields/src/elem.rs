@@ -219,13 +219,7 @@ impl BinaryFieldElement for BinaryElem128 {
     fn mul(&self, other: &Self) -> Self {
         #[cfg(feature = "op-count")]
         crate::op_count::bump(&crate::op_count::MUL128);
-        // Use SIMD carryless multiplication + reduction for performance
-        use crate::simd::{carryless_mul_128_full, reduce_gf128};
-
-        let product = carryless_mul_128_full(self.0, other.0);
-        let reduced = reduce_gf128(product);
-
-        Self(reduced)
+        crate::simd::mul_gf128_fast(*self, *other)
     }
 
     fn inv(&self) -> Self {

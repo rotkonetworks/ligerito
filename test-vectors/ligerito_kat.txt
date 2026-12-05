@@ -1,3 +1,6 @@
+transcript.blake3.challenges_u128 = d57354a8b8fdbf8a8f427f73c64905fa,90927e33084541ba131b3bc1b30d5965,232c0789915099418e0c48434f11eeff
+transcript.blake3.challenge_u32 = eb2194f3
+transcript.blake3.queries = [42, 147, 389, 560, 616, 747, 756, 898]
 transcript.sha256.challenges_u128 = 6c8aa2d7056338c6c1916613ecbc3397,4b12794aa68f73af34a9ca1dfdbec7ff,80797fa16e386856d080c7a756a411f8
 transcript.sha256.challenge_u32 = f33267e7
 transcript.sha256.queries = [37, 123, 135, 139, 568, 570, 667, 884]

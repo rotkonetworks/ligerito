@@ -55,9 +55,9 @@ enum Commands {
         #[arg(short, long, default_value = "bincode")]
         format: String,
 
-        /// Transcript backend: sha256 (default) or merlin
+        /// Transcript backend: blake3 (default), sha256, or merlin
         /// Prover and verifier MUST use the same backend!
-        #[arg(short, long, default_value = "sha256")]
+        #[arg(short, long, default_value = "blake3")]
         transcript: String,
 
         /// Input file (reads from stdin if not provided)
@@ -81,9 +81,9 @@ enum Commands {
         #[arg(short, long, default_value = "bincode")]
         format: String,
 
-        /// Transcript backend: sha256 (default) or merlin
+        /// Transcript backend: blake3 (default), sha256, or merlin
         /// MUST match the transcript used for proving!
-        #[arg(short, long, default_value = "sha256")]
+        #[arg(short, long, default_value = "blake3")]
         transcript: String,
 
         /// Verbose output
@@ -286,11 +286,7 @@ fn prove_command(
     #[cfg(not(debug_assertions))]
     build_info.push("release");
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
-    build_info.push("SIMD");
-
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "pclmulqdq")))]
-    build_info.push("no-SIMD");
+    build_info.push(ligerito_binary_fields::simd::active_backend_name());
 
     eprintln!(
         "prove: 2^{} GF(2^32), {} [{}]",
@@ -305,6 +301,10 @@ fn prove_command(
     // Prove with selected transcript backend
     let start = Instant::now();
     let proof = match transcript_type {
+        "blake3" => {
+            let transcript = FiatShamir::new_blake3();
+            prove_with_transcript(&config, &poly, transcript)
+        }
         "sha256" => {
             let transcript = FiatShamir::new_sha256(0);
             prove_with_transcript(&config, &poly, transcript)
@@ -323,7 +323,7 @@ fn prove_command(
             }
         }
         _ => anyhow::bail!(
-            "Unknown transcript backend: {}. Use sha256 or merlin",
+            "Unknown transcript backend: {}. Use blake3, sha256, or merlin",
             transcript_type
         ),
     }
@@ -445,6 +445,10 @@ fn verify_command(
     // Verify with selected transcript backend
     let start = Instant::now();
     let valid = match transcript_type {
+        "blake3" => {
+            let transcript = FiatShamir::new_blake3();
+            verify_with_transcript(&config, &proof, transcript)
+        }
         "sha256" => {
             let transcript = FiatShamir::new_sha256(0);
             verify_with_transcript(&config, &proof, transcript)
@@ -463,7 +467,7 @@ fn verify_command(
             }
         }
         _ => anyhow::bail!(
-            "Unknown transcript backend: {}. Use sha256 or merlin",
+            "Unknown transcript backend: {}. Use blake3, sha256, or merlin",
             transcript_type
         ),
     }

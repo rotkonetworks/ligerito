@@ -1,0 +1,23 @@
+[package]
+name = "ligerito-veil"
+version = "0.9.0"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "VEIL-ZK Ligerito prefix-reveal signatures, full executable ZK simulator, and AVX-512/AVX2/NEON SIMD primitives"
+keywords = ["cryptography", "zero-knowledge", "post-quantum", "signatures", "ligerito"]
+categories = ["cryptography", "no-std"]
+
+[dependencies]
+ligerito-binary-fields = { version = "0.9.0", path = "../ligerito-binary-fields", default-features = false }
+
+[features]
+default = ["std", "hardware-accel"]
+std = ["ligerito-binary-fields/std"]
+hardware-accel = ["ligerito-binary-fields/hardware-accel"]
+
+[[bin]]
+name = "veil-bench"
+path = "src/bin/bench.rs"
+required-features = ["std"]

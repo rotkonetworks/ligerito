@@ -1,27 +1,36 @@
 # ligerito-merkle
 
-sha256 merkle tree implementation for polynomial commitment schemes.
+BLAKE3 binary Merkle tree with deduplicated batch opening proofs (`BatchedMerkleProof`) and Graypaper top-to-bottom inclusion traces (`CompleteMerkleTree::trace`), `#![no_std]` + `alloc` compatible.
+
+Formally verified in Lean 4 (`lean/VeilLigerito/LigeritoMerkle.lean`: `ligerito_verifyBatch_sound`, `ligerito_verifyBatch_complete`, `ligerito_verifyBatch_rejects_oob`, `ligerito_trace_complete`, `ligerito_trace_sound`).
 
 ## features
 
 - `std` (default): standard library support
-- `parallel` (default): multi-threaded tree construction with rayon
-- `serde`: serialization support
+- `parallel` (default): multi-threaded tree construction & leaf hashing with rayon
+- `serde` / `scale`: serialization support
+- `op-count`: relaxed atomic leaf/node hash counters for cost audits
 
 ## usage
 
 ```rust
-use ligerito_merkle::MerkleTree;
+use ligerito_merkle::{build_merkle_tree, verify};
 
-let data = vec![/* your data */];
-let tree = MerkleTree::new(&data);
-let root = tree.root();
+let leaves: Vec<u64> = (0..16).collect();
+let tree = build_merkle_tree(&leaves);
+let root = tree.get_root();
+
+let queries = [0, 2, 6, 9];
+let proof = tree.prove(&queries);
+let opened: Vec<u64> = queries.iter().map(|&i| leaves[i]).collect();
+
+assert!(verify(&root, &proof, tree.get_depth(), &opened, &queries));
 ```
 
 ## reference
 
-part of the [ligerito](https://crates.io/crates/ligerito) polynomial commitment scheme implementation.
+Part of the [ligerito](https://crates.io/crates/ligerito) polynomial commitment scheme workspace.
 
 ## license
 
-mit / apache-2.0
+MIT / Apache-2.0

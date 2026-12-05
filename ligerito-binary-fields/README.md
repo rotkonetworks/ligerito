@@ -1,54 +1,67 @@
 # ligerito-binary-fields
 
-binary extension field arithmetic (GF(2^n)) for polynomial commitment schemes.
+Binary extension field arithmetic (`GF(2^16)`, `GF(2^32)`, `GF(2^128)` GHASH `x^128 + x^7 + x^2 + x + 1`) with pluggable capability-token SIMD acceleration.
 
-## features
+## Features
 
-- `std` (default): standard library support
-- `hardware-accel`: tiered simd acceleration with runtime detection
-- `serde`: serialization support
+- `std` (default): standard library + runtime CPU feature detection
+- `hardware-accel`: pluggable SIMD backends (x86_64 AVX-512 / AVX2 / SSE, AArch64 NEON + PMULL, WASM SIMD128)
+- `serde` / `scale`: serialization support
+- `op-count`: relaxed atomic field-operation counters for cost audits
 
-## simd tiers
+## Pluggable SIMD Architecture
 
-with `hardware-accel` feature enabled, automatically selects best available:
+Modeled after `commonware-simd`: each hardware tier is a zero-sized capability token (`Copy + Send + Sync + 'static`) whose construction proves CPU feature availability — via runtime detection (`is_x86_feature_detected!` / `is_aarch64_feature_detected!`) under `std`, or compile-time `target_feature` under `no_std`.
 
-### x86_64
+Entering a multi-step kernel (e.g. a full Additive NTT or Gaussian elimination) via `simd::dispatch(op)` enters the backend's `#[target_feature]` scope **once** at the outer boundary, so plain `cargo build --release` (no `RUSTFLAGS`) achieves native SIMD throughput.
 
-| tier | instruction | elements/iter | speedup |
-|------|-------------|---------------|---------|
-| AVX-512 | VPCLMULQDQ (512-bit) | 8 | 1.9x |
-| AVX2 | VPCLMULQDQ (256-bit) | 4 | 1.5x |
-| SSE | PCLMULQDQ (128-bit) | 2 | baseline |
-| scalar | lookup table + karatsuba | 1 | fallback |
+### Backends
 
-runtime detection via `is_x86_feature_detected!` - no recompilation needed.
+| Token | Target | Profile | GF(2^128) lanes | GF(2^32) lanes |
+|---|---|---|---:|---:|
+| `NativeX86V4` | `x86_64` | AVX-512F + AVX-512BW + VPCLMULQDQ | 4 (ZMM, Karatsuba + `VPTERNLOGQ`) | 16 |
+| `NativeX86V3` | `x86_64` | AVX2 + VPCLMULQDQ | 2 (YMM, Karatsuba) | 8 |
+| `NativeX86Sse` | `x86_64` | SSE4.1 + PCLMULQDQ | 1 (pure-XMM Karatsuba) | 4 |
+| `NativeNeon` | `aarch64` | NEON + AES/PMULL | 1 (6-PMULL GHASH) | 2 |
+| `Portable` | all / `wasm32` | 4-bit windowed Karatsuba / WASM SIMD128 | 1 | 1 / 4 |
 
-### wasm32-simd128
+### GF(2^128) Butterfly Microbenchmark (4096 pairs, Ryzen 9 7945HX, plain `cargo run --release`)
 
-| technique | description |
-|-----------|-------------|
-| `i8x16_swizzle` | parallel 16-way table lookups for carryless multiply |
-| `v128_xor` | SIMD XOR for GF(2) additions |
-| 4-bit LUT | 256-byte lookup table with Karatsuba decomposition |
+| Tier | Time | ns / elem | vs Portable |
+|---|---:|---:|---:|
+| `NativeX86V4` (AVX-512 VPCLMULQDQ) | 3.00 µs | 0.73 ns | **56.5×** |
+| `NativeX86V3` (AVX2 VPCLMULQDQ) | 4.51 µs | 1.10 ns | **37.5×** |
+| `NativeX86Sse` (SSE PCLMULQDQ) | 9.24 µs | 2.26 ns | **18.3×** |
+| `Portable` (4-bit windowed) | 168.94 µs | 41.25 ns | 1.0× |
 
-compile with: `RUSTFLAGS='-C target-feature=+simd128' cargo build --target wasm32-unknown-unknown`
+### Cross-Backend Consistency Harness
 
-**note:** disable SMT for accurate benchmarks (hyperthreading causes cache contention).
+`simd::check_consistent` runs an `Operation` on `Portable` and on every native backend available on the current CPU, asserting bit-exact agreement:
 
-## usage
+```bash
+cargo test --release -p ligerito-binary-fields --features hardware-accel
+```
+
+## Usage
 
 ```rust
 use ligerito_binary_fields::{BinaryElem32, BinaryElem128, BinaryFieldElement};
+use ligerito_binary_fields::simd::{BinarySimd, Operation, dispatch};
 
 let a = BinaryElem32::from(42);
 let b = BinaryElem32::from(17);
 let c = a.mul(&b);
+
+// Whole-kernel dispatch enters #[target_feature] once:
+struct MyButterfly<'a>(&'a mut [BinaryElem128], &'a mut [BinaryElem128], BinaryElem128);
+impl<S: BinarySimd> Operation<S> for MyButterfly<'_> {
+    type Output = ();
+    fn portable(self, simd: S) {
+        simd.fft_butterfly_gf128(self.0, self.1, self.2);
+    }
+}
 ```
 
-## reference
+## License
 
-part of the [ligerito](https://crates.io/crates/ligerito) polynomial commitment scheme implementation.
-
-## license
-
-mit / apache-2.0
+MIT / Apache-2.0

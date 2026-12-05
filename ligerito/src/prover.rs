@@ -236,7 +236,7 @@ where
     prove_inner(config, poly, claims, &mut fs)
 }
 
-/// Main prover function using default Merlin transcript
+/// Main prover function using default bare-metal BLAKE3 sponge transcript
 pub fn prove<T, U>(
     config: &ProverConfig<T, U>,
     poly: &[T],
@@ -245,12 +245,19 @@ where
     T: BinaryFieldElement + Send + Sync + bytemuck::Pod + 'static,
     U: BinaryFieldElement + Send + Sync + From<T> + bytemuck::Pod + 'static,
 {
-    #[cfg(feature = "transcript-merlin")]
-    let fs = FiatShamir::new_merlin();
+    prove_blake3(config, poly)
+}
 
-    #[cfg(not(feature = "transcript-merlin"))]
-    let fs = FiatShamir::new_sha256(0);
-
+/// Prover using the bare-metal BLAKE3 sponge transcript (default; verify with `verify` / `verify_blake3`)
+pub fn prove_blake3<T, U>(
+    config: &ProverConfig<T, U>,
+    poly: &[T],
+) -> crate::Result<FinalizedLigeritoProof<T, U>>
+where
+    T: BinaryFieldElement + Send + Sync + bytemuck::Pod + 'static,
+    U: BinaryFieldElement + Send + Sync + From<T> + bytemuck::Pod + 'static,
+{
+    let fs = FiatShamir::new_blake3();
     prove_with_transcript(config, poly, fs)
 }
 

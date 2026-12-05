@@ -118,7 +118,7 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
     }
 }
 
-/// Verify a Ligerito proof (default Merlin transcript)
+/// Verify a Ligerito proof using the default bare-metal BLAKE3 sponge transcript
 pub fn verify<T, U>(
     config: &VerifierConfig,
     proof: &FinalizedLigeritoProof<T, U>,
@@ -127,12 +127,19 @@ where
     T: BinaryFieldElement + Send + Sync,
     U: BinaryFieldElement + Send + Sync + From<T>,
 {
-    #[cfg(feature = "transcript-merlin")]
-    let fs = FiatShamir::new_merlin();
+    verify_blake3(config, proof)
+}
 
-    #[cfg(not(feature = "transcript-merlin"))]
-    let fs = FiatShamir::new_sha256(0);
-
+/// Verify a Ligerito proof using the bare-metal BLAKE3 sponge transcript (default)
+pub fn verify_blake3<T, U>(
+    config: &VerifierConfig,
+    proof: &FinalizedLigeritoProof<T, U>,
+) -> crate::Result<bool>
+where
+    T: BinaryFieldElement + Send + Sync,
+    U: BinaryFieldElement + Send + Sync + From<T>,
+{
+    let fs = FiatShamir::new_blake3();
     verify_with_transcript(config, proof, fs)
 }
 
@@ -437,8 +444,7 @@ where
     verify_with_transcript(config, proof, fs)
 }
 
-/// complete verifier with default transcript
-#[cfg(feature = "transcript-merlin")]
+/// complete verifier with default bare-metal BLAKE3 sponge transcript
 pub fn verify_complete<T, U>(
     config: &VerifierConfig,
     proof: &FinalizedLigeritoProof<T, U>,
@@ -447,13 +453,11 @@ where
     T: BinaryFieldElement + Send + Sync,
     U: BinaryFieldElement + Send + Sync + From<T>,
 {
-    let fs = FiatShamir::new_merlin();
-    verify_complete_with_transcript(config, proof, fs)
+    verify_complete_blake3(config, proof)
 }
 
-/// complete verifier with default transcript (SHA256 when Merlin not available)
-#[cfg(not(feature = "transcript-merlin"))]
-pub fn verify_complete<T, U>(
+/// complete verifier with the bare-metal BLAKE3 sponge transcript (default)
+pub fn verify_complete_blake3<T, U>(
     config: &VerifierConfig,
     proof: &FinalizedLigeritoProof<T, U>,
 ) -> crate::Result<bool>
@@ -461,7 +465,7 @@ where
     T: BinaryFieldElement + Send + Sync,
     U: BinaryFieldElement + Send + Sync + From<T>,
 {
-    let fs = FiatShamir::new_sha256(0);
+    let fs = FiatShamir::new_blake3();
     verify_complete_with_transcript(config, proof, fs)
 }
 
@@ -536,7 +540,7 @@ where
     let proof: FinalizedLigeritoProof<T, U> =
         postcard::from_bytes(proof_bytes).map_err(|_| crate::LigeritoError::InvalidProof)?;
 
-    let mut fs = FiatShamir::new_sha256(0);
+    let mut fs = FiatShamir::new_blake3();
     fs.absorb_bytes(b"public_outputs", public_outputs_bytes);
 
     verify_with_transcript(config, &proof, fs)

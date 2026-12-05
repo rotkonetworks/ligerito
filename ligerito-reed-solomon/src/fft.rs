@@ -70,51 +70,32 @@ pub fn compute_twiddles<F: BinaryFieldElement>(log_n: usize, beta: F) -> Vec<F> 
 fn fft_mul<F: BinaryFieldElement + 'static>(v: &mut [F], lambda: F) {
     let (u, w) = v.split_at_mut(v.len() / 2);
 
-    // use SIMD-optimized version for BinaryElem32 when available (x86_64)
-    #[cfg(all(
-        feature = "hardware-accel",
-        target_arch = "x86_64",
-        target_feature = "pclmulqdq"
-    ))]
-    {
-        use ligerito_binary_fields::BinaryElem32;
-        use std::any::TypeId;
-
-        // type check for BinaryElem32 - if match, use SIMD path
-        if TypeId::of::<F>() == TypeId::of::<BinaryElem32>() {
-            // safe: we just checked the type
-            let u_ref = unsafe { std::mem::transmute::<&mut [F], &mut [BinaryElem32]>(u) };
-            let w_ref = unsafe { std::mem::transmute::<&mut [F], &mut [BinaryElem32]>(w) };
-            let lambda_ref = unsafe { std::mem::transmute::<&F, &BinaryElem32>(&lambda) };
-
-            ligerito_binary_fields::simd::fft_butterfly_gf32(u_ref, w_ref, *lambda_ref);
-            return;
-        }
-    }
-
-    // use SIMD-optimized version for BinaryElem32 when available (WASM SIMD128)
-    #[cfg(all(
-        feature = "hardware-accel",
-        target_arch = "wasm32",
-        target_feature = "simd128"
-    ))]
+    // Runtime-dispatched pluggable SIMD for BinaryElem32 and BinaryElem128
+    // across x86_64 (AVX-512 / AVX2 / PCLMULQDQ), aarch64 (NEON+PMULL), and wasm32 (SIMD128).
+    #[cfg(feature = "hardware-accel")]
     {
         use core::any::TypeId;
-        use ligerito_binary_fields::BinaryElem32;
+        use ligerito_binary_fields::{BinaryElem128, BinaryElem32};
 
-        // type check for BinaryElem32 - if match, use SIMD path
         if TypeId::of::<F>() == TypeId::of::<BinaryElem32>() {
-            // safe: we just checked the type
             let u_ref = unsafe { core::mem::transmute::<&mut [F], &mut [BinaryElem32]>(u) };
             let w_ref = unsafe { core::mem::transmute::<&mut [F], &mut [BinaryElem32]>(w) };
             let lambda_ref = unsafe { core::mem::transmute::<&F, &BinaryElem32>(&lambda) };
 
-            ligerito_binary_fields::simd::fft_butterfly_gf32(u_ref, w_ref, *lambda_ref);
+            ligerito_binary_fields::simd::fft_butterfly_gf32_fast(u_ref, w_ref, *lambda_ref);
+            return;
+        }
+        if TypeId::of::<F>() == TypeId::of::<BinaryElem128>() {
+            let u_ref = unsafe { core::mem::transmute::<&mut [F], &mut [BinaryElem128]>(u) };
+            let w_ref = unsafe { core::mem::transmute::<&mut [F], &mut [BinaryElem128]>(w) };
+            let lambda_ref = unsafe { core::mem::transmute::<&F, &BinaryElem128>(&lambda) };
+
+            ligerito_binary_fields::simd::fft_butterfly_gf128_fast(u_ref, w_ref, *lambda_ref);
             return;
         }
     }
 
-    // scalar fallback for other types or when SIMD not available
+    // scalar fallback for other types or when hardware-accel is disabled
     for i in 0..u.len() {
         let lambda_w = lambda.mul(&w[i]);
         u[i] = u[i].add(&lambda_w);
@@ -122,10 +103,108 @@ fn fft_mul<F: BinaryFieldElement + 'static>(v: &mut [F], lambda: F) {
     }
 }
 
-/// In-place recursive FFT step with twiddles, idx starts at 1
+#[cfg(feature = "hardware-accel")]
+struct FftSubtreeGf32<'a> {
+    v: &'a mut [ligerito_binary_fields::BinaryElem32],
+    twiddles: &'a [ligerito_binary_fields::BinaryElem32],
+    idx: usize,
+}
+
+#[cfg(feature = "hardware-accel")]
+impl<S: ligerito_binary_fields::simd::BinarySimd> ligerito_binary_fields::simd::Operation<S>
+    for FftSubtreeGf32<'_>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        #[inline(always)]
+        fn go<S: ligerito_binary_fields::simd::BinarySimd>(
+            simd: S,
+            v: &mut [ligerito_binary_fields::BinaryElem32],
+            twiddles: &[ligerito_binary_fields::BinaryElem32],
+            idx: usize,
+        ) {
+            if v.len() == 1 {
+                return;
+            }
+            let mid = v.len() / 2;
+            let (u, w) = v.split_at_mut(mid);
+            simd.fft_butterfly_gf32(u, w, twiddles[idx - 1]);
+            go(simd, u, twiddles, 2 * idx);
+            go(simd, w, twiddles, 2 * idx + 1);
+        }
+        go(simd, self.v, self.twiddles, self.idx);
+    }
+}
+
+#[cfg(feature = "hardware-accel")]
+struct FftSubtreeGf128<'a> {
+    v: &'a mut [ligerito_binary_fields::BinaryElem128],
+    twiddles: &'a [ligerito_binary_fields::BinaryElem128],
+    idx: usize,
+}
+
+#[cfg(feature = "hardware-accel")]
+impl<S: ligerito_binary_fields::simd::BinarySimd> ligerito_binary_fields::simd::Operation<S>
+    for FftSubtreeGf128<'_>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        #[inline(always)]
+        fn go<S: ligerito_binary_fields::simd::BinarySimd>(
+            simd: S,
+            v: &mut [ligerito_binary_fields::BinaryElem128],
+            twiddles: &[ligerito_binary_fields::BinaryElem128],
+            idx: usize,
+        ) {
+            if v.len() == 1 {
+                return;
+            }
+            let mid = v.len() / 2;
+            let (u, w) = v.split_at_mut(mid);
+            simd.fft_butterfly_gf128(u, w, twiddles[idx - 1]);
+            go(simd, u, twiddles, 2 * idx);
+            go(simd, w, twiddles, 2 * idx + 1);
+        }
+        go(simd, self.v, self.twiddles, self.idx);
+    }
+}
+
+/// In-place recursive FFT step with twiddles, idx starts at 1.
+/// Enters the active SIMD target-feature scope ONCE for the entire sequential subtree.
 fn fft_twiddles<F: BinaryFieldElement + 'static>(v: &mut [F], twiddles: &[F], idx: usize) {
     if v.len() == 1 {
         return;
+    }
+
+    #[cfg(feature = "hardware-accel")]
+    {
+        use core::any::TypeId;
+        use ligerito_binary_fields::{BinaryElem128, BinaryElem32};
+
+        if TypeId::of::<F>() == TypeId::of::<BinaryElem32>() {
+            let v_ref = unsafe { core::mem::transmute::<&mut [F], &mut [BinaryElem32]>(v) };
+            let tw_ref = unsafe { core::mem::transmute::<&[F], &[BinaryElem32]>(twiddles) };
+            ligerito_binary_fields::simd::dispatch(FftSubtreeGf32 {
+                v: v_ref,
+                twiddles: tw_ref,
+                idx,
+            });
+            return;
+        }
+        if TypeId::of::<F>() == TypeId::of::<BinaryElem128>() {
+            let v_ref = unsafe { core::mem::transmute::<&mut [F], &mut [BinaryElem128]>(v) };
+            let tw_ref = unsafe { core::mem::transmute::<&[F], &[BinaryElem128]>(twiddles) };
+            ligerito_binary_fields::simd::dispatch(FftSubtreeGf128 {
+                v: v_ref,
+                twiddles: tw_ref,
+                idx,
+            });
+            return;
+        }
     }
 
     fft_mul(v, twiddles[idx - 1]); // Adjust for 0-based

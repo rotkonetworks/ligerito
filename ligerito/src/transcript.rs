@@ -82,6 +82,372 @@ fn elem_from_le_bytes<F: BinaryFieldElement>(bytes: &[u8]) -> F {
     unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const F) }
 }
 
+// ===========================================================================
+// Bare-metal BLAKE3 Sponge Fiat-Shamir Transcript (Default, no_std, zero deps)
+//
+// Matches the exact BLAKE3 sponge / ratchet / counter-mode XOF construction
+// from `veil-ligerito` (`FsChallenger`), unifying Ligerito's Merkle tree and
+// Fiat-Shamir transcript onto a single hash primitive across native, WASM,
+// and no_std targets.
+// ===========================================================================
+
+const B3_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+const B3_FLAG_CHUNK_START: u32 = 1 << 0;
+const B3_FLAG_CHUNK_END: u32 = 1 << 1;
+const B3_FLAG_ROOT: u32 = 1 << 3;
+const B3_FLAG_DERIVE_KEY_MATERIAL: u32 = 1 << 6;
+
+const B3_MSG_SCHEDULE: [[usize; 16]; 7] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+    [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+    [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+    [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+    [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+    [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+];
+
+#[inline(always)]
+fn b3_g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    s[a] = s[a].wrapping_add(s[b]).wrapping_add(mx);
+    s[d] = (s[d] ^ s[a]).rotate_right(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_right(12);
+    s[a] = s[a].wrapping_add(s[b]).wrapping_add(my);
+    s[d] = (s[d] ^ s[a]).rotate_right(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_right(7);
+}
+
+#[inline(always)]
+fn b3_compress(
+    cv: &[u32; 8],
+    m: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
+    let mut s = [
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        B3_IV[0],
+        B3_IV[1],
+        B3_IV[2],
+        B3_IV[3],
+        counter as u32,
+        (counter >> 32) as u32,
+        block_len,
+        flags,
+    ];
+    for sched in &B3_MSG_SCHEDULE {
+        b3_g(&mut s, 0, 4, 8, 12, m[sched[0]], m[sched[1]]);
+        b3_g(&mut s, 1, 5, 9, 13, m[sched[2]], m[sched[3]]);
+        b3_g(&mut s, 2, 6, 10, 14, m[sched[4]], m[sched[5]]);
+        b3_g(&mut s, 3, 7, 11, 15, m[sched[6]], m[sched[7]]);
+        b3_g(&mut s, 0, 5, 10, 15, m[sched[8]], m[sched[9]]);
+        b3_g(&mut s, 1, 6, 11, 12, m[sched[10]], m[sched[11]]);
+        b3_g(&mut s, 2, 7, 8, 13, m[sched[12]], m[sched[13]]);
+        b3_g(&mut s, 3, 4, 9, 14, m[sched[14]], m[sched[15]]);
+    }
+    for i in 0..8 {
+        s[i] ^= s[i + 8];
+        s[i + 8] ^= cv[i];
+    }
+    s
+}
+
+#[inline(always)]
+fn b3_words_64(bytes: &[u8; 64]) -> [u32; 16] {
+    let mut out = [0u32; 16];
+    for i in 0..16 {
+        let o = i * 4;
+        out[i] = u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    }
+    out
+}
+
+#[inline(always)]
+fn b3_bytes_64(words: &[u32; 16]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let b = words[i].to_le_bytes();
+        let o = i * 4;
+        out[o] = b[0];
+        out[o + 1] = b[1];
+        out[o + 2] = b[2];
+        out[o + 3] = b[3];
+    }
+    out
+}
+
+#[inline(always)]
+fn b3_pow_u64_be(state_cv: &[u32; 8], nonce: u64) -> u64 {
+    let mut w = [0u32; 16];
+    w[0] = nonce as u32;
+    w[1] = (nonce >> 32) as u32;
+    let st = b3_compress(
+        state_cv,
+        &w,
+        0,
+        8,
+        B3_FLAG_CHUNK_START | B3_FLAG_CHUNK_END | B3_FLAG_ROOT | B3_FLAG_DERIVE_KEY_MATERIAL,
+    );
+    let b0 = st[0].to_le_bytes();
+    let b1 = st[1].to_le_bytes();
+    u64::from_be_bytes([b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3]])
+}
+
+struct Blake3Squeeze {
+    cv: [u32; 8],
+    counter: u64,
+    buf: [u8; 64],
+    pos: usize,
+}
+
+impl Blake3Squeeze {
+    #[inline]
+    fn from_cv(cv: [u32; 8]) -> Self {
+        Self {
+            cv,
+            counter: 0,
+            buf: [0u8; 64],
+            pos: 64,
+        }
+    }
+
+    #[inline]
+    fn fill_bytes(&mut self, mut dst: &mut [u8]) {
+        while !dst.is_empty() {
+            if self.pos == 64 {
+                let zero = [0u32; 16];
+                let st = b3_compress(
+                    &self.cv,
+                    &zero,
+                    self.counter,
+                    0,
+                    B3_FLAG_CHUNK_START | B3_FLAG_CHUNK_END | B3_FLAG_ROOT,
+                );
+                self.buf = b3_bytes_64(&st);
+                self.counter += 1;
+                self.pos = 0;
+            }
+            let take = (64 - self.pos).min(dst.len());
+            dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            dst = &mut dst[take..];
+        }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+}
+
+/// Bare-metal BLAKE3-sponge Fiat-Shamir transcript (**default**, `#![no_std]`, zero extra deps).
+///
+/// Mirrors `veil-ligerito`'s `FsChallenger`: absorbs length-prefixed domain-separated messages
+/// into a running BLAKE3 chaining value, ratchets with a monotonic squeeze counter before every
+/// squeeze, and expands challenges via counter-mode BLAKE3 XOF.
+#[derive(Clone, Debug)]
+pub struct Blake3Transcript {
+    cv: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    block_counter: u64,
+    squeeze_counter: u64,
+}
+
+impl Blake3Transcript {
+    /// Initialize a new BLAKE3 sponge transcript with an explicit domain-separation label.
+    pub fn new(domain_label: &[u8]) -> Self {
+        let mut t = Self {
+            cv: B3_IV,
+            buf: [0u8; 64],
+            buf_len: 0,
+            block_counter: 0,
+            squeeze_counter: 0,
+        };
+        t.observe_u64(domain_label.len() as u64);
+        t.observe_bytes(domain_label);
+        t
+    }
+
+    #[inline]
+    fn compress_block(&mut self, len: usize, extra_flags: u32) {
+        for b in &mut self.buf[len..] {
+            *b = 0;
+        }
+        let words = b3_words_64(&self.buf);
+        let flags = if self.block_counter == 0 {
+            B3_FLAG_CHUNK_START | extra_flags
+        } else {
+            extra_flags
+        };
+        let st = b3_compress(&self.cv, &words, self.block_counter, len as u32, flags);
+        self.cv = [st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]];
+        self.block_counter += 1;
+        self.buf_len = 0;
+    }
+
+    /// Absorb raw bytes into the BLAKE3 sponge.
+    #[inline]
+    pub fn observe_bytes(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let space = 64 - self.buf_len;
+            let take = space.min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                self.compress_block(64, 0);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn observe_u64(&mut self, v: u64) {
+        self.observe_bytes(&v.to_le_bytes());
+    }
+
+    /// Ratchet the sponge state into a domain-separated 32-byte chaining value for squeezing.
+    fn ratchet_cv(&mut self) -> [u32; 8] {
+        let mut tmp_buf = [0u8; 64];
+        tmp_buf[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        let words = b3_words_64(&tmp_buf);
+        let st = b3_compress(
+            &self.cv,
+            &words,
+            self.block_counter,
+            self.buf_len as u32,
+            B3_FLAG_CHUNK_END,
+        );
+        self.cv = [st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]];
+        self.buf_len = 0;
+        self.block_counter += 1;
+
+        let mut block = [0u32; 16];
+        block[0] = self.squeeze_counter as u32;
+        block[1] = (self.squeeze_counter >> 32) as u32;
+        self.squeeze_counter += 1;
+        let out = b3_compress(
+            &self.cv,
+            &block,
+            0,
+            8,
+            B3_FLAG_CHUNK_START | B3_FLAG_CHUNK_END | B3_FLAG_DERIVE_KEY_MATERIAL,
+        );
+        [
+            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+        ]
+    }
+
+    /// Prover-side PoW grinding: finds a `u64` nonce with at least `bits` leading zero bits
+    /// and absorbs it into the transcript (exact match with `veil-ligerito::FsChallenger::grind_pow`).
+    pub fn grind_pow(&mut self, bits: u32) -> u64 {
+        if bits == 0 {
+            self.observe_u64(0);
+            return 0;
+        }
+        debug_assert!(bits <= 32);
+        let target = 1u64 << (64 - bits);
+        let state_cv = self.ratchet_cv();
+        let mut nonce = 0u64;
+        loop {
+            if b3_pow_u64_be(&state_cv, nonce) < target {
+                self.observe_u64(nonce);
+                return nonce;
+            }
+            nonce = nonce.wrapping_add(1);
+        }
+    }
+
+    /// Verifier-side mirror of [`Self::grind_pow`].
+    pub fn verify_pow(&mut self, nonce: u64, bits: u32) -> bool {
+        if bits == 0 {
+            self.observe_u64(nonce);
+            return nonce == 0;
+        }
+        debug_assert!(bits <= 32);
+        let target = 1u64 << (64 - bits);
+        let state_cv = self.ratchet_cv();
+        let ok = b3_pow_u64_be(&state_cv, nonce) < target;
+        self.observe_u64(nonce);
+        ok
+    }
+
+    #[inline]
+    fn absorb_labeled(&mut self, label: &[u8], data: &[u8]) {
+        self.observe_u64(label.len() as u64);
+        self.observe_bytes(label);
+        self.observe_u64(data.len() as u64);
+        self.observe_bytes(data);
+    }
+}
+
+impl Transcript for Blake3Transcript {
+    fn absorb_root(&mut self, root: &MerkleRoot) {
+        if let Some(hash) = &root.root {
+            self.absorb_labeled(b"merkle_root", hash);
+        }
+    }
+
+    fn absorb_elems<F: BinaryFieldElement>(&mut self, elems: &[F]) {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(elems.as_ptr() as *const u8, core::mem::size_of_val(elems))
+        };
+        self.absorb_labeled(b"field_elements", bytes);
+    }
+
+    fn absorb_elem<F: BinaryFieldElement>(&mut self, elem: F) {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(&elem as *const F as *const u8, core::mem::size_of::<F>())
+        };
+        self.absorb_labeled(b"field_element", bytes);
+    }
+
+    fn absorb_bytes(&mut self, label: &[u8], data: &[u8]) {
+        self.absorb_labeled(label, data);
+    }
+
+    fn get_challenge<F: BinaryFieldElement>(&mut self) -> F {
+        let mut xof = Blake3Squeeze::from_cv(self.ratchet_cv());
+        let mut bytes = [0u8; 32];
+        let n = core::mem::size_of::<F>();
+        xof.fill_bytes(&mut bytes[..n]);
+        elem_from_le_bytes(&bytes[..n])
+    }
+
+    fn get_query(&mut self, max: usize) -> usize {
+        let mut xof = Blake3Squeeze::from_cv(self.ratchet_cv());
+        (xof.next_u64() as usize) % max
+    }
+
+    fn get_distinct_queries(&mut self, max: usize, count: usize) -> Vec<usize> {
+        let actual_count = count.min(max);
+        let mut queries = Vec::with_capacity(actual_count);
+        let mut xof = Blake3Squeeze::from_cv(self.ratchet_cv());
+        while queries.len() < actual_count {
+            let q = (xof.next_u64() as usize) % max;
+            if !queries.contains(&q) {
+                queries.push(q);
+            }
+        }
+        queries.sort_unstable();
+        queries
+    }
+}
+
 /// Merlin-based Fiat-Shamir transcript (recommended, requires std and merlin feature)
 #[cfg(feature = "transcript-merlin")]
 pub struct MerlinTranscript {
@@ -452,6 +818,8 @@ impl Transcript for Blake2bTranscript {
 
 /// Factory for creating transcripts
 pub enum TranscriptType {
+    /// Bare-metal BLAKE3 sponge transcript (default, `no_std`, zero extra deps)
+    Blake3,
     #[cfg(feature = "transcript-merlin")]
     Merlin,
     Sha256(i32), // seed
@@ -459,8 +827,9 @@ pub enum TranscriptType {
     Blake2b,
 }
 
-/// Wrapper type that can hold either transcript implementation
+/// Wrapper type that can hold any supported transcript implementation
 pub enum FiatShamir {
+    Blake3(Blake3Transcript),
     #[cfg(feature = "transcript-merlin")]
     Merlin(MerlinTranscript),
     Sha256(Sha256Transcript),
@@ -468,10 +837,17 @@ pub enum FiatShamir {
     Blake2b(Blake2bTranscript),
 }
 
+impl Default for FiatShamir {
+    fn default() -> Self {
+        Self::new_blake3()
+    }
+}
+
 impl FiatShamir {
     /// Create a new transcript
     pub fn new(transcript_type: TranscriptType) -> Self {
         match transcript_type {
+            TranscriptType::Blake3 => FiatShamir::Blake3(Blake3Transcript::new(b"ligerito-v1")),
             #[cfg(feature = "transcript-merlin")]
             TranscriptType::Merlin => FiatShamir::Merlin(MerlinTranscript::new(b"ligerito-v1")),
             TranscriptType::Sha256(seed) => FiatShamir::Sha256(Sha256Transcript::new(seed)),
@@ -480,13 +856,23 @@ impl FiatShamir {
         }
     }
 
-    /// Create Merlin transcript (recommended, requires transcript-merlin feature)
+    /// Create BLAKE3 sponge transcript (default across native, WASM, and `no_std`)
+    pub fn new_blake3() -> Self {
+        Self::new(TranscriptType::Blake3)
+    }
+
+    /// Create BLAKE3 sponge transcript with a custom domain-separation label
+    pub fn new_blake3_with_domain(domain: &[u8]) -> Self {
+        FiatShamir::Blake3(Blake3Transcript::new(domain))
+    }
+
+    /// Create Merlin transcript (requires transcript-merlin feature)
     #[cfg(feature = "transcript-merlin")]
     pub fn new_merlin() -> Self {
         Self::new(TranscriptType::Merlin)
     }
 
-    /// Create SHA256 transcript with domain separation (recommended)
+    /// Create SHA256 transcript with domain separation
     pub fn new_sha256(seed: i32) -> Self {
         let mut transcript = Sha256Transcript::new(seed);
         transcript.julia_compatible = true;
@@ -512,6 +898,7 @@ impl FiatShamir {
 impl Transcript for FiatShamir {
     fn absorb_root(&mut self, root: &MerkleRoot) {
         match self {
+            FiatShamir::Blake3(t) => t.absorb_root(root),
             #[cfg(feature = "transcript-merlin")]
             FiatShamir::Merlin(t) => t.absorb_root(root),
             FiatShamir::Sha256(t) => t.absorb_root(root),
@@ -522,6 +909,7 @@ impl Transcript for FiatShamir {
 
     fn absorb_elems<F: BinaryFieldElement>(&mut self, elems: &[F]) {
         match self {
+            FiatShamir::Blake3(t) => t.absorb_elems(elems),
             #[cfg(feature = "transcript-merlin")]
             FiatShamir::Merlin(t) => t.absorb_elems(elems),
             FiatShamir::Sha256(t) => t.absorb_elems(elems),
@@ -532,6 +920,7 @@ impl Transcript for FiatShamir {
 
     fn absorb_elem<F: BinaryFieldElement>(&mut self, elem: F) {
         match self {
+            FiatShamir::Blake3(t) => t.absorb_elem(elem),
             #[cfg(feature = "transcript-merlin")]
             FiatShamir::Merlin(t) => t.absorb_elem(elem),
             FiatShamir::Sha256(t) => t.absorb_elem(elem),
@@ -542,6 +931,7 @@ impl Transcript for FiatShamir {
 
     fn absorb_bytes(&mut self, label: &[u8], data: &[u8]) {
         match self {
+            FiatShamir::Blake3(t) => t.absorb_bytes(label, data),
             #[cfg(feature = "transcript-merlin")]
             FiatShamir::Merlin(t) => t.absorb_bytes(label, data),
             FiatShamir::Sha256(t) => t.absorb_bytes(label, data),
@@ -552,6 +942,7 @@ impl Transcript for FiatShamir {
 
     fn get_challenge<F: BinaryFieldElement>(&mut self) -> F {
         match self {
+            FiatShamir::Blake3(t) => t.get_challenge(),
             #[cfg(feature = "transcript-merlin")]
             FiatShamir::Merlin(t) => t.get_challenge(),
             FiatShamir::Sha256(t) => t.get_challenge(),
@@ -562,6 +953,7 @@ impl Transcript for FiatShamir {
 
     fn get_query(&mut self, max: usize) -> usize {
         match self {
+            FiatShamir::Blake3(t) => t.get_query(max),
             #[cfg(feature = "transcript-merlin")]
             FiatShamir::Merlin(t) => t.get_query(max),
             FiatShamir::Sha256(t) => t.get_query(max),
@@ -572,6 +964,7 @@ impl Transcript for FiatShamir {
 
     fn get_distinct_queries(&mut self, max: usize, count: usize) -> Vec<usize> {
         match self {
+            FiatShamir::Blake3(t) => t.get_distinct_queries(max, count),
             #[cfg(feature = "transcript-merlin")]
             FiatShamir::Merlin(t) => t.get_distinct_queries(max, count),
             FiatShamir::Sha256(t) => t.get_distinct_queries(max, count),

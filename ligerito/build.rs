@@ -8,12 +8,17 @@ fn main() {
         .map(|features| features.split(',').any(|f| f == "pclmulqdq"))
         .unwrap_or(false);
 
+    let has_std = std::env::var_os("CARGO_FEATURE_STD").is_some();
+    let has_hw_accel = std::env::var_os("CARGO_FEATURE_HARDWARE_ACCEL").is_some();
+
     // Check if we're in release mode
     let profile = std::env::var("PROFILE").unwrap_or_default();
     let is_release = profile == "release";
 
-    // Warn if building without SIMD on x86_64
-    if target_arch == "x86_64" && !has_pclmulqdq && is_release {
+    // With `std` + `hardware-accel`, runtime SIMD dispatch automatically activates
+    // AVX-512 / AVX2 / PCLMULQDQ / NEON+PMULL without RUSTFLAGS. Only warn if
+    // building without runtime dispatch (no_std without pclmulqdq, or hardware-accel disabled).
+    if target_arch == "x86_64" && !has_pclmulqdq && !(has_std && has_hw_accel) && is_release {
         println!("cargo:warning=");
         println!(
             "cargo:warning=╔═══════════════════════════════════════════════════════════════════╗"
