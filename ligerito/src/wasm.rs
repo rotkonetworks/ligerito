@@ -83,7 +83,7 @@ fn create_transcript(transcript_type: &str) -> Result<FiatShamir, JsValue> {
 /// # Arguments
 /// * `polynomial` - Polynomial coefficients as u32 array
 /// * `config_size` - Log2 of polynomial size (12, 20, or 24)
-/// * `transcript` - Optional transcript type: "sha256" (default), "merlin", or "blake2b"
+/// * `transcript` - Optional transcript type: "blake3" (default), "sha256", "merlin", or "blake2b"
 ///
 /// # Returns
 /// Serialized proof bytes
@@ -92,7 +92,7 @@ fn create_transcript(transcript_type: &str) -> Result<FiatShamir, JsValue> {
 /// ```javascript
 /// const polynomial = new Uint32Array(4096); // 2^12
 /// // Fill with data...
-/// const proof = prove(polynomial, 12, "sha256");
+/// const proof = prove(polynomial, 12, "blake3");
 /// ```
 #[wasm_bindgen]
 pub fn prove(
@@ -152,7 +152,7 @@ pub fn prove(
 /// # Arguments
 /// * `proof_bytes` - Serialized proof bytes (from `prove()`)
 /// * `config_size` - Log2 of polynomial size (12, 20, or 24)
-/// * `transcript` - Optional transcript type: "sha256" (default), "merlin", or "blake2b"
+/// * `transcript` - Optional transcript type: "blake3" (default), "sha256", "merlin", or "blake2b"
 ///   Must match the transcript used when generating the proof!
 ///
 /// # Returns
@@ -160,7 +160,7 @@ pub fn prove(
 ///
 /// # Example (JavaScript)
 /// ```javascript
-/// const isValid = verify(proofBytes, 12, "sha256");
+/// const isValid = verify(proofBytes, 12, "blake3");
 /// console.log('Valid:', isValid);
 /// ```
 #[wasm_bindgen]
@@ -231,7 +231,7 @@ pub fn get_polynomial_size(config_size: u8) -> Result<usize, JsValue> {
 /// # Arguments
 /// * `config_size` - Log2 of polynomial size (12, 16, 20, 24, 28, 30)
 /// * `seed` - Random seed for reproducibility
-/// * `transcript` - Optional transcript type: "sha256" (default), "merlin", or "blake2b"
+/// * `transcript` - Optional transcript type: "blake3" (default), "sha256", "merlin", or "blake2b"
 ///
 /// # Returns
 /// Serialized proof bytes

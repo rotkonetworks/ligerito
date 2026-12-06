@@ -11,7 +11,7 @@ import { startWorkers } from './snippets/wasm-bindgen-rayon-38edf6e439f6d70d/src
  * # Arguments
  * * `config_size` - Log2 of polynomial size (12, 16, 20, 24, 28, 30)
  * * `seed` - Random seed for reproducibility
- * * `transcript` - Optional transcript type: "sha256" (default), "merlin", or "blake2b"
+ * * `transcript` - Optional transcript type: "blake3" (default), "sha256", "merlin", or "blake2b"
  *
  * # Returns
  * Serialized proof bytes
@@ -72,7 +72,7 @@ export function initThreadPool(num_threads) {
  * # Arguments
  * * `polynomial` - Polynomial coefficients as u32 array
  * * `config_size` - Log2 of polynomial size (12, 20, or 24)
- * * `transcript` - Optional transcript type: "sha256" (default), "merlin", or "blake2b"
+ * * `transcript` - Optional transcript type: "blake3" (default), "sha256", "merlin", or "blake2b"
  *
  * # Returns
  * Serialized proof bytes
@@ -81,7 +81,7 @@ export function initThreadPool(num_threads) {
  * ```javascript
  * const polynomial = new Uint32Array(4096); // 2^12
  * // Fill with data...
- * const proof = prove(polynomial, 12, "sha256");
+ * const proof = prove(polynomial, 12, "blake3");
  * ```
  * @param {Uint32Array} polynomial
  * @param {number} config_size
@@ -108,7 +108,7 @@ export function prove(polynomial, config_size, transcript) {
  * # Arguments
  * * `proof_bytes` - Serialized proof bytes (from `prove()`)
  * * `config_size` - Log2 of polynomial size (12, 20, or 24)
- * * `transcript` - Optional transcript type: "sha256" (default), "merlin", or "blake2b"
+ * * `transcript` - Optional transcript type: "blake3" (default), "sha256", "merlin", or "blake2b"
  *   Must match the transcript used when generating the proof!
  *
  * # Returns
@@ -116,7 +116,7 @@ export function prove(polynomial, config_size, transcript) {
  *
  * # Example (JavaScript)
  * ```javascript
- * const isValid = verify(proofBytes, 12, "sha256");
+ * const isValid = verify(proofBytes, 12, "blake3");
  * console.log('Valid:', isValid);
  * ```
  * @param {Uint8Array} proof_bytes
@@ -225,7 +225,7 @@ function __wbg_get_imports(memory) {
             const ret = result;
             return ret;
         },
-        __wbg_log_53c1030b897d52b7: function(arg0, arg1) {
+        __wbg_log_d2feb4054f621de1: function(arg0, arg1) {
             console.log(getStringFromWasm0(arg0, arg1));
         },
         __wbg_new_227d7c05414eb861: function() {

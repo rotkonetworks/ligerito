@@ -12,7 +12,7 @@
 </head>
 <body>
 <div class="terminal">
-<div class="header">ligerito-wasm v0.7.1 | polynomial commitment prover/verifier</div>
+<div class="header">ligerito-wasm v0.9.0 | polynomial commitment prover/verifier</div>
 <div class="status" id="status">initializing wasm module...</div>
 <div id="perf-tips">
   <details>
@@ -22,23 +22,24 @@
       <ul>
         <li>Uses WASM SIMD128 for ~2x speedup over scalar</li>
         <li>Multi-threaded via Web Workers (requires SharedArrayBuffer)</li>
-        <li>2^20 proof: ~1-2s (vs ~50ms native with AVX-512)</li>
+        <li>2^20 proof: ~400ms (vs ~12ms native with AVX-512)</li>
         <li>Best in Chrome/Edge with hardware acceleration enabled</li>
       </ul>
-      <p><strong>Native CLI (3-10x faster):</strong></p>
+      <p><strong>Native CLI (runtime-dispatched AVX-512 / AVX2 / NEON, no RUSTFLAGS needed):</strong></p>
       <pre>
-# Install with native CPU optimizations
-RUSTFLAGS="-C target-cpu=native" cargo install ligerito
+# Install CLI
+cargo install ligerito
 
 # Generate polynomial and prove
 ligerito generate --size 20 > poly.bin
-ligerito prove --size 20 --transcript sha256 < poly.bin > proof.bin
+ligerito prove --size 20 --transcript blake3 < poly.bin > proof.bin
 
 # Verify (works with proofs from this demo!)
-ligerito verify --size 20 --transcript sha256 < proof.bin</pre>
+ligerito verify --size 20 --transcript blake3 < proof.bin</pre>
       <p><strong>Transcript Compatibility:</strong></p>
       <ul>
-        <li><code>sha256</code> - Default, works everywhere, CLI compatible</li>
+        <li><code>blake3</code> - Default (v0.9.0), bare-metal sponge, CLI compatible</li>
+        <li><code>sha256</code> - Legacy / interop, works everywhere</li>
         <li><code>merlin</code> - Zcash/Dalek standard, stronger domain separation</li>
         <li><code>blake2b</code> - Optimized for Substrate runtimes</li>
         <li>Use <code>--transcript TYPE</code> in CLI to match this demo</li>
@@ -62,7 +63,8 @@ ligerito verify --size 20 --transcript sha256 < proof.bin</pre>
   </label>
   <label style="margin-left: 20px;">transcript:
     <select id="config-transcript">
-      <option value="sha256" selected>SHA256 (default, CLI compatible)</option>
+      <option value="blake3" selected>BLAKE3 (default, CLI compatible)</option>
+      <option value="sha256">SHA256 (legacy / interop)</option>
       <option value="merlin">Merlin (Zcash/Dalek standard)</option>
       <option value="blake2b">BLAKE2b (Substrate optimized)</option>
     </select>
@@ -107,7 +109,7 @@ ligerito verify --size 20 --transcript sha256 < proof.bin</pre>
 </div>
 
 <div class="footer">
-  powered by ligerito v0.7.1 | rust + wasm |
+  powered by ligerito v0.9.0 | rust + wasm |
   <a href="https://angeris.github.io/papers/ligerito.pdf">paper</a> |
   <a href="https://github.com/rotkonetworks/ligerito">github</a> |
   <a href="https://crates.io/crates/ligerito">crates.io</a> |
@@ -121,7 +123,7 @@ import init, { get_polynomial_size, prove, verify, initThreadPool } from './lige
 let polynomial = null;
 let proof = null;
 let configSize = 20;
-let transcript = 'sha256';
+let transcript = 'blake3';
 let numThreads = navigator.hardwareConcurrency || 4;
 
 // Initialize WASM and thread pool for parallel proving

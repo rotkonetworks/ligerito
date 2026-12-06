@@ -2,17 +2,14 @@
 
 polynomial commitment scheme over binary extension fields.
 
-> **⚠️ IMPORTANT:** For optimal performance (3x speedup), install with native CPU optimizations:
-> ```bash
-> RUSTFLAGS="-C target-cpu=native" cargo install ligerito
-> ```
-> Without this flag, the prover will be significantly slower. See [installation](#installation) for details.
+> **Note on SIMD:** Runtime CPU feature dispatch is enabled by default under `std` + `hardware-accel` — plain `cargo build --release` / `cargo install ligerito` automatically uses AVX-512 + VPCLMULQDQ, AVX2, PCLMULQDQ (x86_64), or NEON + PMULL (Apple Silicon / AArch64). Passing `RUSTFLAGS="-C target-cpu=native"` is optional for an extra ~15–20% gain from auto-vectorization (and required for compile-time SIMD in `no_std` builds).
 
 ## what it's good for
 
-- committing to large polynomials with small proofs (~150 KB for 2^20 polynomial)
-- fast proving on modern cpus with simd (**50ms for 1M elements** on AVX-512, SMT off)
-- tiered simd: AVX-512 → AVX2 → SSE → scalar fallback
+- committing to large polynomials with small proofs (~149 KB for 2^20 polynomial)
+- fast proving on modern cpus with runtime-dispatched pluggable simd (**12–14 ms for 1M elements** on AVX-512)
+- tiered simd: AVX-512 + VPCLMULQDQ → AVX2 + VPCLMULQDQ → SSE + PCLMULQDQ / AArch64 NEON + PMULL → WASM SIMD128 → scalar fallback
+- bare-metal BLAKE3 sponge default transcript (zero external deps, `no_std` + WASM compatible), with optional SHA-256, Merlin, and BLAKE2b transcripts
 - verifier-only builds for constrained environments (polkavm, wasm, embedded)
 - transparent setup (no trusted setup required)
 - enabling verifiable light client p2p networks
@@ -29,7 +26,7 @@ polynomial commitment scheme over binary extension fields.
 **add to Cargo.toml:**
 ```toml
 [dependencies]
-ligerito = "0.3.1"
+ligerito = "0.9"
 ```
 
 **⚠️ for development:** clone the workspace to get automatic native optimizations:
@@ -66,15 +63,19 @@ assert!(valid);
 ### transcript backends
 
 ```rust
-// sha256 (default, no extra deps, works in no_std)
+// blake3 sponge (default — bare-metal, zero extra deps, works in no_std & wasm)
+use ligerito::{prove, verify};
+let proof = prove(&config, &poly).unwrap();
+let valid = verify(&verifier_config, &proof).unwrap();
+
+// sha256 (legacy / interop, always available)
 use ligerito::{prove_sha256, verify_sha256};
 let proof = prove_sha256(&config, &poly).unwrap();
 let valid = verify_sha256(&verifier_config, &proof).unwrap();
 
-// merlin (requires std + transcript-merlin feature)
-use ligerito::{prove, verify};
-let proof = prove(&config, &poly).unwrap();
-let valid = verify(&verifier_config, &proof).unwrap();
+// merlin (requires std + transcript-merlin) / blake2b (requires transcript-blake2b)
+use ligerito::{prove_with_transcript, verify_with_transcript, FiatShamir};
+let proof = prove_with_transcript(&config, &poly, FiatShamir::new_blake3()).unwrap();
 ```
 
 ### supported sizes
@@ -168,7 +169,11 @@ cat poly.bin | ligerito prove --size 20 | ligerito verify --size 20
 prover and verifier must use the same transcript backend:
 
 ```bash
-# sha256 (default)
+# blake3 (default)
+ligerito prove --size 20 --transcript blake3 < poly.bin > proof.bin
+ligerito verify --size 20 --transcript blake3 < proof.bin
+
+# sha256 (legacy / interop)
 ligerito prove --size 20 --transcript sha256 < poly.bin > proof.bin
 ligerito verify --size 20 --transcript sha256 < proof.bin
 
@@ -235,9 +240,11 @@ cat test.bin | ligerito prove --size 12 | ligerito verify --size 12
 - `prover` (default): include proving functionality
 - `verifier-only`: minimal verifier build
 - `parallel` (default): multi-threaded with rayon
-- `hardware-accel` (default): simd acceleration
+- `hardware-accel` (default): runtime-dispatched pluggable simd acceleration (AVX-512, AVX2, PCLMULQDQ, AArch64 NEON+PMULL, WASM SIMD128)
+- `transcript-blake3`: bare-metal blake3 sponge transcript (default, always available)
 - `transcript-sha256`: sha256 transcript (always available)
 - `transcript-merlin`: merlin transcript (requires std)
+- `transcript-blake2b`: blake2b transcript (substrate)
 - `cli`: command-line binary
 - `wasm`: browser support with wasm-bindgen
 - `wasm-parallel`: multi-threaded WASM via Web Workers (requires SharedArrayBuffer)
@@ -272,14 +279,15 @@ wasm simd128 optimizations:
 
 ### benchmark results
 
-ligerito 0.8.0, amd ryzen 9 7945hx (16 cores / 32 threads, AVX-512 + VPCLMULQDQ),
-`-C target-cpu=native`, SHA-256 transcript, autosized configs, median of 5:
+ligerito 0.9.0, amd ryzen 9 7945hx (16 cores / 32 threads, AVX-512 + VPCLMULQDQ),
+BLAKE3 default transcript, autosized configs:
 
-| size | data | prove | verify | proof size |
-|------|------|-------|--------|------------|
-| 2^20 | 4 MB | 15 ms | 2.4 ms | 144 KB |
-| 2^24 | 64 MB | 230 ms | 3.9 ms | 237 KB |
-| 2^25 | 128 MB | 465 ms | 5.6 ms | 267 KB |
+| size | data | build | prove (min / avg) | verify (min / avg) | proof size |
+|------|------|-------|-------------------|--------------------|------------|
+| 2^20 | 4 MB | plain `cargo run --release` | 13.6 ms / 14.9 ms | 1.19 ms / 1.36 ms | 149 KB |
+| 2^20 | 4 MB | `-C target-cpu=native` | 11.7 ms / 12.5 ms | 0.99 ms / 1.11 ms | 149 KB |
+| 2^24 | 64 MB | plain `cargo run --release` | 203.9 ms / 206.9 ms | 1.84 ms / 1.87 ms | 244 KB |
+| 2^24 | 64 MB | `-C target-cpu=native` | 157.3 ms / 163.8 ms | — | 244 KB |
 
 in the browser (wasm, SIMD128, 32 workers): 2^20 proves in ~400 ms and verifies in ~20 ms.
 
