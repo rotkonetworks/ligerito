@@ -591,7 +591,7 @@ where
 #[cfg(feature = "postcard-serde")]
 pub fn proof_to_bytes<T, U>(
     proof: &FinalizedLigeritoProof<T, U>,
-) -> crate::Result<alloc::vec::Vec<u8>>
+) -> crate::Result<Vec<u8>>
 where
     T: BinaryFieldElement + Send + Sync + serde::Serialize,
     U: BinaryFieldElement + Send + Sync + serde::Serialize,
