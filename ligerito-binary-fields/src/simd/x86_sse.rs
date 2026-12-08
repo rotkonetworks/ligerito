@@ -111,7 +111,7 @@ impl BinarySimd for NativeX86Sse {
     }
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "pclmulqdq")]
 pub(crate) unsafe fn ghash_mul_xmm(a: __m128i, b: __m128i, poly: __m128i) -> __m128i {
     let d0 = _mm_clmulepi64_si128(a, b, 0x00);
@@ -129,7 +129,7 @@ pub(crate) unsafe fn ghash_mul_xmm(a: __m128i, b: __m128i, poly: __m128i) -> __m
     )
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "pclmulqdq")]
 pub(crate) unsafe fn ghash_mul_xmm_karatsuba(
     a: __m128i,
@@ -320,7 +320,7 @@ pub(crate) unsafe fn fft_layer_gf128_half1_sse_impl(
     }
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "pclmulqdq,sse4.1")]
 unsafe fn reduce_gf32_lanes_128(p: __m128i) -> __m128i {
     let hi = _mm_srli_epi64(p, 32);

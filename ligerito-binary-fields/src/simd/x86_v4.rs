@@ -122,7 +122,7 @@ impl BinarySimd for NativeX86V4 {
     }
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
 unsafe fn ghash_mul_zmm(a: __m512i, b: __m512i, poly: __m512i) -> __m512i {
     let d0 = _mm512_clmulepi64_epi128(a, b, 0x00);
@@ -144,7 +144,7 @@ unsafe fn ghash_mul_zmm(a: __m512i, b: __m512i, poly: __m512i) -> __m512i {
     )
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
 unsafe fn ghash_mul_zmm_karatsuba(
     a: __m512i,
@@ -414,7 +414,7 @@ pub unsafe fn fft_butterfly_gf32_avx512_impl(
     let wp = w.as_mut_ptr() as *mut u32;
     let lam = _mm512_set1_epi64(lambda.poly().value() as i64);
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx512f")]
     unsafe fn reduce(p: __m512i) -> __m512i {
         let hi = _mm512_srli_epi64(p, 32);
@@ -437,7 +437,7 @@ pub unsafe fn fft_butterfly_gf32_avx512_impl(
         )
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
     unsafe fn products8(lam: __m512i, w8: __m256i) -> __m256i {
         let wl = _mm512_cvtepu32_epi64(w8);

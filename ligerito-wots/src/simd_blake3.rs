@@ -601,7 +601,7 @@ pub mod avx512 {
 
     /// Specialized 7-round 16-way BLAKE3 compression for 48-byte chain steps (`m[12..16] == 0`),
     /// returning the first 4 output words (`s[0..4] ^ s[8..12]`).
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx512f")]
     unsafe fn compress16_chain_48(m: &[__m512i; 12]) -> [__m512i; 4] {
         let zero = _mm512_setzero_si512();
@@ -1187,7 +1187,7 @@ pub mod avx2 {
 
     use super::{BLAKE3_IV, ChainJob, FLAG_CHAIN_STEP, FLAG_MSG_SALT, MSG_SCHEDULE};
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn compress8_chain_48(m: &[__m256i; 12]) -> [__m256i; 4] {
         let zero = _mm256_setzero_si256();
@@ -1608,7 +1608,7 @@ pub mod neon {
 
     const ROT8_TABLE: [u8; 16] = [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12];
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn compress4_chain_48(m: &[uint32x4_t; 12], tbl: uint8x16_t) -> [uint32x4_t; 4] {
         let zero = vdupq_n_u32(0);

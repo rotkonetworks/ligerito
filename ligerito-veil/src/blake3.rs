@@ -591,7 +591,7 @@ pub mod avx512 {
         MSG_SCHEDULE,
     };
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx512f")]
     unsafe fn transpose_4_rows(
         r0: __m512i,
@@ -611,7 +611,7 @@ pub mod avx512 {
         ]
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx512f")]
     unsafe fn load_transposed16(blocks: &[[u32; 16]; 16]) -> [__m512i; 16] {
         let g0 = transpose_4_rows(
@@ -653,7 +653,7 @@ pub mod avx512 {
         m
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx512f")]
     unsafe fn run_rounds16(v: &mut [__m512i; 16], m: &[__m512i; 16]) {
         macro_rules! g16 {
@@ -949,31 +949,31 @@ pub mod avx2 {
         MSG_SCHEDULE,
     };
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn ror16(x: __m256i, shuf16: __m256i) -> __m256i {
         _mm256_shuffle_epi8(x, shuf16)
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn ror12(x: __m256i) -> __m256i {
         _mm256_or_si256(_mm256_srli_epi32(x, 12), _mm256_slli_epi32(x, 20))
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn ror8(x: __m256i, shuf8: __m256i) -> __m256i {
         _mm256_shuffle_epi8(x, shuf8)
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn ror7(x: __m256i) -> __m256i {
         _mm256_or_si256(_mm256_srli_epi32(x, 7), _mm256_slli_epi32(x, 25))
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn transpose_4x4_256(
         r0: __m256i,
@@ -993,7 +993,7 @@ pub mod avx2 {
         ]
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn load_transposed8(blocks: &[[u32; 16]; 8]) -> [__m256i; 16] {
         let mut m = [_mm256_setzero_si256(); 16];
@@ -1019,7 +1019,7 @@ pub mod avx2 {
         m
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn run_rounds8(v: &mut [__m256i; 16], m: &[__m256i; 16]) {
         let shuf16 = _mm256_set_epi8(
@@ -1202,31 +1202,31 @@ pub mod neon {
 
     const ROT8_TABLE: [u8; 16] = [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12];
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn ror16(x: uint32x4_t) -> uint32x4_t {
         unsafe { vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x))) }
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn ror12(x: uint32x4_t) -> uint32x4_t {
         unsafe { vsriq_n_u32::<12>(vshlq_n_u32::<20>(x), x) }
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn ror8(x: uint32x4_t, tbl: uint8x16_t) -> uint32x4_t {
         unsafe { vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(x), tbl)) }
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn ror7(x: uint32x4_t) -> uint32x4_t {
         unsafe { vsriq_n_u32::<7>(vshlq_n_u32::<25>(x), x) }
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn transpose4(
         r0: uint32x4_t,
@@ -1260,7 +1260,7 @@ pub mod neon {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn load_transposed4(blocks: &[[u32; 16]; 8], first: usize) -> [uint32x4_t; 16] {
         unsafe {
@@ -1285,7 +1285,7 @@ pub mod neon {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn run_rounds2(
         va: &mut [uint32x4_t; 16],

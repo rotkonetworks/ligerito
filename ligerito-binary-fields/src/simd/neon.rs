@@ -110,7 +110,7 @@ impl BinarySimd for NativeNeon {
     }
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "neon,aes")]
 unsafe fn pmull(x: u64, y: u64) -> uint64x2_t {
     transmute::<u128, uint64x2_t>(vmull_p64(x, y))

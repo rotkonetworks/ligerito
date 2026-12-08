@@ -118,7 +118,7 @@ impl BinarySimd for NativeX86V3 {
     }
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2,vpclmulqdq")]
 pub(crate) unsafe fn ghash_mul_ymm(a: __m256i, b: __m256i, poly: __m256i) -> __m256i {
     let d0 = _mm256_clmulepi64_epi128(a, b, 0x00);
@@ -136,7 +136,7 @@ pub(crate) unsafe fn ghash_mul_ymm(a: __m256i, b: __m256i, poly: __m256i) -> __m
     )
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2,vpclmulqdq")]
 pub(crate) unsafe fn ghash_mul_ymm_karatsuba(
     a: __m256i,
@@ -358,7 +358,7 @@ pub(crate) unsafe fn fft_layer_gf128_half1_avx2_impl(
     }
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn reduce_gf32_lanes_256(p: __m256i) -> __m256i {
     let hi = _mm256_srli_epi64(p, 32);
@@ -398,7 +398,7 @@ pub unsafe fn fft_butterfly_gf32_avx2_impl(
     let wp = w.as_mut_ptr() as *mut u32;
     let lam = _mm256_set1_epi64x(lambda.poly().value() as i64);
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2,vpclmulqdq")]
     unsafe fn products4(lam: __m256i, w4: __m128i) -> __m128i {
         let wl = _mm256_cvtepu32_epi64(w4); // [w0, w1 | w2, w3]
