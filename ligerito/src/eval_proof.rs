@@ -70,7 +70,8 @@ pub(crate) fn absorb_claims<T: BinaryFieldElement>(
 /// Compute the batched eq table: Q[j] = Σ_k α_k · eq(z_k, j)
 /// where j ranges over [0, N) and z_k is the binary representation of claim indices.
 ///
-/// eq(z, x) = Π_i (z_i·x_i + (1+z_i)(1+x_i)) for binary field
+/// Over the boolean hypercube `{0,1}^n`, `eq(z_k, j) = 1` iff `j == z_k` and `0` otherwise,
+/// so `Q` is simply the sparse sum of `α_k` at each `claim.index` in O(|claims|) field ops.
 pub fn compute_batched_eq<T, U>(claims: &[EvalClaim<T>], alphas: &[U], n: usize) -> Vec<U>
 where
     T: BinaryFieldElement,
@@ -78,37 +79,9 @@ where
 {
     let size = 1usize << n;
     let mut q = vec![U::zero(); size];
-
     for (claim, &alpha) in claims.iter().zip(alphas.iter()) {
-        // Build eq(z_k, ·) via tensor product expansion
-        let mut eq_table = vec![U::zero(); size];
-        eq_table[0] = U::one();
-        let z = claim.index;
-
-        for i in 0..n {
-            let bit = (z >> i) & 1;
-            let half = 1usize << i;
-            // Process in reverse so j+half writes don't clobber unread entries
-            for j in (0..half).rev() {
-                let val = eq_table[j];
-                if bit == 1 {
-                    // eq_bit(1, 0) = 0, eq_bit(1, 1) = 1
-                    eq_table[j + half] = val; // x_i = 1: keep
-                    eq_table[j] = U::zero(); // x_i = 0: zero
-                } else {
-                    // eq_bit(0, 0) = 1, eq_bit(0, 1) = 0
-                    eq_table[j + half] = U::zero(); // x_i = 1: zero
-                                                    // eq_table[j] unchanged: x_i = 0: keep
-                }
-            }
-        }
-
-        // Accumulate: Q += α_k · eq_k
-        for j in 0..size {
-            q[j] = q[j].add(&alpha.mul(&eq_table[j]));
-        }
+        q[claim.index] = q[claim.index].add(&alpha);
     }
-
     q
 }
 

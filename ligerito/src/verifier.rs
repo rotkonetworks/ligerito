@@ -175,15 +175,17 @@ fn open_round<F: BinaryFieldElement>(
 /// `claim == ⟨yr, B⟩` (B = folded, glued batched generator rows, computed
 /// here from the opened rows) and, per final query, the Ligero row check
 /// `⟨row_q, eq(ρ)⟩ == Enc(yr)[q]`.
-fn verify_inner<T, U>(
+fn verify_inner<T, U, F, S>(
     config: &VerifierConfig,
     proof: &FinalizedLigeritoProof<T, U>,
-    claims: &[EvalClaim<T>],
-    fs: &mut impl Transcript,
-) -> crate::Result<bool>
+    fs: &mut F,
+    select_claims: S,
+) -> crate::Result<Option<Vec<EvalClaim<T>>>>
 where
     T: BinaryFieldElement + Send + Sync,
     U: BinaryFieldElement + Send + Sync + From<T>,
+    F: Transcript,
+    S: FnOnce(&mut F) -> Option<Vec<EvalClaim<T>>>,
 {
     if !config.is_well_formed() {
         return Err(crate::LigeritoError::InvalidProof);
@@ -191,20 +193,26 @@ where
     let steps = config.recursive_steps;
     let last = steps - 1;
     let n_total = config.poly_log_size();
-    let expected_eval_rounds = if claims.is_empty() { 0 } else { config.initial_k };
     if proof.recursive_commitments.len() != steps
         || proof.recursive_proofs.len() != steps - 1
         || proof.sumcheck_transcript.transcript.len() != config.ks.iter().sum::<usize>()
-        || proof.eval_rounds.len() != expected_eval_rounds
         || proof.final_ligero_proof.yr.len() != 1 << config.log_dims[last]
-        || claims.iter().any(|c| c.index >> n_total != 0)
     {
-        return Ok(false);
+        return Ok(None);
     }
 
     config.absorb_into(fs);
     fs.absorb_root(&proof.initial_ligero_cm.root);
-    absorb_claims(fs, claims);
+    let Some(claims) = select_claims(fs) else {
+        return Ok(None);
+    };
+    let expected_eval_rounds = if claims.is_empty() { 0 } else { config.initial_k };
+    if proof.eval_rounds.len() != expected_eval_rounds
+        || claims.iter().any(|c| c.index >> n_total != 0)
+    {
+        return Ok(None);
+    }
+    absorb_claims(fs, &claims);
 
     // Initial challenges ρ_0, from the eval sumcheck when there are claims.
     let mut sum = U::zero();
@@ -221,7 +229,7 @@ where
         }
         for round in &proof.eval_rounds {
             if round.s0.add(&round.s1) != sum {
-                return Ok(false);
+                return Ok(None);
             }
             fs.absorb_elem(round.s0);
             fs.absorb_elem(round.s1);
@@ -244,7 +252,7 @@ where
         config.initial_dim + LOG_INV_RATE,
         1 << config.initial_k,
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     let alpha = fs.get_challenge::<U>();
     let mut basis = FactoredBasis {
@@ -284,10 +292,10 @@ where
         let mut rs = Vec::with_capacity(config.ks[i]);
         for _ in 0..config.ks[i] {
             let Some(&coeffs) = rounds.next() else {
-                return Ok(false);
+                return Ok(None);
             };
             if coeffs.0.add(&coeffs.1) != sum {
-                return Ok(false);
+                return Ok(None);
             }
             fs.absorb_elem(coeffs.0);
             fs.absorb_elem(coeffs.1);
@@ -312,12 +320,12 @@ where
                 log_rows,
                 1 << config.ks[i],
             ) else {
-                return Ok(false);
+                return Ok(None);
             };
 
             // the sumcheck chain must end in the claimed folded message
             if basis.inner(&fin.yr) != sum {
-                return Ok(false);
+                return Ok(None);
             }
 
             // every opened row of the final commitment must agree with yr:
@@ -335,9 +343,9 @@ where
             #[cfg(not(feature = "parallel"))]
             let all_ok = queries.iter().zip(&fin.opened_rows).all(row_ok);
             if !all_ok {
-                return Ok(false);
+                return Ok(None);
             }
-            return Ok(true);
+            return Ok(Some(claims));
         }
 
         fs.absorb_root(&proof.recursive_commitments[i + 1].root);
@@ -351,7 +359,7 @@ where
             log_rows,
             1 << config.ks[i],
         ) else {
-            return Ok(false);
+            return Ok(None);
         };
         let alpha = fs.get_challenge::<U>();
         // β is drawn after s is absorbed, so add the rows unscaled and fix up
@@ -385,7 +393,7 @@ where
     T: BinaryFieldElement + Send + Sync,
     U: BinaryFieldElement + Send + Sync + From<T>,
 {
-    verify_inner(config, proof, &[], &mut fs)
+    verify_inner(config, proof, &mut fs, |_| Some(Vec::new())).map(|r| r.is_some())
 }
 
 /// Verify a proof from `prove_with_evaluations`: the commitment opens to a
@@ -403,7 +411,38 @@ where
     if claims.is_empty() {
         return Err(crate::LigeritoError::InvalidProof);
     }
-    verify_inner(config, proof, claims, &mut fs)
+    verify_inner(config, proof, &mut fs, |_| Some(claims.to_vec())).map(|r| r.is_some())
+}
+
+/// Verify a proof from `prove_with_post_commit_claims`: draws the post-commit challenge indices
+/// from `fs` right after absorbing `proof.initial_ligero_cm.root`, pairs them with `opened_values`,
+/// verifies the Ligerito opening, and returns `Ok(Some(claims))` iff valid.
+pub fn verify_with_post_commit_claims<T, U, F, S>(
+    config: &VerifierConfig,
+    proof: &FinalizedLigeritoProof<T, U>,
+    opened_values: &[T],
+    mut fs: F,
+    select_indices: S,
+) -> crate::Result<Option<Vec<EvalClaim<T>>>>
+where
+    T: BinaryFieldElement + Send + Sync,
+    U: BinaryFieldElement + Send + Sync + From<T>,
+    F: Transcript,
+    S: FnOnce(&mut F) -> Vec<usize>,
+{
+    verify_inner(config, proof, &mut fs, |tr| {
+        let indices = select_indices(tr);
+        if indices.len() != opened_values.len() {
+            return None;
+        }
+        Some(
+            indices
+                .into_iter()
+                .zip(opened_values.iter().copied())
+                .map(|(index, value)| EvalClaim { index, value })
+                .collect(),
+        )
+    })
 }
 
 /// SHA256-based verification for compatibility

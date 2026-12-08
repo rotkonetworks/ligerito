@@ -50,19 +50,21 @@ fn product_sumcheck_round<U: BinaryFieldElement>(
 /// With evaluation claims `P(z_k) = v_k`, the first `initial_k` challenges come
 /// from a product sumcheck on `Σ_x P(x)·Q(x)` (`Q = Σ α_k eq(z_k, ·)`) instead
 /// of the transcript directly, and its residual claim is glued in as well.
-fn prove_inner<T, U>(
+fn prove_inner<T, U, F, S>(
     config: &ProverConfig<T, U>,
     poly: &[T],
-    claims: &[EvalClaim<T>],
-    fs: &mut impl Transcript,
-) -> crate::Result<FinalizedLigeritoProof<T, U>>
+    fs: &mut F,
+    select_claims: S,
+) -> crate::Result<(FinalizedLigeritoProof<T, U>, Vec<EvalClaim<T>>)>
 where
     T: BinaryFieldElement + Send + Sync + bytemuck::Pod + 'static,
     U: BinaryFieldElement + Send + Sync + From<T> + bytemuck::Pod + 'static,
+    F: Transcript,
+    S: FnOnce(&mut F) -> Vec<EvalClaim<T>>,
 {
     config.validate()?;
     let vcfg = config.verifier_config();
-    if poly.len() != 1 << vcfg.poly_log_size() || claims.iter().any(|c| c.index >= poly.len()) {
+    if poly.len() != 1 << vcfg.poly_log_size() {
         return Err(crate::LigeritoError::InvalidProof);
     }
 
@@ -77,7 +79,11 @@ where
         root: wtns_0.tree.get_root(),
     };
     fs.absorb_root(&cm_0.root);
-    absorb_claims(fs, claims);
+    let claims = select_claims(fs);
+    if claims.iter().any(|c| c.index >= poly.len()) {
+        return Err(crate::LigeritoError::InvalidProof);
+    }
+    absorb_claims(fs, &claims);
 
     let mut proof = LigeritoProof::<T, U>::new();
     proof.initial_ligero_cm = Some(cm_0);
@@ -88,16 +94,59 @@ where
         let rho: Vec<U> = (0..config.initial_k).map(|_| fs.get_challenge()).collect();
         (partial_eval_lift(poly, &rho), rho, None)
     } else {
-        let mut v: Vec<U> = poly.iter().map(|&x| U::from(x)).collect();
+        // Sparse active-row sumcheck: Q is supported ONLY on rows containing at least one claim,
+        // so the first `initial_k` lsb folds never touch any inactive row. Bit-identical to the
+        // dense sumcheck while avoiding lifting/folding the full 2^n polynomial in U.
         let alphas: Vec<U> = (0..claims.len()).map(|_| fs.get_challenge()).collect();
-        let mut q = compute_batched_eq::<T, U>(claims, &alphas, vcfg.poly_log_size());
-        let mut rho = Vec::with_capacity(config.initial_k);
-        for _ in 0..config.initial_k {
-            let ((s0, s1, s2), r) = product_sumcheck_round(&mut v, &mut q, fs);
+        let k = config.initial_k;
+        let row_width = 1usize << k;
+        let col_mask = row_width - 1;
+
+        let mut active_rows: Vec<(usize, Vec<U>, Vec<U>)> = Vec::new();
+        for (claim, &alpha) in claims.iter().zip(alphas.iter()) {
+            let row_idx = claim.index >> k;
+            let col_idx = claim.index & col_mask;
+            if let Some(entry) = active_rows.iter_mut().find(|(r, _, _)| *r == row_idx) {
+                entry.2[col_idx] = entry.2[col_idx].add(&alpha);
+            } else {
+                let start = row_idx << k;
+                let v_row: Vec<U> = poly[start..start + row_width]
+                    .iter()
+                    .map(|&x| U::from(x))
+                    .collect();
+                let mut q_row = vec![U::zero(); row_width];
+                q_row[col_idx] = alpha;
+                active_rows.push((row_idx, v_row, q_row));
+            }
+        }
+
+        let mut rho = Vec::with_capacity(k);
+        for _ in 0..k {
+            let (mut s0, mut s1, mut s2) = (U::zero(), U::zero(), U::zero());
+            for (_, v_row, q_row) in &active_rows {
+                let (c0, c1, c2) = product_round_coeffs(v_row, q_row);
+                s0 = s0.add(&c0);
+                s1 = s1.add(&c1);
+                s2 = s2.add(&c2);
+            }
+            fs.absorb_elem(s0);
+            fs.absorb_elem(s1);
+            fs.absorb_elem(s2);
+            let r = fs.get_challenge::<U>();
             eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
             rho.push(r);
+            for (_, v_row, q_row) in &mut active_rows {
+                *v_row = fold_lsb(v_row, r);
+                *q_row = fold_lsb(q_row, r);
+            }
         }
-        (v, rho, Some(q))
+
+        let mut q_residual = vec![U::zero(); poly.len() >> k];
+        for (row_idx, _, q_row) in active_rows {
+            q_residual[row_idx] = q_row[0];
+        }
+        let v = partial_eval_lift(poly, &rho);
+        (v, rho, Some(q_residual))
     };
 
     // v_1 = v_0(ρ_0, ·)
@@ -165,7 +214,7 @@ where
             });
             let mut proof = finalize(proof)?;
             proof.eval_rounds = eval_rounds;
-            return Ok(proof);
+            return Ok((proof, claims));
         }
 
         let wtns_next = ligero_commit(
@@ -216,7 +265,7 @@ where
     T: BinaryFieldElement + Send + Sync + bytemuck::Pod + 'static,
     U: BinaryFieldElement + Send + Sync + From<T> + bytemuck::Pod + 'static,
 {
-    prove_inner(config, poly, &[], &mut fs)
+    prove_inner(config, poly, &mut fs, |_| Vec::new()).map(|(p, _)| p)
 }
 
 /// Prove the commitment together with evaluation claims `P(z_k) = v_k`.
@@ -233,7 +282,34 @@ where
     T: BinaryFieldElement + Send + Sync + bytemuck::Pod + 'static,
     U: BinaryFieldElement + Send + Sync + From<T> + bytemuck::Pod + 'static,
 {
-    prove_inner(config, poly, claims, &mut fs)
+    prove_inner(config, poly, &mut fs, |_| claims.to_vec()).map(|(p, _)| p)
+}
+
+/// Prove the commitment and open evaluation claims at indices chosen **after** the initial
+/// polynomial commitment root is absorbed into the Fiat-Shamir transcript.
+///
+/// Verify with `verify_with_post_commit_claims` using the same `select_indices` closure.
+pub fn prove_with_post_commit_claims<T, U, F, S>(
+    config: &ProverConfig<T, U>,
+    poly: &[T],
+    mut fs: F,
+    select_indices: S,
+) -> crate::Result<(FinalizedLigeritoProof<T, U>, Vec<EvalClaim<T>>)>
+where
+    T: BinaryFieldElement + Send + Sync + bytemuck::Pod + 'static,
+    U: BinaryFieldElement + Send + Sync + From<T> + bytemuck::Pod + 'static,
+    F: Transcript,
+    S: FnOnce(&mut F) -> Vec<usize>,
+{
+    prove_inner(config, poly, &mut fs, |tr| {
+        select_indices(tr)
+            .into_iter()
+            .map(|index| EvalClaim {
+                index,
+                value: if index < poly.len() { poly[index] } else { T::zero() },
+            })
+            .collect()
+    })
 }
 
 /// Main prover function using default bare-metal BLAKE3 sponge transcript

@@ -111,6 +111,7 @@ pub mod sumcheck_verifier;
 pub mod transcript;
 pub mod utils;
 pub mod verifier;
+pub mod zk;
 
 // Prover-only modules
 #[cfg(feature = "prover")]
@@ -180,7 +181,8 @@ pub use data_structures::*;
 // Prover exports (only with prover feature)
 #[cfg(feature = "prover")]
 pub use prover::{
-    prove, prove_blake3, prove_sha256, prove_with_evaluations, prove_with_transcript,
+    prove, prove_blake3, prove_sha256, prove_with_evaluations, prove_with_post_commit_claims,
+    prove_with_transcript,
 };
 
 // Verifier exports (always available)
@@ -190,8 +192,12 @@ pub use transcript::{
 };
 pub use verifier::{
     verify, verify_blake3, verify_complete, verify_complete_blake3, verify_complete_sha256,
-    verify_debug, verify_sha256, verify_with_evaluations, verify_with_transcript,
+    verify_debug, verify_sha256, verify_with_evaluations, verify_with_post_commit_claims,
+    verify_with_transcript,
 };
+pub use zk::{verify_zk_with_evaluations, ZkLayout, DEFAULT_ZK_BLINDING_COLS};
+#[cfg(feature = "prover")]
+pub use zk::{pack_zk_poly, prove_zk_with_evaluations, simulate_zk_with_evaluations};
 
 #[cfg(feature = "postcard-serde")]
 pub use verifier::{proof_to_bytes, verify_bytes};
