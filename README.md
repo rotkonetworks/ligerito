@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/ligerito.svg)](https://crates.io/crates/ligerito)
 [![docs.rs](https://docs.rs/ligerito/badge.svg)](https://docs.rs/ligerito)
 [![crates.io ligerito-veil](https://img.shields.io/crates/v/ligerito-veil.svg?label=ligerito-veil)](https://crates.io/crates/ligerito-veil)
-[![Lean 4](https://img.shields.io/badge/Lean%204-15%2F15%20jobs%20%7C%200%20sorry-brightgreen)](lean/)
+[![Lean 4](https://img.shields.io/badge/Lean%204-16%2F16%20jobs%20%7C%200%20sorry-brightgreen)](lean/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](Cargo.toml)
 
 **Fast, transparent polynomial commitments and post-quantum VEIL-ZK prefix-reveal signatures over binary extension fields `GF(2^32)` / `GF(2^128)`** — with zero-`RUSTFLAGS` pluggable SIMD across x86_64 and Apple Silicon / AArch64, full `#![no_std]` + WASM support, and a machine-checked **Lean 4** formal verification suite.
@@ -17,7 +17,8 @@
 - **12 ms proving, 1 ms verifying for 2²⁰ polynomials (4 MB, 149 KB proof)** using a bare-metal BLAKE3 sponge default transcript (zero extra deps, `no_std` + WASM compatible; SHA-256, Merlin, and BLAKE2b remain available).
 - **Sub-100 µs post-quantum VEIL-ZK signatures** ([`ligerito-veil`](ligerito-veil/)): `0.093 ms` sign and `0.043 ms` verify (`0 B` verifier allocations) on a single core — **9.4×–34.2× faster** than [`angeris/silly-ligerito-veil-signature`](https://github.com/angeris/silly-ligerito-veil-signature) under plain `cargo run --release` (**3.9×–9.9×** under `-C target-cpu=native`), with byte-identical proof sizes and a full constructive zero-knowledge simulator.
 - **Pluggable capability-token SIMD — zero `RUSTFLAGS` required**: modeled after `commonware-simd`, zero-sized execution tokens (`NativeX86V4`, `NativeX86V3`, `NativeX86Sse`, `NativeNeon`, `Portable`) perform runtime CPU feature detection under `std` and enter `#[target_feature]` **once** at the outer loop boundary (compile-time fallback under `no_std`). Plain `cargo build --release` gets full AVX-512 + VPCLMULQDQ / AVX2 / PCLMULQDQ on x86_64 and NEON + PMULL on Apple Silicon / AArch64.
-- **Machine-checked Lean 4 formal verification** ([`lean/`](lean/)): **15/15 Lake jobs, 0 `sorry`s, standard axioms only** — proving VEIL completeness/soundness/single- & multi-use perfect ZK, `ligerito-merkle` `verify_batch` + Graypaper `trace` soundness & completeness, LCH Additive NTT linearity, concrete verifier refinement, zero-axiom `decide` security parameter tables, and bit-for-bit Rust ↔ Lean cross-checks.
+- **16-way in-register BLAKE3 WOTS+C, chained accounts & 2-level Simplex consensus** ([`ligerito-wots`](ligerito-wots/)): zero-`RUSTFLAGS` 16-way AVX-512F / 8-way AVX2 / 4-way NEON WOTS+C (`272 B` standard & `256 B` compact mode) with **24.67 µs** single verify and **14.09 µs/sig** 67-signer batch verify (**3.1× faster** than SHA-256 `hash_many x16` in `commonwarexyz/monorepo#6022`), plus **25.22 µs/sig** on AVX2-only and a 2-level `EpochTree` scaling `2²²` views to **~3.9 min (1 core) / 14.4 s (32 threads)**.
+- **Machine-checked Lean 4 formal verification** ([`lean/`](lean/)): **16/16 Lake jobs, 0 `sorry`s, standard axioms only** — proving VEIL completeness/soundness/single- & multi-use perfect ZK, `ligerito-merkle` `verify_batch` + Graypaper `trace`, `ligerito-wots` WOTS+C fixed-sum/compact unforgeability + chained account replay impossibility + 2-level Merkle soundness, LCH Additive NTT linearity, concrete verifier refinement, zero-axiom `decide` security parameter tables, and bit-for-bit Rust ↔ Lean cross-checks.
 - **`#![no_std]` + `alloc` everywhere**: minimal `verifier-only` builds for PolkaVM, Substrate runtimes, embedded targets, and single-/multi-threaded WebAssembly.
 
 ---
@@ -31,7 +32,8 @@
 | [`ligerito-merkle`](ligerito-merkle/) | [![ligerito-merkle](https://img.shields.io/crates/v/ligerito-merkle.svg)](https://crates.io/crates/ligerito-merkle) | BLAKE3 binary Merkle trees, hardened deduplicated `BatchedMerkleProof`, and Graypaper `trace` (formally verified in Lean 4) | yes |
 | [`ligerito-reed-solomon`](ligerito-reed-solomon/) | [![ligerito-reed-solomon](https://img.shields.io/crates/v/ligerito-reed-solomon.svg)](https://crates.io/crates/ligerito-reed-solomon) | Binary-field Reed-Solomon encoder using outer-boundary SIMD dispatch | yes |
 | [`ligerito-veil`](ligerito-veil/) | [![ligerito-veil](https://img.shields.io/crates/v/ligerito-veil.svg)](https://crates.io/crates/ligerito-veil) | VEIL-ZK Ligerito prefix-reveal signatures (`Udr128`, `FastUdr128`, `Slim128`, `Multi4Udr128`), constructive ZK simulator, 16-way AVX-512 / 8-way AVX2 / 8-way NEON BLAKE3 | yes |
-| [`lean/`](lean/) | — | Zero-dependency Lean 4 formal verification suite (12 modules, 0 `sorry`s) | — |
+| [`ligerito-wots`](ligerito-wots/) | *(workspace)* | 128-bit BLAKE3 WOTS+C (`272 B` & compact `256 B`), chained accounts (`288 B`), 2-level per-view Merkle `EpochTree` + Simplex votes, 16-way in-register AVX-512F / 8-way AVX2 / 4-way NEON | yes |
+| [`lean/`](lean/) | — | Zero-dependency Lean 4 formal verification suite (13 modules, 16/16 jobs, 0 `sorry`s) | — |
 
 ---
 
@@ -144,6 +146,21 @@ Head-to-head on the same CPU against [`angeris/silly-ligerito-veil-signature`](h
 
 *On Apple Silicon / AArch64, `NativeNeon` (6-PMULL GHASH) and `Blake3Neon` (8-way NEON) activate automatically via `is_aarch64_feature_detected!` with zero `RUSTFLAGS`.*
 
+### `ligerito-wots` 128-bit BLAKE3 WOTS+C & Simplex Consensus (plain `cargo run --release`, zero `RUSTFLAGS`)
+
+Filling in the 16-way short-message BLAKE3 kernel row for [`commonwarexyz/monorepo#6022`](https://github.com/commonwarexyz/monorepo/issues/6022):
+
+| Benchmark | `ligerito-wots` (BLAKE3) | Commonware #6022 baseline | Speedup |
+|---|---:|---:|---:|
+| Single WOTS+C verify (`272 B`, 2,040 hashes, 1 core) | **24.67 µs** (avg 25.15 µs) | 70 µs (SHA-256) / 136 µs (BLAKE3) / 654 µs (Keccak) | **2.8× / 5.5× / 26.5×** |
+| Batch WOTS+C verify (`67` signers, AVX-512, 1 core) | **0.944 ms (14.09 µs/sig)** | 44 µs/sig (SHA-256 `hash_many x16`) | **3.1×** |
+| Batch WOTS+C verify (`667` signers, AVX-512, 1 core) | **9.545 ms (14.31 µs/sig)** | — | `7.01 ns/hash` |
+| Compact WOTS+C (`256 B`, `L = 15` + 8 zero bits, 67 signers) | **0.889 ms (13.27 µs/sig)** | — | `6.94 ns/hash` |
+| Batch pool (`67` signers, **AVX2-only**, 1 core) | **1.690 ms (25.22 µs/sig)** | 44 µs/sig (SHA-256 `hash_many x16`) | **1.7×** |
+| Batch pool (`67` signers, **AVX-512**, 1 core) | **0.871 ms (13.00 µs/sig)** | 11.427 ms scalar (`83.60 ns/hash`) | **13.1× vs scalar** |
+| `67`-signer Simplex `Notarize` (`24.7 KB`) / `FinalizeFull` (`26.8 KB`) / `Nullify` (`9.6 KB`) | **0.987 ms / 1.000 ms / 0.041 ms** | — | `14.7 / 14.9 / 0.62 µs/signer` |
+| `16,384`-view 2-level `EpochTree` (`1` core / `32` threads) | **0.904 s / 0.056 s** | — | **16.1×** → `2²²` views in **~3.9 min / 14.4 s** |
+
 ### Executable VEIL Zero-Knowledge Simulator (`ligerito-veil::simulator`)
 
 Constructive `LchZkCodeEquiv` bijection (`ProverRand ↔ SimRand`) using SIMD Gauss-Jordan inversion over `GF(2^128)`:
@@ -159,7 +176,7 @@ Constructive `LchZkCodeEquiv` bijection (`ProverRand ↔ SimRand`) using SIMD Ga
 
 ## Lean 4 Formal Verification ([`lean/`](lean/))
 
-Zero external dependencies (no Mathlib), verified with Lean `v4.33.1` (`cd lean && lake build` — **15/15 jobs, 0 errors, 0 warnings, 0 `sorry`s**, standard axioms `[propext, Classical.choice, Quot.sound]` only):
+Zero external dependencies (no Mathlib), verified with Lean `v4.33.1` (`cd lean && lake build` — **16/16 jobs, 0 errors, 0 warnings, 0 `sorry`s**, standard axioms `[propext, Classical.choice, Quot.sound]` only):
 
 | Module | Key Machine-Checked Theorems |
 |---|---|
@@ -170,6 +187,7 @@ Zero external dependencies (no Mathlib), verified with Lean `v4.33.1` (`cd lean 
 | [`Parameters.lean`](lean/VeilLigerito/Parameters.lean) | **0-axiom `decide`** proofs for all 4 VEIL parameter sets AND core `ligerito` 100-bit query counts (`QUERIES_100_BITS` at rates 1/2, 1/4, 1/8, 1/16) |
 | [`MerkleVerify.lean`](lean/VeilLigerito/MerkleVerify.lean) | `verifyMulti_sound` & `verifyMulti_complete` for deduplicated bottom-up Merkle multi-proofs |
 | [`LigeritoMerkle.lean`](lean/VeilLigerito/LigeritoMerkle.lean) | `ligerito_verifyBatch_sound`, `ligerito_verifyBatch_complete`, `ligerito_verifyBatch_rejects_oob`, `ligerito_verifyBatch_rejects_len_mismatch`, `ligerito_trace_complete`, `ligerito_trace_sound`, plus `decide` checks matching `ligerito-merkle` tests |
+| [`WotsC.lean`](lean/VeilLigerito/WotsC.lean) | `wotsc_complete`, `wotsc_fixed_sum_no_dominance`, `wotsc_forge_yields_unrevealed_preimage`, `wotsc_compact_no_dominance`, `simplex_leafB_binds_secrets`, `account_rotate_strictly_monotone`, `cpfp_pair_advances_two`, `two_level_merkle_sound`, plus 0-axiom `decide` checks |
 | [`ConcreteFieldNtt.lean`](lean/VeilLigerito/ConcreteFieldNtt.lean) | `rsEncodeLinearCode` (`nttLayer_add`, `nttLayer_smul`) — strict `GF(2^128)`-linearity of replicate-fill + LCH Additive NTT |
 | [`VerifierImpl.lean`](lean/VeilLigerito/VerifierImpl.lean) | `verifyImpl_refines_protocol` & `verifyImpl_implies_indexAccepts` |
 | [`CrossCheck.lean`](lean/VeilLigerito/CrossCheck.lean) | Bit-for-bit `decide` cross-checks of Rust `GF(2^128)` mul/inv, LCH Additive NTT codewords, and deduplicated Merkle proofs |
@@ -188,12 +206,16 @@ cargo run --release -p ligerito --bin ligerito -- bench --size 20 --iterations 1
 # VEIL signature + SIMD tier + ZK simulator benchmark
 cargo run --release -p ligerito-veil --bin veil-bench
 
+# WOTS+C + Simplex 2-level EpochTree + SIMD tier benchmark
+cargo run --release -p ligerito-wots --bin wots-bench
+
 # Cross-backend SIMD consistency (tests Portable + SSE + AVX2 + AVX-512 / NEON)
 cargo test --release -p ligerito-binary-fields --features hardware-accel
 
 # Full protocol, KAT, soundness, Merkle, and VEIL test suites
 cargo test --release -p ligerito-merkle
 cargo test --release -p ligerito-veil
+cargo test --release -p ligerito-wots
 cargo test --release -p ligerito
 
 # Verifier operation-count audit (field muls, inversions, hashes)
@@ -205,6 +227,7 @@ cargo check -p ligerito-binary-fields --no-default-features --features hardware-
 cargo check -p ligerito-merkle --no-default-features
 cargo check -p ligerito-reed-solomon --no-default-features --features hardware-accel
 cargo check -p ligerito-veil --no-default-features
+cargo check -p ligerito-wots --no-default-features
 
 # Machine-check all Lean 4 proofs (0 sorrys)
 cd lean && lake build

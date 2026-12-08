@@ -6,6 +6,7 @@ members = [
     "ligerito-merkle",
     "ligerito-reed-solomon",
     "ligerito-veil",
+    "ligerito-wots",
 ]
 
 [workspace.package]
