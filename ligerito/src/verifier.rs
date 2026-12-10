@@ -2,7 +2,7 @@
 use alloc::vec::Vec;
 
 use crate::{
-    eval_proof::{absorb_claims, EvalClaim},
+    eval_proof::{absorb_claims, absorb_linear_claims, EvalClaim, LinearClaim},
     sumcheck_polys::{eval_round_poly, precompute_alpha_powers, tensorized_dot_product},
     transcript::{FiatShamir, Transcript},
     utils::{eval_sk_at_vks, hash_row},
@@ -443,6 +443,236 @@ where
                 .collect(),
         )
     })
+}
+
+/// Verify a proof from `prove_with_post_commit_linear_claims`: derives post-commit linear
+/// claims `Σ_{(idx, w)} w · P[idx] == value` right after absorbing `proof.initial_ligero_cm.root`,
+/// verifies the glued evaluation sumcheck + full Ligerito opening, and returns `Ok(true)` iff valid.
+pub fn verify_with_post_commit_linear_claims<T, U, F, S>(
+    config: &VerifierConfig,
+    proof: &FinalizedLigeritoProof<T, U>,
+    mut fs: F,
+    select_claims: S,
+) -> crate::Result<bool>
+where
+    T: BinaryFieldElement + Send + Sync,
+    U: BinaryFieldElement + Send + Sync + From<T>,
+    F: Transcript,
+    S: FnOnce(&mut F, &[u8; 32]) -> Option<Vec<LinearClaim<U>>>,
+{
+    if !config.is_well_formed() {
+        return Err(crate::LigeritoError::InvalidProof);
+    }
+    let steps = config.recursive_steps;
+    let last = steps - 1;
+    let n_total = config.poly_log_size();
+    let poly_len = 1usize << n_total;
+    if proof.recursive_commitments.len() != steps
+        || proof.recursive_proofs.len() != steps - 1
+        || proof.sumcheck_transcript.transcript.len() != config.ks.iter().sum::<usize>()
+        || proof.final_ligero_proof.yr.len() != 1 << config.log_dims[last]
+    {
+        return Ok(false);
+    }
+
+    config.absorb_into(&mut fs);
+    fs.absorb_root(&proof.initial_ligero_cm.root);
+    let root_bytes = proof.initial_ligero_cm.root.root.unwrap_or([0u8; 32]);
+    let Some(claims) = select_claims(&mut fs, &root_bytes) else {
+        return Ok(false);
+    };
+    let expected_eval_rounds = if claims.is_empty() { 0 } else { config.initial_k };
+    if proof.eval_rounds.len() != expected_eval_rounds
+        || claims
+            .iter()
+            .any(|c| c.weights.iter().any(|(idx, _)| *idx >= poly_len))
+    {
+        return Ok(false);
+    }
+    absorb_linear_claims(&mut fs, &claims);
+
+    let mut sum = U::zero();
+    let mut eval_alphas = Vec::new();
+    let mut rho_0 = Vec::with_capacity(config.initial_k);
+    if claims.is_empty() {
+        for _ in 0..config.initial_k {
+            rho_0.push(fs.get_challenge::<U>());
+        }
+    } else {
+        eval_alphas = (0..claims.len()).map(|_| fs.get_challenge::<U>()).collect();
+        for (c, &a) in claims.iter().zip(&eval_alphas) {
+            sum = sum.add(&a.mul(&c.value));
+        }
+        for round in &proof.eval_rounds {
+            if round.s0.add(&round.s1) != sum {
+                return Ok(false);
+            }
+            fs.absorb_elem(round.s0);
+            fs.absorb_elem(round.s1);
+            fs.absorb_elem(round.s2);
+            let r = fs.get_challenge::<U>();
+            sum = eval_round_poly((round.s0, round.s1, round.s2), r);
+            rho_0.push(r);
+        }
+    }
+
+    fs.absorb_root(&proof.recursive_commitments[0].root);
+
+    let initial = &proof.initial_ligero_proof;
+    let Some(queries) = open_round(
+        &mut fs,
+        config,
+        &proof.initial_ligero_cm.root,
+        &initial.merkle_proof,
+        &initial.opened_rows,
+        config.initial_dim + LOG_INV_RATE,
+        1 << config.initial_k,
+    ) else {
+        return Ok(false);
+    };
+    let alpha = fs.get_challenge::<U>();
+    let mut basis = FactoredBasis {
+        rows: Vec::with_capacity(queries.len() * steps),
+        sparse: Vec::new(),
+    };
+    let s_0 = basis.add_queries::<T>(
+        config.initial_dim,
+        &initial.opened_rows,
+        &queries,
+        &rho_0,
+        alpha,
+        U::one(),
+    );
+    fs.absorb_elem(s_0);
+
+    if claims.is_empty() {
+        sum = s_0;
+    } else {
+        let beta = fs.get_challenge::<U>();
+        basis.scale(beta);
+
+        let k = config.initial_k;
+        let row_width = 1usize << k;
+        let col_mask = row_width - 1;
+        let mut eq_col_lsb = vec![U::one(); row_width];
+        for col in 0..row_width {
+            let mut w = U::one();
+            for (j, &r) in rho_0.iter().enumerate() {
+                w = w.mul(&if (col >> j) & 1 == 1 {
+                    r
+                } else {
+                    U::one().add(&r)
+                });
+            }
+            eq_col_lsb[col] = w;
+        }
+
+        let num_rows = poly_len >> k;
+        let mut row_acc = vec![U::zero(); num_rows];
+        for (c, &a) in claims.iter().zip(&eval_alphas) {
+            for &(idx, w) in &c.weights {
+                if w == U::zero() {
+                    continue;
+                }
+                let contrib = a.mul(&w).mul(&eq_col_lsb[idx & col_mask]);
+                let row_idx = idx >> k;
+                row_acc[row_idx] = row_acc[row_idx].add(&contrib);
+            }
+        }
+        for (row_idx, w) in row_acc.into_iter().enumerate() {
+            if w != U::zero() {
+                basis.sparse.push((row_idx, w));
+            }
+        }
+        sum = sum.add(&beta.mul(&s_0));
+    }
+
+    let mut rounds = proof.sumcheck_transcript.transcript.iter();
+
+    for i in 0..steps {
+        let mut rs = Vec::with_capacity(config.ks[i]);
+        for _ in 0..config.ks[i] {
+            let Some(&coeffs) = rounds.next() else {
+                return Ok(false);
+            };
+            if coeffs.0.add(&coeffs.1) != sum {
+                return Ok(false);
+            }
+            fs.absorb_elem(coeffs.0);
+            fs.absorb_elem(coeffs.1);
+            fs.absorb_elem(coeffs.2);
+            let r = fs.get_challenge::<U>();
+            sum = eval_round_poly(coeffs, r);
+            basis.fold(r);
+            rs.push(r);
+        }
+
+        let root = &proof.recursive_commitments[i].root;
+        let log_rows = config.log_dims[i] + LOG_INV_RATE;
+        if i == last {
+            let fin = &proof.final_ligero_proof;
+            fs.absorb_elems(&fin.yr);
+            let Some(queries) = open_round(
+                &mut fs,
+                config,
+                root,
+                &fin.merkle_proof,
+                &fin.opened_rows,
+                log_rows,
+                1 << config.ks[i],
+            ) else {
+                return Ok(false);
+            };
+            if basis.inner(&fin.yr) != sum {
+                return Ok(false);
+            }
+            let sks_vks: Vec<U> = eval_sk_at_vks(1 << config.log_dims[i]);
+            let row_ok = |(&q, row): (&usize, &Vec<U>)| {
+                let a = subspace_evals(U::from_bits(q as u64), config.log_dims[i], &sks_vks);
+                tensorized_dot_product(row, &rs) == tensor_inner(&fin.yr, &a)
+            };
+            #[cfg(feature = "parallel")]
+            let all_ok = {
+                use rayon::prelude::*;
+                queries.par_iter().zip(fin.opened_rows.par_iter()).all(row_ok)
+            };
+            #[cfg(not(feature = "parallel"))]
+            let all_ok = queries.iter().zip(&fin.opened_rows).all(row_ok);
+            return Ok(all_ok);
+        }
+
+        fs.absorb_root(&proof.recursive_commitments[i + 1].root);
+        let ligero_proof = &proof.recursive_proofs[i];
+        let Some(queries) = open_round(
+            &mut fs,
+            config,
+            root,
+            &ligero_proof.merkle_proof,
+            &ligero_proof.opened_rows,
+            log_rows,
+            1 << config.ks[i],
+        ) else {
+            return Ok(false);
+        };
+        let alpha = fs.get_challenge::<U>();
+        let start = basis.rows.len();
+        let s = basis.add_queries::<U>(
+            config.log_dims[i],
+            &ligero_proof.opened_rows,
+            &queries,
+            &rs,
+            alpha,
+            U::one(),
+        );
+        fs.absorb_elem(s);
+        let beta = fs.get_challenge::<U>();
+        sum = sum.add(&beta.mul(&s));
+        for (c, _, _) in &mut basis.rows[start..] {
+            *c = c.mul(&beta);
+        }
+    }
+
+    unreachable!("the final round returns")
 }
 
 /// SHA256-based verification for compatibility

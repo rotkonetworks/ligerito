@@ -507,4 +507,80 @@ mod tests {
         assert!((sim_row_r - 0.5).abs() < 0.02);
         assert!((sim_yr_r - 0.5).abs() < 0.02);
     }
+
+    #[test]
+    fn test_post_commit_linear_claims_soundness_and_forgery_rejection() {
+        use crate::{
+            prove_with_post_commit_linear_claims, verify_with_post_commit_linear_claims, LinearClaim,
+        };
+        use rand::{rngs::StdRng, SeedableRng};
+        use std::marker::PhantomData;
+
+        let cfg = hardcoded_config_16(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
+        let vcfg = hardcoded_config_16_verifier();
+        let layout = ZkLayout::for_config(&vcfg, 4).unwrap();
+        let pub_data: Vec<BinaryElem32> = (0..16u32).map(|i| BinaryElem32::from(i + 1)).collect();
+        let priv_data: Vec<BinaryElem32> = (0..256u32)
+            .map(|i| BinaryElem32::from(i.wrapping_mul(0x9e3779b9) ^ 0x12345678))
+            .collect();
+        let mut rng = StdRng::seed_from_u64(42);
+        let poly = pack_zk_poly(&layout, &pub_data, &priv_data, &mut rng).unwrap();
+
+        let (proof, claimed_val) = prove_with_post_commit_linear_claims(
+            &cfg,
+            &poly,
+            FiatShamir::new_blake3(),
+            |fs, cm0_root| {
+                fs.absorb_bytes(b"test-linear-binding", cm0_root);
+                let weights: Vec<(usize, BinaryElem128)> = (0..256)
+                    .map(|i| (layout.private_index(i), fs.get_challenge::<BinaryElem128>()))
+                    .collect();
+                let mut val = BinaryElem128::zero();
+                for &(idx, w) in &weights {
+                    val = val.add(&w.mul(&BinaryElem128::from(poly[idx])));
+                }
+                Ok((vec![LinearClaim { weights, value: val }], val))
+            },
+        )
+        .unwrap();
+
+        // Honest verification MUST pass!
+        let ok = verify_with_post_commit_linear_claims(
+            &vcfg,
+            &proof,
+            FiatShamir::new_blake3(),
+            |fs, cm0_root| {
+                fs.absorb_bytes(b"test-linear-binding", cm0_root);
+                let weights: Vec<(usize, BinaryElem128)> = (0..256)
+                    .map(|i| (layout.private_index(i), fs.get_challenge::<BinaryElem128>()))
+                    .collect();
+                Some(vec![LinearClaim {
+                    weights,
+                    value: claimed_val,
+                }])
+            },
+        )
+        .unwrap();
+        assert!(ok, "honest post-commit linear claim must verify");
+
+        // 1-bit tampered claim value MUST FAIL!
+        let forged_val = claimed_val.add(&BinaryElem128::one());
+        let bad = verify_with_post_commit_linear_claims(
+            &vcfg,
+            &proof,
+            FiatShamir::new_blake3(),
+            |fs, cm0_root| {
+                fs.absorb_bytes(b"test-linear-binding", cm0_root);
+                let weights: Vec<(usize, BinaryElem128)> = (0..256)
+                    .map(|i| (layout.private_index(i), fs.get_challenge::<BinaryElem128>()))
+                    .collect();
+                Some(vec![LinearClaim {
+                    weights,
+                    value: forged_val,
+                }])
+            },
+        )
+        .unwrap();
+        assert!(!bad, "forged linear claim evaluation MUST be rejected");
+    }
 }

@@ -1,6 +1,9 @@
 use crate::{
     data_structures::finalize,
-    eval_proof::{absorb_claims, compute_batched_eq, EvalClaim, EvalSumcheckRound},
+    eval_proof::{
+        absorb_claims, absorb_linear_claims, compute_batched_eq, EvalClaim, EvalSumcheckRound,
+        LinearClaim,
+    },
     ligero::ligero_commit,
     sumcheck_polys::{fold_lsb, product_round_coeffs},
     transcript::{FiatShamir, Transcript},
@@ -310,6 +313,230 @@ where
             })
             .collect()
     })
+}
+
+/// Prove the commitment and open arbitrary post-commit linear / multilinear claims
+/// `Σ_{(idx, w)} w · P[idx] == value` whose weights and values are derived **after**
+/// `cm_0.root` is absorbed into `fs` (enabling commit-then-sumcheck-then-open R1CS binding!).
+pub fn prove_with_post_commit_linear_claims<T, U, F, S, R>(
+    config: &ProverConfig<T, U>,
+    poly: &[T],
+    mut fs: F,
+    select_claims: S,
+) -> crate::Result<(FinalizedLigeritoProof<T, U>, R)>
+where
+    T: BinaryFieldElement + Send + Sync + bytemuck::Pod + 'static,
+    U: BinaryFieldElement + Send + Sync + From<T> + bytemuck::Pod + 'static,
+    F: Transcript,
+    S: FnOnce(&mut F, &[u8; 32]) -> crate::Result<(Vec<LinearClaim<U>>, R)>,
+{
+    config.validate()?;
+    let vcfg = config.verifier_config();
+    if poly.len() != 1 << vcfg.poly_log_size() {
+        return Err(crate::LigeritoError::InvalidProof);
+    }
+
+    vcfg.absorb_into(&mut fs);
+    let wtns_0 = ligero_commit(
+        poly,
+        config.initial_dims.0,
+        config.initial_dims.1,
+        &config.initial_reed_solomon,
+    );
+    let cm_0_root = wtns_0.tree.get_root();
+    let cm_0 = RecursiveLigeroCommitment {
+        root: cm_0_root.clone(),
+    };
+    fs.absorb_root(&cm_0.root);
+    let root_bytes = cm_0_root.root.unwrap_or([0u8; 32]);
+    let (claims, aux) = select_claims(&mut fs, &root_bytes)?;
+    if claims
+        .iter()
+        .any(|c| c.weights.iter().any(|(idx, _)| *idx >= poly.len()))
+    {
+        return Err(crate::LigeritoError::InvalidProof);
+    }
+    absorb_linear_claims(&mut fs, &claims);
+
+    let mut proof = LigeritoProof::<T, U>::new();
+    proof.initial_ligero_cm = Some(cm_0);
+
+    let mut eval_rounds = Vec::new();
+    let (mut v, rho_0, eval_residual): (Vec<U>, Vec<U>, _) = if claims.is_empty() {
+        let rho: Vec<U> = (0..config.initial_k).map(|_| fs.get_challenge()).collect();
+        (partial_eval_lift(poly, &rho), rho, None)
+    } else {
+        let alphas: Vec<U> = (0..claims.len()).map(|_| fs.get_challenge()).collect();
+        let k = config.initial_k;
+        let row_width = 1usize << k;
+        let col_mask = row_width - 1;
+        let num_rows = poly.len() >> k;
+
+        let mut row_slot: Vec<Option<usize>> = vec![None; num_rows];
+        let mut active_rows: Vec<(usize, Vec<U>, Vec<U>)> = Vec::new();
+        for (claim, &alpha) in claims.iter().zip(alphas.iter()) {
+            for &(idx, w) in &claim.weights {
+                if w == U::zero() {
+                    continue;
+                }
+                let contrib = alpha.mul(&w);
+                let row_idx = idx >> k;
+                let col_idx = idx & col_mask;
+                if let Some(pos) = row_slot[row_idx] {
+                    active_rows[pos].2[col_idx] = active_rows[pos].2[col_idx].add(&contrib);
+                } else {
+                    let start = row_idx << k;
+                    let v_row: Vec<U> = poly[start..start + row_width]
+                        .iter()
+                        .map(|&x| U::from(x))
+                        .collect();
+                    let mut q_row = vec![U::zero(); row_width];
+                    q_row[col_idx] = contrib;
+                    row_slot[row_idx] = Some(active_rows.len());
+                    active_rows.push((row_idx, v_row, q_row));
+                }
+            }
+        }
+
+        let mut rho = Vec::with_capacity(k);
+        for _ in 0..k {
+            let (mut s0, mut s1, mut s2) = (U::zero(), U::zero(), U::zero());
+            for (_, v_row, q_row) in &active_rows {
+                let (c0, c1, c2) = product_round_coeffs(v_row, q_row);
+                s0 = s0.add(&c0);
+                s1 = s1.add(&c1);
+                s2 = s2.add(&c2);
+            }
+            fs.absorb_elem(s0);
+            fs.absorb_elem(s1);
+            fs.absorb_elem(s2);
+            let r = fs.get_challenge::<U>();
+            eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
+            rho.push(r);
+            for (_, v_row, q_row) in &mut active_rows {
+                *v_row = fold_lsb(v_row, r);
+                *q_row = fold_lsb(q_row, r);
+            }
+        }
+
+        let mut q_residual = vec![U::zero(); num_rows];
+        for (row_idx, _, q_row) in active_rows {
+            q_residual[row_idx] = q_row[0];
+        }
+        let v = partial_eval_lift(poly, &rho);
+        (v, rho, Some(q_residual))
+    };
+
+    let wtns_1 = ligero_commit(
+        &v,
+        config.dims[0].0,
+        config.dims[0].1,
+        &config.reed_solomon_codes[0],
+    );
+    let cm_1 = RecursiveLigeroCommitment {
+        root: wtns_1.tree.get_root(),
+    };
+    proof.recursive_commitments.push(cm_1.clone());
+    fs.absorb_root(&cm_1.root);
+
+    let queries = fs.get_distinct_queries(wtns_0.num_rows(), config.num_queries);
+    let alpha = fs.get_challenge::<U>();
+    let opened_rows: Vec<Vec<T>> = queries.iter().map(|&q| wtns_0.row(q)).collect();
+    let sks_vks: Vec<T> = eval_sk_at_vks(config.initial_dims.0);
+    let (b_0, s_0) = induce_sumcheck_poly_auto(
+        vcfg.initial_dim,
+        &sks_vks,
+        &opened_rows,
+        &rho_0,
+        &queries,
+        alpha,
+    );
+    fs.absorb_elem(s_0);
+    proof.initial_ligero_proof = Some(RecursiveLigeroProof {
+        opened_rows,
+        merkle_proof: wtns_0.tree.prove(&queries),
+    });
+
+    let mut basis = match eval_residual {
+        None => b_0,
+        Some(q) => {
+            let beta = fs.get_challenge::<U>();
+            q.iter()
+                .zip(&b_0)
+                .map(|(qi, bi)| qi.add(&beta.mul(bi)))
+                .collect()
+        }
+    };
+
+    let mut sumcheck_transcript = Vec::new();
+    let mut wtns_prev = wtns_1;
+
+    for i in 0..config.recursive_steps {
+        let mut rs = Vec::with_capacity(config.ks[i]);
+        for _ in 0..config.ks[i] {
+            let (coeffs, r) = product_sumcheck_round(&mut v, &mut basis, &mut fs);
+            sumcheck_transcript.push(coeffs);
+            rs.push(r);
+        }
+
+        let rows = wtns_prev.num_rows();
+
+        if i == config.recursive_steps - 1 {
+            fs.absorb_elems(&v);
+            let queries = fs.get_distinct_queries(rows, config.num_queries);
+            proof.final_ligero_proof = Some(FinalLigeroProof {
+                yr: v,
+                opened_rows: queries.iter().map(|&q| wtns_prev.row(q)).collect(),
+                merkle_proof: wtns_prev.tree.prove(&queries),
+            });
+            proof.sumcheck_transcript = Some(SumcheckTranscript {
+                transcript: sumcheck_transcript,
+            });
+            let mut proof = finalize(proof)?;
+            proof.eval_rounds = eval_rounds;
+            return Ok((proof, aux));
+        }
+
+        let wtns_next = ligero_commit(
+            &v,
+            config.dims[i + 1].0,
+            config.dims[i + 1].1,
+            &config.reed_solomon_codes[i + 1],
+        );
+        let cm_next = RecursiveLigeroCommitment {
+            root: wtns_next.tree.get_root(),
+        };
+        proof.recursive_commitments.push(cm_next.clone());
+        fs.absorb_root(&cm_next.root);
+
+        let queries = fs.get_distinct_queries(rows, config.num_queries);
+        let alpha = fs.get_challenge::<U>();
+        let opened_rows: Vec<Vec<U>> = queries.iter().map(|&q| wtns_prev.row(q)).collect();
+        let sks_vks: Vec<U> = eval_sk_at_vks(config.dims[i].0);
+        let (b, s) = induce_sumcheck_poly_auto(
+            vcfg.log_dims[i],
+            &sks_vks,
+            &opened_rows,
+            &rs,
+            &queries,
+            alpha,
+        );
+        fs.absorb_elem(s);
+        proof.recursive_proofs.push(RecursiveLigeroProof {
+            opened_rows,
+            merkle_proof: wtns_prev.tree.prove(&queries),
+        });
+
+        let beta = fs.get_challenge::<U>();
+        basis = basis
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| x.add(&beta.mul(y)))
+            .collect();
+        wtns_prev = wtns_next;
+    }
+
+    unreachable!("recursive_steps >= 1 is enforced by validate()")
 }
 
 /// Main prover function using default bare-metal BLAKE3 sponge transcript

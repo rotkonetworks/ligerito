@@ -182,7 +182,7 @@ pub use data_structures::*;
 #[cfg(feature = "prover")]
 pub use prover::{
     prove, prove_blake3, prove_sha256, prove_with_evaluations, prove_with_post_commit_claims,
-    prove_with_transcript,
+    prove_with_post_commit_linear_claims, prove_with_transcript,
 };
 
 // Verifier exports (always available)
@@ -190,10 +190,11 @@ pub use sumcheck_verifier::SumcheckError;
 pub use transcript::{
     Blake3Transcript, FiatShamir, Sha256Transcript, Transcript, TranscriptType,
 };
+pub use eval_proof::{EvalClaim, EvalSumcheckRound, LinearClaim};
 pub use verifier::{
     verify, verify_blake3, verify_complete, verify_complete_blake3, verify_complete_sha256,
     verify_debug, verify_sha256, verify_with_evaluations, verify_with_post_commit_claims,
-    verify_with_transcript,
+    verify_with_post_commit_linear_claims, verify_with_transcript,
 };
 pub use zk::{verify_zk_with_evaluations, ZkLayout, DEFAULT_ZK_BLINDING_COLS};
 #[cfg(feature = "prover")]

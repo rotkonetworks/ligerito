@@ -30,6 +30,35 @@ pub struct EvalClaim<T: BinaryFieldElement> {
     pub value: T,
 }
 
+/// A general linear / multilinear evaluation claim over extension field `U`:
+/// proves `Σ_{(index, weight) ∈ weights} weight · P[index] == value`.
+///
+/// Subsumes point evaluations (`weights = [(idx, 1)]`) and arbitrary multilinear
+/// sub-table openings `Ã(r) = Σ_x eq(r, x) · P[offset(x)]`.
+#[derive(Clone, Debug)]
+pub struct LinearClaim<U: BinaryFieldElement> {
+    pub weights: Vec<(usize, U)>,
+    pub value: U,
+}
+
+/// Bind linear evaluation claims into the Fiat-Shamir transcript before sampling batching `alphas`.
+pub(crate) fn absorb_linear_claims<U: BinaryFieldElement>(
+    fs: &mut impl crate::transcript::Transcript,
+    claims: &[LinearClaim<U>],
+) {
+    fs.absorb_bytes(
+        b"ligerito-v1-linear-claims",
+        &(claims.len() as u64).to_le_bytes(),
+    );
+    for c in claims {
+        fs.absorb_bytes(
+            b"ligerito-v1-linear-claim-len",
+            &(c.weights.len() as u64).to_le_bytes(),
+        );
+        fs.absorb_elem(c.value);
+    }
+}
+
 /// Round data from the evaluation sumcheck (degree-2 univariate).
 /// g(X) = s0 + (s0+s1+s2)·X + s2·X²
 /// where s0 = g(0), s1 = g(1), s2 = coefficient of X².
