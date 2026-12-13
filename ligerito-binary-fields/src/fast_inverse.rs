@@ -1,27 +1,15 @@
-//! Fast inversion for GF(2^128) using Itoh-Tsujii with nibble tables
+//! Constant-time fast inversion for GF(2^128) using branchless Itoh–Tsujii.
 //!
-//! This implements efficient field inversion using precomputed tables
-//! of frobenius powers. The algorithm reduces from ~127 multiplications
-//! to ~9 multiplications + table lookups.
-//!
-//! ## Algorithm
-//!
-//! Uses the identity: x^(-1) = x^(2^128 - 2)
-//!
-//! The exponent 2^128 - 2 is computed using addition chains:
-//! - 2^128 - 2 = 2 * (2^127 - 1)
-//! - 2^127 - 1 has binary representation of 127 ones
-//!
-//! By using the linearity of frobenius in characteristic 2, we can
-//! decompose computations by nibbles and use table lookups.
+//! Computes `x^(-1) = x^(2^128 - 2)` in fixed-time with:
+//! - **Zero secret-indexed lookup tables** (eliminates cache-timing side channels
+//!   that existed in the prior 57 KB `NIBBLE_POW_TABLE`),
+//! - **Zero branches on `x == 0`** (in GF(2^128), `0^(2^128 - 2) = 0` naturally),
+//! - **Branchless SWAR bit-interleaving** for `x -> x^2`, taking 127 squarings + 12 muls
+//!   with constant memory access pattern across x86_64, aarch64, and `wasm32`.
 //!
 //! ## References
 //!
-//! - Itoh-Tsujii: "A fast algorithm for computing multiplicative inverses in GF(2^m)"
-//! - Binius implementation: <https://github.com/IrreducibleOSS/binius>
-//! - GF2t Java library: <https://github.com/reyzin/GF2t>
-
-#![allow(long_running_const_eval)]
+//! - Itoh–Tsujii: "A fast algorithm for computing multiplicative inverses in GF(2^m)"
 
 #[cfg(not(feature = "std"))]
 extern crate alloc;
@@ -31,133 +19,109 @@ use alloc::{vec, vec::Vec};
 
 use crate::poly::BinaryPoly128;
 
-/// Compute x^(2^(2^n)) using nibble table lookup
-///
-/// Uses the linearity of frobenius: (a + b)^(2^k) = a^(2^k) + b^(2^k)
-/// So we can decompose x into 32 nibbles and XOR the precomputed results.
-#[inline]
-fn pow_2_2_n(value: u128, n: usize, table: &[[[u128; 16]; 32]; 7]) -> u128 {
-    match n {
-        0 => square_gf128(value),
-        1..=7 => {
-            let mut result = 0u128;
-            for nibble_index in 0..32 {
-                let nibble_value = ((value >> (nibble_index * 4)) & 0x0F) as usize;
-                result ^= table[n - 1][nibble_index][nibble_value];
-            }
-            result
-        }
-        _ => value,
-    }
+/// Constant-time bit-interleaving (`x` -> `sum_i x_i * t^(2i)` in `GF(2)[t]`).
+/// Pure register SWAR ops: zero branches, zero lookup tables.
+#[inline(always)]
+fn spread_bits_u64(x: u64) -> u128 {
+    let mut v = x as u128;
+    v = (v | (v << 32)) & 0x0000_0000_FFFF_FFFF_0000_0000_FFFF_FFFF;
+    v = (v | (v << 16)) & 0x0000_FFFF_0000_FFFF_0000_FFFF_0000_FFFF;
+    v = (v | (v << 8)) & 0x00FF_00FF_00FF_00FF_00FF_00FF_00FF_00FF;
+    v = (v | (v << 4)) & 0x0F0F_0F0F_0F0F_0F0F_0F0F_0F0F_0F0F_0F0F;
+    v = (v | (v << 2)) & 0x3333_3333_3333_3333_3333_3333_3333_3333;
+    v = (v | (v << 1)) & 0x5555_5555_5555_5555_5555_5555_5555_5555;
+    v
 }
 
-/// Square in GF(2^128) with reduction modulo x^128 + x^7 + x^2 + x + 1
-#[inline]
+/// Constant-time squaring in GF(2^128) modulo `x^128 + x^7 + x^2 + x + 1`.
+#[inline(always)]
 fn square_gf128(x: u128) -> u128 {
-    // Use the proven-correct carryless multiplication for squaring
-    mul_gf128(x, x)
+    let lo = spread_bits_u64(x as u64);
+    let hi = spread_bits_u64((x >> 64) as u64);
+    let tmp = hi ^ (hi >> 127) ^ (hi >> 126) ^ (hi >> 121);
+    lo ^ tmp ^ (tmp << 1) ^ (tmp << 2) ^ (tmp << 7)
 }
 
-/// Invert a field element in GF(2^128)
+/// Compute `value^(2^(2^n))` via `2^n` constant-time squarings (zero table lookups).
+#[inline(always)]
+fn pow_2_2_n(mut value: u128, n: usize) -> u128 {
+    let squarings = 1usize << n;
+    for _ in 0..squarings {
+        value = square_gf128(value);
+    }
+    value
+}
+
+/// Return `u128::MAX` if `v == 0`, else `0`, without branching.
+#[inline(always)]
+fn ct_zero_mask(v: u128) -> u128 {
+    let nz = v | v.wrapping_neg();
+    !((nz as i128 >> 127) as u128)
+}
+
+/// Invert a field element in GF(2^128) in constant time.
 ///
-/// Computes x^(-1) = x^(2^128 - 2) using Itoh-Tsujii algorithm.
-/// Returns 0 if x is 0 (not mathematically correct but safe).
+/// Computes `x^(-1) = x^(2^128 - 2)` using branchless Itoh–Tsujii.
+/// Naturally evaluates to `0` when `value == 0` without any early-return branch.
 #[inline]
 pub fn invert_gf128(value: u128) -> u128 {
-    if value == 0 {
-        return 0;
-    }
-
-    // Computes value^(2^128-2)
-    // value * value^(2^128 - 2) = value^(2^128-1) = 1
-
-    // self_pow_2_pow_k1s contains value raised to power with 2^k ones in binary
+    // self_pow_2_pow_k1s holds value^(2^(2^k) - 1) (exponent: 2^k ones in binary).
     let mut self_pow_2_pow_k1s = value;
 
-    // Square to get exponent = 2 (binary: 10)
-    let mut res = pow_2_2_n(self_pow_2_pow_k1s, 0, &NIBBLE_POW_TABLE);
+    // Square once to get exponent = 2 (binary: 10).
+    let mut res = square_gf128(self_pow_2_pow_k1s);
 
-    // self_pow_2_pow_k1s_to_k0s = value^(2^k ones followed by 2^k zeros)
+    // self_pow_2_pow_k1s_to_k0s holds value^((2^(2^k) - 1) * 2^(2^k)).
     let mut self_pow_2_pow_k1s_to_k0s = res;
 
-    // Build up the exponent 2^128 - 2 = 111...110 (127 ones followed by a zero)
+    // Build exponent 2^128 - 2 = 111...110 (127 ones followed by a zero):
+    // 1 + 2 + 4 + 8 + 16 + 32 + 64 = 127 squarings + 12 multiplications.
     for k in 1..7 {
-        // Fill in zeros in exponent with ones
         self_pow_2_pow_k1s = mul_gf128(self_pow_2_pow_k1s, self_pow_2_pow_k1s_to_k0s);
-
-        // Append 2^k zeros to exponent
-        self_pow_2_pow_k1s_to_k0s = pow_2_2_n(self_pow_2_pow_k1s, k, &NIBBLE_POW_TABLE);
-
-        // Prepend 2^k ones to result
+        self_pow_2_pow_k1s_to_k0s = pow_2_2_n(self_pow_2_pow_k1s, k);
         res = mul_gf128(res, self_pow_2_pow_k1s_to_k0s);
     }
 
     res
 }
 
-/// Batch invert multiple field elements using Montgomery's trick
+/// Batch invert multiple field elements using constant-time Montgomery's trick.
 ///
-/// Given N elements, computes N inversions using only 3(N-1) multiplications
-/// plus a single inversion, instead of N separate inversions.
-///
-/// This is ~3x faster for N > 3, and ~9x faster for large N.
-///
-/// # Example
-/// ```ignore
-/// let inputs = [a, b, c, d];
-/// let outputs = batch_invert_gf128(&inputs);
-/// assert_eq!(outputs[0], a.inv());
-/// assert_eq!(outputs[1], b.inv());
-/// // etc
-/// ```
+/// Given `N` elements, computes `N` inversions using `3(N-1)` multiplications
+/// plus a single constant-time inversion. Zero inputs are masked to `1` during
+/// prefix/suffix products and masked back to `0` at the end, avoiding any
+/// secret-dependent branching on zero positions.
 pub fn batch_invert_gf128(values: &[u128]) -> Vec<u128> {
     if values.is_empty() {
         return Vec::new();
     }
 
     let n = values.len();
-    let mut result = vec![0u128; n];
+    let mut zero_masks = vec![0u128; n];
+    let mut safe_vals = vec![0u128; n];
+    let mut prefix_products = vec![0u128; n];
 
-    // Handle zeros by tracking their positions
-    let non_zero_indices: Vec<usize> = values
-        .iter()
-        .enumerate()
-        .filter(|(_, &v)| v != 0)
-        .map(|(i, _)| i)
-        .collect();
-
-    if non_zero_indices.is_empty() {
-        return result; // All zeros
+    let mut running = 1u128;
+    for i in 0..n {
+        let zmask = ct_zero_mask(values[i]);
+        // Replace 0 with 1 branchlessly so cumulative product never collapses to 0.
+        let safe = values[i] | (zmask & 1);
+        zero_masks[i] = zmask;
+        safe_vals[i] = safe;
+        running = mul_gf128(running, safe);
+        prefix_products[i] = running;
     }
 
-    // Montgomery's trick:
-    // 1. Compute prefix products: p[i] = a[0] * a[1] * ... * a[i]
-    // 2. Invert the final product: inv_all = p[n-1]^(-1)
-    // 3. Recover individual inverses using suffix products
-
-    let mut prefix_products = Vec::with_capacity(non_zero_indices.len());
-    let mut running = values[non_zero_indices[0]];
-    prefix_products.push(running);
-
-    for &idx in &non_zero_indices[1..] {
-        running = mul_gf128(running, values[idx]);
-        prefix_products.push(running);
-    }
-
-    // Single inversion of the cumulative product
+    // Single constant-time inversion of the cumulative product.
     let mut inv_suffix = invert_gf128(running);
 
-    // Work backwards to recover individual inverses
-    for i in (1..non_zero_indices.len()).rev() {
-        let idx = non_zero_indices[i];
-        // inv(a[i]) = prefix[i-1] * inv_suffix
-        result[idx] = mul_gf128(prefix_products[i - 1], inv_suffix);
-        // Update inv_suffix = inv_suffix * a[i] = inv(prefix[i-1])
-        inv_suffix = mul_gf128(inv_suffix, values[idx]);
+    let mut result = vec![0u128; n];
+    for i in (1..n).rev() {
+        let inv_i = mul_gf128(prefix_products[i - 1], inv_suffix);
+        result[i] = inv_i & !zero_masks[i];
+        inv_suffix = mul_gf128(inv_suffix, safe_vals[i]);
     }
-
-    // First element's inverse is just inv_suffix at the end
-    result[non_zero_indices[0]] = inv_suffix;
+    result[0] = inv_suffix & !zero_masks[0];
 
     result
 }
@@ -178,99 +142,6 @@ fn mul_gf128(a: u128, b: u128) -> u128 {
     let b_poly = BinaryPoly128::new(b);
     let product = carryless_mul_128_full(a_poly, b_poly);
     reduce_gf128(product).value()
-}
-
-/// Precomputed table: table[n][nibble_pos][nibble_val] = (nibble_val << 4*nibble_pos)^(2^(2^(n+1)))
-///
-/// Generated for GF(2^128) with irreducible x^128 + x^7 + x^2 + x + 1
-///
-/// the const eval warnings from this are harmless — rustc's const evaluator
-/// reports "taking a long time" because const_spread_bits loops 64 times per
-/// squaring and we do 7*32*16 = 3584 entries. the table is computed once at
-/// compile time and cached. can't #[allow] it (not a lint, compiler diagnostic).
-/// could embed as 120KB hex literal but readability isn't worth the tradeoff.
-static NIBBLE_POW_TABLE: [[[u128; 16]; 32]; 7] = generate_nibble_table();
-
-/// Generate the nibble power table at compile time
-const fn generate_nibble_table() -> [[[u128; 16]; 32]; 7] {
-    let mut table = [[[0u128; 16]; 32]; 7];
-
-    // For each power level n (computing x^(2^(2^(n+1))))
-    let mut n = 0;
-    while n < 7 {
-        // For each nibble position (0..32)
-        let mut pos = 0;
-        while pos < 32 {
-            // For each nibble value (0..16)
-            let mut val = 0;
-            while val < 16 {
-                // Compute (val << 4*pos)^(2^(2^(n+1)))
-                let input = (val as u128) << (pos * 4);
-                let result = const_pow_2_k(input, n + 1);
-                table[n][pos][val] = result;
-                val += 1;
-            }
-            pos += 1;
-        }
-        n += 1;
-    }
-
-    table
-}
-
-/// Compute x^(2^(2^k)) at compile time
-const fn const_pow_2_k(x: u128, k: usize) -> u128 {
-    // 2^k squarings
-    let iterations = 1usize << k;
-    let mut result = x;
-    let mut i = 0;
-    while i < iterations {
-        result = const_square_gf128(result);
-        i += 1;
-    }
-    result
-}
-
-/// Square in GF(2^128) at compile time
-const fn const_square_gf128(x: u128) -> u128 {
-    // Split into 64-bit halves
-    let lo = x as u64;
-    let hi = (x >> 64) as u64;
-
-    // Spread bits
-    let lo_spread = const_spread_bits(lo);
-    let hi_spread = const_spread_bits(hi);
-
-    // Reduce
-    const_reduce_256_to_128(hi_spread, lo_spread)
-}
-
-/// Spread bits at compile time
-const fn const_spread_bits(x: u64) -> u128 {
-    let mut result = 0u128;
-    let mut val = x;
-    let mut i = 0;
-    while i < 64 {
-        if val & 1 != 0 {
-            result |= 1u128 << (2 * i);
-        }
-        val >>= 1;
-        i += 1;
-    }
-    result
-}
-
-/// Reduce at compile time
-///
-/// Uses the same algorithm as reduce_gf128 in simd.rs
-const fn const_reduce_256_to_128(hi: u128, lo: u128) -> u128 {
-    // Irreducible: x^128 + x^7 + x^2 + x + 1
-    // For bits in hi that would overflow when shifted left by 1,2,7,
-    // we compute tmp = bits that wrap around
-    let tmp = hi ^ (hi >> 127) ^ (hi >> 126) ^ (hi >> 121);
-
-    // Then apply the reduction: for each bit i in irreducible (0,1,2,7)
-    lo ^ tmp ^ (tmp << 1) ^ (tmp << 2) ^ (tmp << 7)
 }
 
 #[cfg(test)]
