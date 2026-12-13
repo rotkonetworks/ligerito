@@ -11,6 +11,7 @@ pub mod blake3;
 pub mod merkle;
 pub mod ntt;
 pub mod protocol;
+pub mod v2;
 pub mod simulator;
 pub mod transcript;
 

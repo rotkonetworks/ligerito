@@ -23,7 +23,9 @@ Machine-checked proofs for the v2 stateless BLAKE3-preimage signature scheme
 `veil_v2_unbounded_multi_sig_zk` is the `T`-fold product of the single-signature mask bijection,
 with the Fiat–Shamir challenges `(k, l)` taken as fixed inputs. It does *not* model: the
 transcript/challenge dependence (ROM programming), the `q`-wise independence of the RS pads over
-the queried columns (that is `ZeroKnowledge.lean`'s job for v1), or the Rust prover. It is a
+the queried columns (that is `ZeroKnowledge.lean`'s job for v1), or the Rust prover
+(`ligerito_veil::v2`, whose `simulator` executes ROM programming but whose output distribution is
+not proved equal to the real one anywhere). It is a
 necessary algebraic ingredient, not an end-to-end ZK proof of the v2 signature. Likewise
 `four_lane_reconstruction_iff` is the identity `a + b = c ↔ b = a + c` in characteristic 2.
 -/

@@ -417,6 +417,57 @@ pub fn compress8_cv(
     }
 }
 
+/// 16 independent single-chunk hashes of `NB` (>= 1) full 64-byte blocks
+/// (`blocks[b][lane]`, `CHUNK_START` on block 0, `CHUNK_END` on the last, no `ROOT`), the leaf
+/// hash used by the VEIL v2 24-lane Merkle tree. AVX-512 16-way / AVX2 2×8-way / scalar.
+pub fn hash_chunks16<const NB: usize>(
+    blocks: &[[[u32; 16]; 16]; NB],
+    counters: &[u64; 16],
+    out: &mut [Hash; 16],
+) {
+    const { assert!(NB >= 1) };
+    #[cfg(all(feature = "hardware-accel", target_arch = "x86_64"))]
+    {
+        if Blake3X86Avx512::new().is_some() {
+            // SAFETY: AVX-512F detected.
+            unsafe { avx512::hash_chunks16_avx512(blocks, counters, out) };
+            return;
+        }
+        if Blake3X86Avx2::new().is_some() {
+            let mut half = [[[0u32; 16]; 8]; NB];
+            for g in 0..2 {
+                for (dst, src) in half.iter_mut().zip(blocks) {
+                    dst.copy_from_slice(&src[8 * g..8 * g + 8]);
+                }
+                let c: &[u64; 8] = counters[8 * g..8 * g + 8].try_into().unwrap();
+                let o: &mut [Hash; 8] = (&mut out[8 * g..8 * g + 8]).try_into().unwrap();
+                // SAFETY: AVX2 detected.
+                unsafe { avx2::hash_chunks8_avx2(&half, c, o) };
+            }
+            return;
+        }
+    }
+    hash_chunks16_scalar(blocks, counters, out);
+}
+
+/// Portable reference for [`hash_chunks16`].
+pub fn hash_chunks16_scalar<const NB: usize>(
+    blocks: &[[[u32; 16]; 16]; NB],
+    counters: &[u64; 16],
+    out: &mut [Hash; 16],
+) {
+    let last = NB - 1;
+    for lane in 0..16 {
+        let mut cv = BLAKE3_IV;
+        for (b, blk) in blocks.iter().enumerate() {
+            let flags = if b == 0 { FLAG_CHUNK_START } else { 0 } | if b == last { FLAG_CHUNK_END } else { 0 };
+            let st = compress(&cv, &blk[lane], counters[lane], 64, flags);
+            cv = [st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]];
+        }
+        out[lane] = le_bytes_from_words_8(&cv);
+    }
+}
+
 /// 16-way PoW search: tests `base_nonce .. base_nonce + 16`, returning the first nonce
 /// whose `pow_hash_u64_be(state_cv, nonce) < target` (`1 <= bits <= 32`, `target = 1 << (64 - bits)`).
 #[inline(always)]
@@ -462,6 +513,8 @@ pub fn pow_check8(state_cv: &[u32; 8], base_nonce: u64, bits: u32, target: u64) 
 /// for the entire nonce scan (zero per-iteration feature checks).
 #[inline]
 pub fn grind_pow_search(state_cv: &[u32; 8], bits: u32, target: u64) -> u64 {
+    #[cfg(not(all(feature = "hardware-accel", target_arch = "x86_64")))]
+    let _ = bits; // x86 kernels take `bits`; NEON and scalar compare against `target`
     #[cfg(all(feature = "hardware-accel", target_arch = "x86_64"))]
     {
         if let Some(tok) = Blake3X86Avx512::new() {
@@ -750,6 +803,63 @@ pub mod avx512 {
             _mm_storeu_si128(out[8 + j].as_mut_ptr().add(16) as *mut __m128i, h2);
             _mm_storeu_si128(out[12 + j].as_mut_ptr() as *mut __m128i, l3);
             _mm_storeu_si128(out[12 + j].as_mut_ptr().add(16) as *mut __m128i, h3);
+        }
+    }
+
+    /// 16 independent single-chunk hashes of `blocks.len()` full 64-byte blocks each
+    /// (`blocks[b][lane]`, counter = `counters[lane]`, `CHUNK_START` on block 0, `CHUNK_END` on
+    /// the last, no `ROOT`). Chaining values stay in ZMM registers between blocks.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn hash_chunks16_avx512(
+        blocks: &[[[u32; 16]; 16]],
+        counters: &[u64; 16],
+        out: &mut [Hash; 16],
+    ) {
+        let mut c_lo = [0u32; 16];
+        let mut c_hi = [0u32; 16];
+        for i in 0..16 {
+            c_lo[i] = counters[i] as u32;
+            c_hi[i] = (counters[i] >> 32) as u32;
+        }
+        let clo = _mm512_loadu_si512(c_lo.as_ptr() as *const _);
+        let chi = _mm512_loadu_si512(c_hi.as_ptr() as *const _);
+        let mut cv = [_mm512_setzero_si512(); 8];
+        for (i, c) in cv.iter_mut().enumerate() {
+            *c = _mm512_set1_epi32(BLAKE3_IV[i] as i32);
+        }
+        let last = blocks.len() - 1;
+        for (b, blk) in blocks.iter().enumerate() {
+            let flags = if b == 0 { FLAG_CHUNK_START } else { 0 } | if b == last { FLAG_CHUNK_END } else { 0 };
+            let m = load_transposed16(blk);
+            let mut v = [
+                cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                _mm512_set1_epi32(BLAKE3_IV[0] as i32),
+                _mm512_set1_epi32(BLAKE3_IV[1] as i32),
+                _mm512_set1_epi32(BLAKE3_IV[2] as i32),
+                _mm512_set1_epi32(BLAKE3_IV[3] as i32),
+                clo,
+                chi,
+                _mm512_set1_epi32(64),
+                _mm512_set1_epi32(flags as i32),
+            ];
+            run_rounds16(&mut v, &m);
+            for i in 0..8 {
+                cv[i] = _mm512_xor_si512(v[i], v[i + 8]);
+            }
+        }
+
+        let lo = transpose_4_rows(cv[0], cv[1], cv[2], cv[3]);
+        let hi = transpose_4_rows(cv[4], cv[5], cv[6], cv[7]);
+        for j in 0..4 {
+            _mm_storeu_si128(out[j].as_mut_ptr() as *mut __m128i, _mm512_extracti32x4_epi32(lo[j], 0));
+            _mm_storeu_si128(out[j].as_mut_ptr().add(16) as *mut __m128i, _mm512_extracti32x4_epi32(hi[j], 0));
+            _mm_storeu_si128(out[4 + j].as_mut_ptr() as *mut __m128i, _mm512_extracti32x4_epi32(lo[j], 1));
+            _mm_storeu_si128(out[4 + j].as_mut_ptr().add(16) as *mut __m128i, _mm512_extracti32x4_epi32(hi[j], 1));
+            _mm_storeu_si128(out[8 + j].as_mut_ptr() as *mut __m128i, _mm512_extracti32x4_epi32(lo[j], 2));
+            _mm_storeu_si128(out[8 + j].as_mut_ptr().add(16) as *mut __m128i, _mm512_extracti32x4_epi32(hi[j], 2));
+            _mm_storeu_si128(out[12 + j].as_mut_ptr() as *mut __m128i, _mm512_extracti32x4_epi32(lo[j], 3));
+            _mm_storeu_si128(out[12 + j].as_mut_ptr().add(16) as *mut __m128i, _mm512_extracti32x4_epi32(hi[j], 3));
         }
     }
 
@@ -1116,6 +1226,57 @@ pub mod avx2 {
             _mm_storeu_si128(out[j].as_mut_ptr().add(16) as *mut __m128i, h0);
             _mm_storeu_si128(out[4 + j].as_mut_ptr() as *mut __m128i, l1);
             _mm_storeu_si128(out[4 + j].as_mut_ptr().add(16) as *mut __m128i, h1);
+        }
+    }
+
+    /// 8-lane AVX2 version of `avx512::hash_chunks16_avx512` (`blocks[b][lane]`).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn hash_chunks8_avx2(
+        blocks: &[[[u32; 16]; 8]],
+        counters: &[u64; 8],
+        out: &mut [Hash; 8],
+    ) {
+        let mut c_lo = [0u32; 8];
+        let mut c_hi = [0u32; 8];
+        for i in 0..8 {
+            c_lo[i] = counters[i] as u32;
+            c_hi[i] = (counters[i] >> 32) as u32;
+        }
+        let clo = _mm256_loadu_si256(c_lo.as_ptr() as *const __m256i);
+        let chi = _mm256_loadu_si256(c_hi.as_ptr() as *const __m256i);
+        let mut cv = [_mm256_setzero_si256(); 8];
+        for (i, c) in cv.iter_mut().enumerate() {
+            *c = _mm256_set1_epi32(BLAKE3_IV[i] as i32);
+        }
+        let last = blocks.len() - 1;
+        for (b, blk) in blocks.iter().enumerate() {
+            let flags = if b == 0 { FLAG_CHUNK_START } else { 0 } | if b == last { FLAG_CHUNK_END } else { 0 };
+            let m = load_transposed8(blk);
+            let mut v = [
+                cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                _mm256_set1_epi32(BLAKE3_IV[0] as i32),
+                _mm256_set1_epi32(BLAKE3_IV[1] as i32),
+                _mm256_set1_epi32(BLAKE3_IV[2] as i32),
+                _mm256_set1_epi32(BLAKE3_IV[3] as i32),
+                clo,
+                chi,
+                _mm256_set1_epi32(64),
+                _mm256_set1_epi32(flags as i32),
+            ];
+            run_rounds8(&mut v, &m);
+            for i in 0..8 {
+                cv[i] = _mm256_xor_si256(v[i], v[i + 8]);
+            }
+        }
+
+        let lo = transpose_4x4_256(cv[0], cv[1], cv[2], cv[3]);
+        let hi = transpose_4x4_256(cv[4], cv[5], cv[6], cv[7]);
+        for j in 0..4 {
+            _mm_storeu_si128(out[j].as_mut_ptr() as *mut __m128i, _mm256_castsi256_si128(lo[j]));
+            _mm_storeu_si128(out[j].as_mut_ptr().add(16) as *mut __m128i, _mm256_castsi256_si128(hi[j]));
+            _mm_storeu_si128(out[4 + j].as_mut_ptr() as *mut __m128i, _mm256_extracti128_si256(lo[j], 1));
+            _mm_storeu_si128(out[4 + j].as_mut_ptr().add(16) as *mut __m128i, _mm256_extracti128_si256(hi[j], 1));
         }
     }
 
@@ -1628,5 +1789,69 @@ mod tests {
                 assert!(pow_hash_u64_be(&BLAKE3_IV, prev) >= target);
             }
         }
+    }
+
+    fn chunk_tier_case<const NB: usize>(seed: u8) {
+        let mut xof = Blake3Xof::from_seed(&[seed; 32], NB as u64);
+        let mut blocks = [[[0u32; 16]; 16]; NB];
+        for blk in blocks.iter_mut() {
+            for lane in blk.iter_mut() {
+                for w in lane.iter_mut() {
+                    *w = xof.next_u64() as u32;
+                }
+            }
+        }
+        let counters: [u64; 16] = core::array::from_fn(|i| xof.next_u64() >> (i % 3) * 20);
+
+        // Independent reference: chain `compress` by hand.
+        let mut expected = [[0u8; 32]; 16];
+        for lane in 0..16 {
+            let mut cv = BLAKE3_IV;
+            for b in 0..NB {
+                let mut flags = 0;
+                if b == 0 {
+                    flags |= FLAG_CHUNK_START;
+                }
+                if b == NB - 1 {
+                    flags |= FLAG_CHUNK_END;
+                }
+                let st = compress(&cv, &blocks[b][lane], counters[lane], 64, flags);
+                cv.copy_from_slice(&st[..8]);
+            }
+            expected[lane] = le_bytes_from_words_8(&cv);
+        }
+
+        let mut out = [[0u8; 32]; 16];
+        hash_chunks16_scalar(&blocks, &counters, &mut out);
+        assert_eq!(out, expected, "scalar NB={NB}");
+        hash_chunks16(&blocks, &counters, &mut out);
+        assert_eq!(out, expected, "dispatched NB={NB}");
+
+        #[cfg(all(feature = "hardware-accel", target_arch = "x86_64"))]
+        {
+            if Blake3X86Avx512::new().is_some() {
+                let mut o = [[0u8; 32]; 16];
+                unsafe { avx512::hash_chunks16_avx512(&blocks, &counters, &mut o) };
+                assert_eq!(o, expected, "avx512 NB={NB}");
+            }
+            if Blake3X86Avx2::new().is_some() {
+                for g in 0..2 {
+                    let half: [[[u32; 16]; 8]; NB] =
+                        core::array::from_fn(|b| core::array::from_fn(|j| blocks[b][8 * g + j]));
+                    let c: [u64; 8] = core::array::from_fn(|j| counters[8 * g + j]);
+                    let mut o = [[0u8; 32]; 8];
+                    unsafe { avx2::hash_chunks8_avx2(&half, &c, &mut o) };
+                    assert_eq!(&o[..], &expected[8 * g..8 * g + 8], "avx2 NB={NB} half {g}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_hash_tiers_match_reference() {
+        chunk_tier_case::<1>(1);
+        chunk_tier_case::<2>(2);
+        chunk_tier_case::<6>(6);
+        chunk_tier_case::<16>(16);
     }
 }

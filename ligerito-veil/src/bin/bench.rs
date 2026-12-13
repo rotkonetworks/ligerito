@@ -45,6 +45,55 @@ fn read_alloc() -> (usize, usize) {
     (ALLOC_COUNT.load(Relaxed), ALLOC_BYTES.load(Relaxed))
 }
 
+/// VEIL v2 (BLAKE3-preimage circuit) profile, same methodology as upstream's `bench` binary
+/// (median of `iters` sign / verify with reused scratch, allocation counts per call).
+fn bench_v2_profile(profile: ligerito_veil::v2::protocol::Profile, iters: usize) {
+    use ligerito_veil::v2::protocol::{KeyPair, ProverScratch, VerifierScratch, verify_with_scratch};
+    let p = profile.params();
+    let t0 = Instant::now();
+    let kp = KeyPair::generate(profile, &[0x42u8; 32]);
+    let kg_us = t0.elapsed().as_secs_f64() * 1e6;
+    let mut ps = ProverScratch::new(profile);
+    let mut vs = VerifierScratch::new(profile);
+    let msg = b"stateless unbounded unconditionally-zk blake3 preimage signature";
+    let warm = kp.sign_with_scratch(msg, &[0x01u8; 32], &mut ps);
+    assert!(verify_with_scratch(&kp.pk, msg, &warm, &mut vs));
+
+    let (mut sign_ms, mut ver_ms) = (Vec::with_capacity(iters), Vec::with_capacity(iters));
+    let (mut sign_allocs, mut ver_allocs) = (0usize, 0usize);
+    let mut last = warm;
+    for i in 0..iters {
+        let seed = [(i as u8).wrapping_add(0x10); 32];
+        reset_alloc();
+        let t = Instant::now();
+        let sig = kp.sign_with_scratch(msg, &seed, &mut ps);
+        sign_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        sign_allocs += read_alloc().0;
+        reset_alloc();
+        let t = Instant::now();
+        assert!(verify_with_scratch(&kp.pk, msg, &sig, &mut vs));
+        ver_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        ver_allocs += read_alloc().0;
+        last = sig;
+    }
+    sign_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    ver_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let sb = last.size_breakdown();
+    println!(
+        "  {:<14} N = {}, k_pad = {}, q = {}: KeyGen {:5.2} us | Sign {:6.2} ms ({:.0} allocs) | Verify {:5.2} ms ({:.0} allocs) | {} B",
+        profile.name(),
+        p.domain_size(),
+        p.k_pad,
+        p.num_queries,
+        kg_us,
+        sign_ms[iters / 2],
+        sign_allocs as f64 / iters as f64,
+        ver_ms[iters / 2],
+        ver_allocs as f64 / iters as f64,
+        sb.total_bytes,
+    );
+}
+
 fn main() {
     println!("=== Ligerito-VEIL Single-Core SIMD Benchmark ===");
     println!(
@@ -402,6 +451,38 @@ fn main() {
             dt_inv.as_secs_f64() * 1e3,
             dt_views.as_secs_f64() * 1e3,
             dt_bij.as_secs_f64() * 1e3,
+        );
+    }
+
+    println!();
+    println!("=== VEIL v2: BLAKE3-preimage circuit signatures (median, reused scratch) ===");
+    bench_v2_profile(ligerito_veil::v2::protocol::Profile::SecureUdr128, 25);
+    bench_v2_profile(ligerito_veil::v2::protocol::Profile::CompactUdr128, 15);
+    {
+        use ligerito_veil::v2::protocol::{KeyPair, Profile, ProverScratch, VerifierScratch};
+        use ligerito_veil::v2::simulator::{simulate_signature, verify_view};
+        use ligerito_veil::v2::transcript::ProgrammedTranscript;
+        let p = Profile::SecureUdr128;
+        let params = p.params();
+        let pk = KeyPair::generate(p, &[0x42u8; 32]).pk;
+        let mut ps = ProverScratch::new(p);
+        let mut vs = VerifierScratch::new(p);
+        let (mut sim_ms, mut ver_ms) = (Vec::new(), Vec::new());
+        for i in 0..15u8 {
+            let mut ch = ProgrammedTranscript::random(params.log_domain, params.num_queries, &[i; 32]);
+            let t = Instant::now();
+            let view = simulate_signature(&pk, b"sim", &[i ^ 0x80; 32], &mut ch, &mut ps);
+            sim_ms.push(t.elapsed().as_secs_f64() * 1e3);
+            ch.rewind();
+            let t = Instant::now();
+            assert!(verify_view(&pk, b"sim", &view, &mut ch, &mut vs));
+            ver_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        sim_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ver_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "  v2 simulator (SecureUdr128, no sk, programmed challenges): simulate {:.2} ms | verify_view {:.2} ms",
+            sim_ms[7], ver_ms[7]
         );
     }
 }
