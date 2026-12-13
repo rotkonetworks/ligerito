@@ -43,12 +43,35 @@ pub const CHALLENGE_FIELD_BITS: u32 = 128;
 /// Smallest `Q` with `(1 − δ/2)^Q ≤ 2^-100` for `δ = 1 − ρ` (asymptotic
 /// RS distance; the true distance is slightly larger, so this is
 /// conservative). Indexed by `log2(1/ρ)`.
-const QUERIES_100_BITS: [usize; 5] = [usize::MAX, 241, 148, 121, 110];
+const QUERIES_100_BITS: [usize; 6] = [usize::MAX, 241, 148, 121, 110, 105];
 
 /// Queries needed for 100-bit soundness of one Ligero row test at rate
 /// `2^-log_inv_rate` in the unique-decoding regime.
 pub fn queries_for_100_bits(log_inv_rate: usize) -> Option<usize> {
     QUERIES_100_BITS.get(log_inv_rate).copied().filter(|&q| q != usize::MAX)
+}
+
+/// Queries needed for `target_bits` soundness of one Ligero row test at rate
+/// `2^-log_inv_rate` in the unique-decoding regime `(1 - (1 - ρ)/2)^Q ≤ 2^-target_bits`.
+#[cfg(feature = "std")]
+pub fn queries_for_bits_udr(log_inv_rate: usize, target_bits: f64) -> Option<usize> {
+    if log_inv_rate == 0 || log_inv_rate > 8 || target_bits <= 0.0 {
+        return None;
+    }
+    let rho = (-(log_inv_rate as f64)).exp2();
+    let per = -(1.0 - (1.0 - rho) / 2.0).log2();
+    Some((target_bits / per).ceil() as usize)
+}
+
+/// Queries needed for `target_bits` soundness in the Johnson list-decoding regime
+/// `(√ρ)^Q ≤ 2^-target_bits` (per-query gain = `log_inv_rate / 2` bits).
+#[cfg(feature = "std")]
+pub fn queries_for_bits_johnson(log_inv_rate: usize, target_bits: f64) -> Option<usize> {
+    if log_inv_rate == 0 || log_inv_rate > 8 || target_bits <= 0.0 {
+        return None;
+    }
+    let per = (log_inv_rate as f64) / 2.0;
+    Some((target_bits / per).ceil() as usize)
 }
 
 #[cfg(feature = "std")]
@@ -148,7 +171,8 @@ pub fn analyze(config: &VerifierConfig) -> SecurityReport {
 /// challenge (SHA-256 and BLAKE2b transcripts before 0.8).
 #[cfg(feature = "std")]
 pub fn analyze_with_challenge_bits(config: &VerifierConfig, bits: u32) -> SecurityReport {
-    let rho = (-(LOG_INV_RATE as f64)).exp2();
+    let log_inv_rate = config.log_inv_rate;
+    let rho = (-(log_inv_rate as f64)).exp2();
     let delta = 1.0 - rho;
     let per_query = -(1.0 - delta / 2.0).log2();
 
@@ -161,7 +185,7 @@ pub fn analyze_with_challenge_bits(config: &VerifierConfig, bits: u32) -> Securi
         } else {
             (config.log_dims[t - 1], config.ks[t - 1])
         };
-        let n = (1u64 << (log_m + LOG_INV_RATE)) as f64;
+        let n = (1u64 << (log_m + log_inv_rate)) as f64;
         let q = config.num_queries.min(n as usize);
         let sumcheck_rounds = config.ks.get(t).copied().unwrap_or(0);
         levels.push(LevelSecurity {

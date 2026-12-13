@@ -53,6 +53,7 @@ pub fn hardcoded_config_12_verifier() -> VerifierConfig {
         initial_k: 4,
         ks: vec![2],
         num_queries: 148,
+        log_inv_rate: crate::security::LOG_INV_RATE,
     }
 }
 
@@ -95,6 +96,7 @@ pub fn hardcoded_config_16_verifier() -> VerifierConfig {
         initial_k: 4,
         ks: vec![4],
         num_queries: 148,
+        log_inv_rate: crate::security::LOG_INV_RATE,
     }
 }
 
@@ -139,6 +141,7 @@ pub fn hardcoded_config_20_verifier() -> VerifierConfig {
         initial_k: 6,
         ks: vec![4],
         num_queries: 148,
+        log_inv_rate: crate::security::LOG_INV_RATE,
     }
 }
 
@@ -181,6 +184,7 @@ pub fn hardcoded_config_20_k8_verifier() -> VerifierConfig {
         initial_k: 8,
         ks: vec![6],
         num_queries: 148,
+        log_inv_rate: crate::security::LOG_INV_RATE,
     }
 }
 
@@ -223,6 +227,7 @@ pub fn hardcoded_config_20_k10_verifier() -> VerifierConfig {
         initial_k: 10,
         ks: vec![5],
         num_queries: 148,
+        log_inv_rate: crate::security::LOG_INV_RATE,
     }
 }
 
@@ -271,6 +276,7 @@ pub fn hardcoded_config_24_verifier() -> VerifierConfig {
         initial_k: 6,
         ks: vec![4, 4],
         num_queries: 148,
+        log_inv_rate: crate::security::LOG_INV_RATE,
     }
 }
 
@@ -320,6 +326,7 @@ pub fn hardcoded_config_26_verifier() -> VerifierConfig {
         initial_k: 6,
         ks: vec![3, 3, 3],
         num_queries: 148,
+        log_inv_rate: crate::security::LOG_INV_RATE,
     }
 }
 
@@ -370,6 +377,7 @@ pub fn hardcoded_config_28_verifier() -> VerifierConfig {
         initial_k: 6,
         ks: vec![3, 3, 3, 3],
         num_queries: 148,
+        log_inv_rate: crate::security::LOG_INV_RATE,
     }
 }
 
@@ -419,5 +427,6 @@ pub fn hardcoded_config_30_verifier() -> VerifierConfig {
         initial_k: 7,
         ks: vec![4, 4, 4],
         num_queries: 148,
+        log_inv_rate: crate::security::LOG_INV_RATE,
     }
 }

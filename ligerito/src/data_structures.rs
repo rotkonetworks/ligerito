@@ -42,21 +42,40 @@ pub struct ProverConfig<T: BinaryFieldElement, U: BinaryFieldElement> {
 impl<T: BinaryFieldElement, U: BinaryFieldElement> ProverConfig<T, U> {
     /// Validate configuration parameters
     pub fn validate(&self) -> crate::Result<()> {
-        let required = crate::security::queries_for_100_bits(crate::security::LOG_INV_RATE)
-            .unwrap_or(usize::MAX);
+        let m0 = self.initial_dims.0;
+        let blk0 = self.initial_reed_solomon.block_length();
+        if m0 == 0 || !m0.is_power_of_two() || blk0 == 0 || blk0 % m0 != 0 {
+            #[cfg(feature = "std")]
+            return Err(crate::LigeritoError::InvalidConfig(
+                "invalid initial_reed_solomon dimensions".into(),
+            ));
+            #[cfg(not(feature = "std"))]
+            return Err(crate::LigeritoError::InvalidConfig);
+        }
+        let inv_rate = blk0 / m0;
+        if !inv_rate.is_power_of_two() || inv_rate < 2 {
+            #[cfg(feature = "std")]
+            return Err(crate::LigeritoError::InvalidConfig(format!(
+                "Reed-Solomon inv_rate must be a power of two >= 2, got {inv_rate}"
+            )));
+            #[cfg(not(feature = "std"))]
+            return Err(crate::LigeritoError::InvalidConfig);
+        }
+        let log_inv_rate = inv_rate.trailing_zeros() as usize;
+        let required = crate::security::queries_for_100_bits(log_inv_rate).unwrap_or(usize::MAX);
         if self.num_queries < required {
             #[cfg(feature = "std")]
             return Err(crate::LigeritoError::InvalidConfig(format!(
                 "num_queries must be >= {required} for 100-bit security at rate 1/{}, got {}",
-                1 << crate::security::LOG_INV_RATE,
+                inv_rate,
                 self.num_queries
             )));
             #[cfg(not(feature = "std"))]
             return Err(crate::LigeritoError::InvalidConfig);
         }
-        // the encoded initial matrix holds 2^(n + LOG_INV_RATE) elements
+        // the encoded initial matrix holds 2^(n + log_inv_rate) elements
         let log_size = self.initial_dims.0.trailing_zeros() as usize + self.initial_k;
-        if log_size + crate::security::LOG_INV_RATE >= usize::BITS as usize {
+        if log_size + log_inv_rate >= usize::BITS as usize {
             #[cfg(feature = "std")]
             return Err(crate::LigeritoError::InvalidConfig(format!(
                 "2^{log_size} polynomial is too large for a {}-bit target",
@@ -71,8 +90,7 @@ impl<T: BinaryFieldElement, U: BinaryFieldElement> ProverConfig<T, U> {
             && self.ks.len() == self.recursive_steps
             && self.reed_solomon_codes.len() == self.recursive_steps
             && self.initial_reed_solomon.message_length() == self.initial_dims.0
-            && self.initial_reed_solomon.block_length()
-                == self.initial_dims.0 << crate::security::LOG_INV_RATE
+            && self.initial_reed_solomon.block_length() == self.initial_dims.0 << log_inv_rate
             && self.verifier_config().is_well_formed()
             && self
                 .dims
@@ -82,7 +100,7 @@ impl<T: BinaryFieldElement, U: BinaryFieldElement> ProverConfig<T, U> {
                 .all(|((&(m, n), &k), rs)| {
                     n == 1 << k
                         && rs.message_length() == m
-                        && rs.block_length() == m << crate::security::LOG_INV_RATE
+                        && rs.block_length() == m << log_inv_rate
                         && m.is_power_of_two()
                 });
         if !shape_ok {
@@ -98,6 +116,12 @@ impl<T: BinaryFieldElement, U: BinaryFieldElement> ProverConfig<T, U> {
 
     /// The verifier configuration matching this prover configuration.
     pub fn verifier_config(&self) -> VerifierConfig {
+        let log_inv_rate = if self.initial_dims.0 > 0 {
+            (self.initial_reed_solomon.block_length() / self.initial_dims.0).trailing_zeros()
+                as usize
+        } else {
+            crate::security::LOG_INV_RATE
+        };
         VerifierConfig {
             recursive_steps: self.recursive_steps,
             initial_dim: self.initial_dims.0.trailing_zeros() as usize,
@@ -109,6 +133,7 @@ impl<T: BinaryFieldElement, U: BinaryFieldElement> ProverConfig<T, U> {
             initial_k: self.initial_k,
             ks: self.ks.clone(),
             num_queries: self.num_queries,
+            log_inv_rate,
         }
     }
 }
@@ -123,6 +148,8 @@ pub struct VerifierConfig {
     pub ks: Vec<usize>,
     /// Number of query rows (must match prover)
     pub num_queries: usize,
+    /// `log2(1/ρ)` Reed-Solomon blowup factor (default `2` = rate `1/4`).
+    pub log_inv_rate: usize,
 }
 
 impl VerifierConfig {
@@ -143,11 +170,11 @@ impl VerifierConfig {
     /// row-test bound for the code rate (see [`crate::security`]).
     pub fn is_well_formed(&self) -> bool {
         self.recursive_steps >= 1
-            && crate::security::queries_for_100_bits(crate::security::LOG_INV_RATE)
+            && crate::security::queries_for_100_bits(self.log_inv_rate)
                 .is_some_and(|q| self.num_queries >= q)
             && self.log_dims.len() == self.recursive_steps
             && self.ks.len() == self.recursive_steps
-            && self.poly_log_size() < usize::BITS as usize - 2
+            && self.poly_log_size() + self.log_inv_rate < usize::BITS as usize
             && (0..self.recursive_steps).all(|i| {
                 let prev = if i == 0 {
                     self.initial_dim
@@ -174,6 +201,9 @@ impl VerifierConfig {
             header.extend_from_slice(&(v as u32).to_le_bytes());
         }
         fs.absorb_bytes(b"ligerito-v1-config", &header);
+        if self.log_inv_rate != crate::security::LOG_INV_RATE {
+            fs.absorb_bytes(b"ligerito-v1-rate", &(self.log_inv_rate as u32).to_le_bytes());
+        }
     }
 }
 

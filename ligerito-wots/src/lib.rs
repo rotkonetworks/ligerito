@@ -11,12 +11,18 @@ extern crate alloc;
 
 pub mod account;
 pub mod archive;
+pub mod bonsai;
 pub mod consensus;
 pub mod simd_blake3;
 pub mod wots;
 
 pub use account::{ACCOUNT_AUTH_BYTES, AccountAuth, AccountState, verify_accounts_batch};
 pub use archive::{PathArchive, VotePath};
+pub use bonsai::{
+    BONSAI_FORS_HEIGHT, BONSAI_FORS_TREES, BONSAI_HT_LAYERS, BONSAI_HT_SUBTREE_HEIGHT,
+    BONSAI_NODE_BYTES, BONSAI_PK_BYTES, BONSAI_SIG_BYTES, BonsaiForsTreeSig, BonsaiHtLayerSig,
+    BonsaiKeyPair, BonsaiPublicKey, BonsaiSignature, verify_bonsai,
+};
 pub use consensus::{
     EpochRegistration, EpochSigner, EpochTree, FAULT_BODY_BYTES, FINALIZE_FAST_BODY_BYTES,
     FINALIZE_FULL_BODY_BYTES, FinalizeFastVote, FinalizeFullVote, LOWER_PATH_BYTES,

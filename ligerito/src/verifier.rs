@@ -249,7 +249,7 @@ where
         &proof.initial_ligero_cm.root,
         &initial.merkle_proof,
         &initial.opened_rows,
-        config.initial_dim + LOG_INV_RATE,
+        config.initial_dim + config.log_inv_rate,
         1 << config.initial_k,
     ) else {
         return Ok(None);
@@ -307,7 +307,7 @@ where
         }
 
         let root = &proof.recursive_commitments[i].root;
-        let log_rows = config.log_dims[i] + LOG_INV_RATE;
+        let log_rows = config.log_dims[i] + config.log_inv_rate;
         if i == last {
             let fin = &proof.final_ligero_proof;
             fs.absorb_elems(&fin.yr);
@@ -525,7 +525,7 @@ where
         &proof.initial_ligero_cm.root,
         &initial.merkle_proof,
         &initial.opened_rows,
-        config.initial_dim + LOG_INV_RATE,
+        config.initial_dim + config.log_inv_rate,
         1 << config.initial_k,
     ) else {
         return Ok(false);
@@ -608,7 +608,7 @@ where
         }
 
         let root = &proof.recursive_commitments[i].root;
-        let log_rows = config.log_dims[i] + LOG_INV_RATE;
+        let log_rows = config.log_dims[i] + config.log_inv_rate;
         if i == last {
             let fin = &proof.final_ligero_proof;
             fs.absorb_elems(&fin.yr);

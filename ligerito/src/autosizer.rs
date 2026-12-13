@@ -166,6 +166,181 @@ pub fn verifier_config_for_log_size(log_size: u32) -> VerifierConfig {
         initial_k,
         ks,
         num_queries: 148,
+        log_inv_rate: crate::security::LOG_INV_RATE,
+    }
+}
+
+/// Small-polynomial configurations (`2^16..=2^19`) plus `OPTIMAL_CONFIGS` (`2^20..=2^30`).
+const SMALL_CONFIGS: [(u32, usize, u32, usize, &[(u32, usize)]); 4] = [
+    // 2^16: 2^10 × 2^6 initial, then 2^6 × 2^4
+    (16, 1, 10, 6, &[(6, 4)]),
+    // 2^17: 2^11 × 2^6 initial, then 2^7 × 2^4
+    (17, 1, 11, 6, &[(7, 4)]),
+    // 2^18: 2^12 × 2^6 initial, then 2^8 × 2^4
+    (18, 1, 12, 6, &[(8, 4)]),
+    // 2^19: 2^13 × 2^6 initial, then 2^9 × 2^4
+    (19, 1, 13, 6, &[(9, 4)]),
+];
+
+fn lookup_config_any(log_size: u32) -> (u32, usize, u32, usize, &'static [(u32, usize)]) {
+    let clamped = log_size.clamp(16, MAX_LOG_SIZE);
+    if clamped < MIN_LOG_SIZE {
+        SMALL_CONFIGS[(clamped - 16) as usize]
+    } else {
+        OPTIMAL_CONFIGS[(clamped - MIN_LOG_SIZE) as usize]
+    }
+}
+
+/// Build a prover configuration for `log_size` (`16..=30`) with custom Reed-Solomon blowup
+/// `inv_rate = 1 << log_inv_rate` (`log_inv_rate ∈ 1..=5`) and explicit `num_queries`.
+#[cfg(feature = "prover")]
+pub fn prover_config_for_log_size_with_rate<T, U>(
+    log_size: u32,
+    log_inv_rate: usize,
+    num_queries: usize,
+) -> ProverConfig<T, U>
+where
+    T: BinaryFieldElement,
+    U: BinaryFieldElement,
+{
+    let (clamped, recursive_steps, initial_dim_log, initial_k, dims_ks) = lookup_config_any(log_size);
+    let inv_rate = 1usize << log_inv_rate;
+    let initial_dims = (1 << initial_dim_log, 1 << (clamped - initial_dim_log));
+    let dims: Vec<(usize, usize)> = dims_ks.iter().map(|&(d, k)| (1 << d, 1 << k)).collect();
+    let ks: Vec<usize> = dims_ks.iter().map(|&(_, k)| k).collect();
+    let initial_reed_solomon = reed_solomon::<T>(initial_dims.0, initial_dims.0 * inv_rate);
+    let reed_solomon_codes = dims
+        .iter()
+        .map(|&(m, _)| reed_solomon::<U>(m, m * inv_rate))
+        .collect();
+    ProverConfig {
+        recursive_steps,
+        initial_dims,
+        dims,
+        initial_k,
+        ks,
+        initial_reed_solomon,
+        reed_solomon_codes,
+        num_queries,
+    }
+}
+
+/// Matching verifier configuration for [`prover_config_for_log_size_with_rate`].
+pub fn verifier_config_for_log_size_with_rate(
+    log_size: u32,
+    log_inv_rate: usize,
+    num_queries: usize,
+) -> VerifierConfig {
+    let (_, recursive_steps, initial_dim_log, initial_k, dims_ks) = lookup_config_any(log_size);
+    VerifierConfig {
+        recursive_steps,
+        initial_dim: initial_dim_log as usize,
+        log_dims: dims_ks.iter().map(|&(d, _)| d as usize).collect(),
+        initial_k,
+        ks: dims_ks.iter().map(|&(_, k)| k).collect(),
+        num_queries,
+        log_inv_rate,
+    }
+}
+
+/// Narrow-row configurations (`2^16..=2^26`) tuned for rate `1/8` (`log_inv_rate = 3`):
+/// `k0 = 5` (32 cols) and `k1 = 3` (8 cols) at `2^16..=2^18` halve opened row bytes for sub-100 KB
+/// full-HVZK transaction proofs while preserving `>= 24` data columns per row.
+const NARROW_R8_CONFIGS: [(u32, usize, u32, usize, &[(u32, usize)]); 11] = [
+    (16, 1, 11, 5, &[(8, 3)]),
+    (17, 1, 12, 5, &[(9, 3)]),
+    (18, 1, 13, 5, &[(10, 3)]),
+    (19, 1, 14, 5, &[(10, 4)]),
+    (20, 1, 14, 6, &[(10, 4)]),
+    (21, 1, 15, 6, &[(11, 4)]),
+    (22, 2, 16, 6, &[(12, 4), (8, 4)]),
+    (23, 2, 17, 6, &[(13, 4), (9, 4)]),
+    (24, 2, 18, 6, &[(14, 4), (10, 4)]),
+    (25, 2, 19, 6, &[(15, 4), (11, 4)]),
+    (26, 3, 20, 6, &[(16, 4), (12, 4), (8, 4)]),
+];
+
+/// Build a narrow-row rate-`1/8` (`log_inv_rate = 3`) prover configuration for `log_size ∈ 16..=26`.
+#[cfg(feature = "prover")]
+pub fn prover_config_narrow_r8<T, U>(log_size: u32, num_queries: usize) -> ProverConfig<T, U>
+where
+    T: BinaryFieldElement,
+    U: BinaryFieldElement,
+{
+    let clamped = log_size.clamp(16, 26);
+    let (_, recursive_steps, initial_dim_log, initial_k, dims_ks) =
+        NARROW_R8_CONFIGS[(clamped - 16) as usize];
+    let inv = 1usize << 3;
+    let m0 = 1usize << initial_dim_log;
+    let initial_dims = (m0, 1usize << initial_k);
+    let dims: Vec<(usize, usize)> = dims_ks.iter().map(|&(d, k)| (1 << d, 1 << k)).collect();
+    let ks: Vec<usize> = dims_ks.iter().map(|&(_, k)| k).collect();
+    let initial_reed_solomon = reed_solomon::<T>(m0, m0 * inv);
+    let reed_solomon_codes = dims
+        .iter()
+        .map(|&(m, _)| reed_solomon::<U>(m, m * inv))
+        .collect();
+    ProverConfig {
+        recursive_steps,
+        initial_dims,
+        dims,
+        initial_k,
+        ks,
+        initial_reed_solomon,
+        reed_solomon_codes,
+        num_queries,
+    }
+}
+
+/// Matching verifier configuration for [`prover_config_narrow_r8`].
+pub fn verifier_config_narrow_r8(log_size: u32, num_queries: usize) -> VerifierConfig {
+    let clamped = log_size.clamp(16, 26);
+    let (_, recursive_steps, initial_dim_log, initial_k, dims_ks) =
+        NARROW_R8_CONFIGS[(clamped - 16) as usize];
+    VerifierConfig {
+        recursive_steps,
+        initial_dim: initial_dim_log as usize,
+        log_dims: dims_ks.iter().map(|&(d, _)| d as usize).collect(),
+        initial_k,
+        ks: dims_ks.iter().map(|&(_, k)| k).collect(),
+        num_queries,
+        log_inv_rate: 3,
+    }
+}
+
+/// Build a custom-shape prover configuration `(2^m0_log × 2^k0)` with explicit recursive stages,
+/// `log_inv_rate` (`inv_rate = 1 << log_inv_rate`), and `num_queries`.
+#[cfg(feature = "prover")]
+pub fn prover_config_custom<T, U>(
+    m0_log: usize,
+    k0: usize,
+    dims_ks: &[(usize, usize)],
+    log_inv_rate: usize,
+    num_queries: usize,
+) -> ProverConfig<T, U>
+where
+    T: BinaryFieldElement,
+    U: BinaryFieldElement,
+{
+    let inv = 1usize << log_inv_rate;
+    let m0 = 1usize << m0_log;
+    let initial_dims = (m0, 1usize << k0);
+    let dims: Vec<(usize, usize)> = dims_ks.iter().map(|&(d, k)| (1 << d, 1 << k)).collect();
+    let ks: Vec<usize> = dims_ks.iter().map(|&(_, k)| k).collect();
+    let initial_reed_solomon = reed_solomon::<T>(m0, m0 * inv);
+    let reed_solomon_codes = dims
+        .iter()
+        .map(|&(m, _)| reed_solomon::<U>(m, m * inv))
+        .collect();
+    ProverConfig {
+        recursive_steps: dims.len(),
+        initial_dims,
+        dims,
+        initial_k: k0,
+        ks,
+        initial_reed_solomon,
+        reed_solomon_codes,
+        num_queries,
     }
 }
 
