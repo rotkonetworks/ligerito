@@ -50,14 +50,12 @@ non-standard axioms.
 #print axioms VeilLigerito.WotsC.wotsc_complete
 #print axioms VeilLigerito.WotsC.wotsc_fixed_sum_no_dominance
 #print axioms VeilLigerito.WotsC.wotsc_forge_yields_unrevealed_preimage
-#print axioms VeilLigerito.WotsC.wotsc_compact_no_dominance
 #print axioms VeilLigerito.WotsC.simplex_leafB_binds_secrets
 #print axioms VeilLigerito.WotsC.account_rotate_strictly_monotone
 #print axioms VeilLigerito.WotsC.cpfp_pair_advances_two
 #print axioms VeilLigerito.WotsC.two_level_merkle_sound
 #print axioms VeilLigerito.WotsC.wotsc_target_sum_2585_realizable
 #print axioms VeilLigerito.WotsC.wotsc_verify_hashes_2585
-#print axioms VeilLigerito.WotsC.wotsc_compact_target_1912_balanced
 #print axioms VeilLigerito.Concrete.nttLayer_add
 #print axioms VeilLigerito.Concrete.nttLayer_smul
 #print axioms VeilLigerito.Concrete.rsEncodeLinearCode

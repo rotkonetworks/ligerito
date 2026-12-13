@@ -229,23 +229,7 @@ theorem simplex_leafB_binds_secrets {H : Type u}
   exact ⟨hCRN n' n hn_eq, hCRF f' f hf_eq, hkN, hkF⟩
 
 -- ===========================================================================
--- §4. Compact 256-Byte WOTS+C (`L = 15`, 1 Zero Byte, `TARGET_SUM = 1912`)
--- ===========================================================================
-
-/-- **Theorem (Compact 256B WOTS+C Zero-Byte + Fixed-Sum No-Dominance).**
-    If two 16-byte digests both satisfy `d[15] = 0` (`d = xs ++ [0]`, `d' = ys ++ [0]`)
-    and `listSum xs = listSum ys` with `d ≠ d'`, then `ys` MUST fall strictly below `xs`
-    in at least one of the 15 transmitted chains. Thus forging without inverting a chain
-    still requires matching all 16 digest bytes identically. -/
-theorem wotsc_compact_no_dominance
-    (xs ys : List Nat) (hlen : xs.length = ys.length)
-    (hsum : listSum xs = listSum ys) (hne : xs ++ [0] ≠ ys ++ [0]) :
-    ∃ (i : Nat) (hx : i < xs.length) (hy : i < ys.length), ys[i]'hy < xs[i]'hx := by
-  have hxy : xs ≠ ys := fun h => hne (by rw [h])
-  exact wotsc_fixed_sum_no_dominance xs ys hlen hsum hxy
-
--- ===========================================================================
--- §5. Chained WOTS+C Account State-Machine & CPFP Safety
+-- §4. Chained WOTS+C Account State-Machine & CPFP Safety
 -- ===========================================================================
 
 /-- Abstract chained WOTS+C account state `(counter, key)`. -/
@@ -300,7 +284,7 @@ theorem cpfp_pair_advances_two {H Msg Sig : Type u}
   exact ⟨hv1, hv2, rfl⟩
 
 -- ===========================================================================
--- §6. Two-Level Per-View Merkle Tree (`ValidatorSubtree` + `EpochTree`) Soundness
+-- §5. Two-Level Per-View Merkle Tree (`ValidatorSubtree` + `EpochTree`) Soundness
 -- ===========================================================================
 
 /-- Global-indexed Merkle authentication path folding (matches `consensus::fold_path`, which folds
@@ -337,7 +321,7 @@ theorem two_level_merkle_sound {H : Type u}
     rw [hl, div_pow_succ]
 
 -- ===========================================================================
--- §7. Zero-Axiom Concrete `decide` Checks
+-- §6. Zero-Axiom Concrete `decide` Checks
 -- ===========================================================================
 
 /-- Wire format v2 target sum `S = 2,585` is realizable by 16 digits in `[0, 255]`
@@ -352,11 +336,6 @@ theorem wotsc_target_sum_2585_realizable :
 /-- Verifier work at `S = 2,585`: walking every chain from its revealed digit to 255 costs
     `16 × 255 − 2,585 = 1,495` steps (vs `2,040` at the midpoint, −26.7%). -/
 theorem wotsc_verify_hashes_2585 : 16 * 255 - 2585 = 1495 ∧ 16 * 255 - 2040 = 2040 := by
-  decide
-
-/-- Concrete 15-chain compact 256-byte WOTS+C balanced digit vector (`127 × 8 + 128 × 7 = 1,912`). -/
-theorem wotsc_compact_target_1912_balanced :
-    listSum [127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127] = 1912 := by
   decide
 
 /-- Concrete check at `S = 2,585`: raising chain 0 from 161 to 230 forces another chain down. -/

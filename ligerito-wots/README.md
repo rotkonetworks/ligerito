@@ -14,7 +14,7 @@ Every WOTS+C hash is a standard single-block BLAKE3 `keyed_hash`, truncated to 1
 | message/salt | `msg_cv` (32 B pre-hash of entity, slot, msg) | `0^48 ‖ salt(16)`, grind counter in salt word 3 | 4 |
 
 - **Target sum `S = 2,585`**, above the 2,040 midpoint, so verify walks `16 × 255 − 2,585 = 1,495` hashes (−27%) while the signer grinds ~4,000 salts. Security is unchanged: no-dominance holds for any fixed sum, and an exact digest match costs `2^-128` per query for every `S`.
-- **Compact mode stays at its midpoint** (`S = 1,912`, 1,913 verify hashes). It is now purely a 16-byte size option that costs more to verify than standard mode.
+- **Compact 256 B mode removed**: at its midpoint sum it verified slower than standard mode for 16 bytes less, and raising its sum would have multiplied an already ~1.5 ms grind.
 - **v1 → v2 is a breaking change**: chain values, public keys and signatures all differ.
 
 ## Kernels
@@ -53,13 +53,12 @@ Every number here comes from one session, two alternating runs per build. The v1
 
 **Trade-offs:**
 - **Verify vs sign:** S = 2,585 cuts verification by ~27–29% but makes signing grind-bound. Precomputed vote signing goes from ~4 µs to ~30 µs.
-- **Stateless certificates:** full paths make certificates larger (notarize 24.7 → 42.9 KB) and nullify verification slower (17 path hashes more per vote). In return, there are no subtree-root caches, no upper-path gossip and no fetch round-trips.
+- **Stateless certificates:** full paths make certificates larger on the wire (notarize 24.7 → 42.9 KB, nullify 9.6 → 27.9 KB). Storage does not pay this: `PathArchive` keeps the 17 upper siblings once per validator per 32-view window, so a stored 67-signer certificate is 24.7 KB (notarize) / 9.6 KB (nullify) per view plus 0.6 KB per view of shared paths, the same as v1. Nullify verification is also slower (17 path hashes more per vote). In return, there are no subtree-root caches, no upper-path gossip and no fetch round-trips.
 
 ## Modules & Wire Sizes
 
 - **`wots`**:
   - Standard WOTS+C (`N = 16 B`, `L = 16`, `W = 256`, `TARGET_SUM = 2,585`): **272 B** signature, **16 B** public key, deterministic idempotent signing.
-  - Compact WOTS+C (`L = 15`, `d[15] == 0`, `COMPACT_TARGET_SUM = 1,912`): **256 B** signature, ~1.5 ms avg sign.
   - Precomputed signing (`WotsKeyPair::precompute` / `derive_precomputed` → `WotsPrecomputed`): a 64 KiB `[pos][word][chain]` table recorded during the keygen walk (same cost as keygen) and zeroed on drop. Signing is the salt grind plus 16 lookups, **bit-identical** to `sign`, so switching paths across a restart can never produce two signatures under one one-time key.
 - **`account`**: chained WOTS+C accounts (`AccountAuth` = **288 B**), rotate-on-revert, CPFP fee-bump pairs, SIMD-pooled `verify_accounts_batch`.
 - **`consensus`** (stateless):
@@ -68,6 +67,7 @@ Every number here comes from one session, two alternating runs per build. The v1
   - `EpochSigner` owns the `EpochTree`, caches the current 32-view subtree, and signs on demand or from `precompute_view(v + 1)` tables.
   - Vote sizes are body + `16·D`. At D = 23 (2^22 views, ~1 week): `NotarizeVote` **640 B**, `NullifyVote` / `FinalizeFastVote` / `NullifyFinalizeFault` **416 B**, `FinalizeFullVote` **672 B**.
   - Not implemented: multi-root registration (shorter paths) and the hypertree / SLH-DSA fallback tiers.
+- **`archive`**: `PathArchive` stores verified votes with only their 6 lower siblings (notarize **368 B**, nullify **144 B**) and a table of upper paths keyed by `(registration root, window)`, 272 B per validator per window at D = 23. `expand_vote` restores the full path, which is verified against the registration like any wire vote; `compress_vote` rejects a vote whose upper siblings conflict with the stored window. The table has a canonical byte encoding (`to_bytes` / `from_bytes`).
 
 ## Security Boundary: 16 B vs. 32 B Digests
 
@@ -79,7 +79,6 @@ Core invariants are machine-checked with zero `sorry`s in [`lean/VeilLigerito/Wo
 
 - `wotsc_complete` — chain additivity and verification completeness
 - `wotsc_fixed_sum_no_dominance` & `wotsc_forge_yields_unrevealed_preimage` — fixed-sum incomparability and forgery reduction to unrevealed chain-step preimage inversion
-- `wotsc_compact_no_dominance` — exact 16-byte digest forcing for compact 256-byte (`L = 15`, `d[15] = 0`, `sum = 1,912`) mode
 - `simplex_leafB_binds_secrets` — injective binding of `(N, F, K_fin)` for slashable `NullifyFinalize` equivocation
 - `account_rotate_strictly_monotone` & `cpfp_pair_advances_two` — replay impossibility and CPFP sequence binding for chained accounts
 - `two_level_merkle_sound` — equivalence of split lower subtree + upper epoch path folding to unified Merkle inclusion (the basis for stateless full-path votes)

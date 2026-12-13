@@ -63,6 +63,7 @@ const MSG_SCHEDULE: [[usize; 16]; 7] = [
 /// All 7 BLAKE3 rounds fully unrolled with literal message indices (generated from
 /// `MSG_SCHEDULE`), so SIMD kernels index their message array with constants and LLVM can
 /// constant-fold the zero words of sparse blocks. `$g!(a, b, c, d, mx, my)` is the backend's G.
+#[allow(unused_macros)] // used only by the SIMD backends
 macro_rules! blake3_rounds_unrolled {
     ($g:ident) => {{
         // round 0
@@ -134,6 +135,7 @@ macro_rules! blake3_rounds_unrolled {
 /// Round-0 G-functions 0..=4 only. For v2 chain steps they consume message words `m[0..10]`,
 /// which are all zero, so this prefix depends only on the per-lane key and is hoisted out of
 /// the step loop.
+#[allow(unused_macros)] // used only by the SIMD backends
 macro_rules! blake3_round0_head {
     ($g:ident) => {{
         $g!(0, 4, 8, 12, 0, 1);
@@ -145,6 +147,7 @@ macro_rules! blake3_round0_head {
 }
 
 /// Everything after [`blake3_round0_head`]: round-0 G5..=G7 and rounds 1..=6.
+#[allow(unused_macros)] // used only by the SIMD backends
 macro_rules! blake3_after_round0_head {
     ($g:ident) => {{
         $g!(1, 6, 11, 12, 10, 11);
@@ -430,8 +433,7 @@ pub fn walk_chains_pool_scalar(jobs: &mut [ChainJob]) {
 /// `byte_sum(H_msg(msg_cv, [salt_base[0], salt_base[1], salt_base[2], salt_base[3].wrapping_add(counter)])) == target_sum`
 /// (the counter lives in salt word 3 = block word `m[15]`, the last word round 0 consumes, so
 /// almost all of round 0 is loop-invariant during grinding)
-/// (and if `ZERO_LAST_BYTE`, also requires digest byte 15 `== 0x00`).
-pub fn grind_salt_scalar_impl<const ZERO_LAST_BYTE: bool>(
+pub fn grind_salt_scalar_impl(
     msg_cv: &[u32; 8],
     salt_base: &[u32; 4],
     target_sum: u32,
@@ -445,7 +447,7 @@ pub fn grind_salt_scalar_impl<const ZERO_LAST_BYTE: bool>(
             salt_base[3].wrapping_add(c),
         ];
         let digest = msg_salt_hash_scalar(msg_cv, &salt);
-        if (!ZERO_LAST_BYTE || (digest[3] >> 24) == 0) && byte_sum_words4(&digest) == target_sum {
+        if byte_sum_words4(&digest) == target_sum {
             return (salt, digest);
         }
         c = c.wrapping_add(1);
@@ -458,17 +460,9 @@ pub fn grind_salt_scalar(
     salt_base: &[u32; 4],
     target_sum: u32,
 ) -> ([u32; 4], [u32; 4]) {
-    grind_salt_scalar_impl::<false>(msg_cv, salt_base, target_sum)
+    grind_salt_scalar_impl(msg_cv, salt_base, target_sum)
 }
 
-/// Scalar deterministic salt grinding for compact 15-chain WOTS+C (`256 B`, `d[15] == 0`).
-pub fn grind_salt_compact_scalar(
-    msg_cv: &[u32; 8],
-    salt_base: &[u32; 4],
-    target_sum: u32,
-) -> ([u32; 4], [u32; 4]) {
-    grind_salt_scalar_impl::<true>(msg_cv, salt_base, target_sum)
-}
 
 // ===========================================================================
 // Pluggable Runtime-Dispatched SIMD Capability Tokens
@@ -514,18 +508,9 @@ impl WotsX86Avx512 {
         salt_base: &[u32; 4],
         target_sum: u32,
     ) -> ([u32; 4], [u32; 4]) {
-        unsafe { avx512::grind_salt_avx512::<false>(msg_cv, salt_base, target_sum) }
+        unsafe { avx512::grind_salt_avx512(msg_cv, salt_base, target_sum) }
     }
 
-    #[inline]
-    pub fn grind_salt_compact(
-        self,
-        msg_cv: &[u32; 8],
-        salt_base: &[u32; 4],
-        target_sum: u32,
-    ) -> ([u32; 4], [u32; 4]) {
-        unsafe { avx512::grind_salt_avx512::<true>(msg_cv, salt_base, target_sum) }
-    }
 }
 
 #[cfg(all(feature = "hardware-accel", target_arch = "x86_64"))]
@@ -568,18 +553,9 @@ impl WotsX86Avx2 {
         salt_base: &[u32; 4],
         target_sum: u32,
     ) -> ([u32; 4], [u32; 4]) {
-        unsafe { avx2::grind_salt_avx2::<false>(msg_cv, salt_base, target_sum) }
+        unsafe { avx2::grind_salt_avx2(msg_cv, salt_base, target_sum) }
     }
 
-    #[inline]
-    pub fn grind_salt_compact(
-        self,
-        msg_cv: &[u32; 8],
-        salt_base: &[u32; 4],
-        target_sum: u32,
-    ) -> ([u32; 4], [u32; 4]) {
-        unsafe { avx2::grind_salt_avx2::<true>(msg_cv, salt_base, target_sum) }
-    }
 }
 
 #[cfg(all(feature = "hardware-accel", target_arch = "aarch64"))]
@@ -622,18 +598,9 @@ impl WotsNeon {
         salt_base: &[u32; 4],
         target_sum: u32,
     ) -> ([u32; 4], [u32; 4]) {
-        unsafe { neon::grind_salt_neon::<false>(msg_cv, salt_base, target_sum) }
+        unsafe { neon::grind_salt_neon(msg_cv, salt_base, target_sum) }
     }
 
-    #[inline]
-    pub fn grind_salt_compact(
-        self,
-        msg_cv: &[u32; 8],
-        salt_base: &[u32; 4],
-        target_sum: u32,
-    ) -> ([u32; 4], [u32; 4]) {
-        unsafe { neon::grind_salt_neon::<true>(msg_cv, salt_base, target_sum) }
-    }
 }
 
 /// Active WOTS+C SIMD backend name on this CPU.
@@ -778,28 +745,6 @@ pub fn grind_salt(
     grind_salt_scalar(msg_cv, salt_base, target_sum)
 }
 
-/// Dispatched deterministic compact-256B WOTS+C salt grinding (`d[15] == 0 && sum(d[0..15]) == target_sum`).
-#[inline]
-pub fn grind_salt_compact(
-    msg_cv: &[u32; 8],
-    salt_base: &[u32; 4],
-    target_sum: u32,
-) -> ([u32; 4], [u32; 4]) {
-    #[cfg(all(feature = "hardware-accel", target_arch = "x86_64"))]
-    {
-        if let Some(tok) = WotsX86Avx512::new() {
-            return tok.grind_salt_compact(msg_cv, salt_base, target_sum);
-        }
-        if let Some(tok) = WotsX86Avx2::new() {
-            return tok.grind_salt_compact(msg_cv, salt_base, target_sum);
-        }
-    }
-    #[cfg(all(feature = "hardware-accel", target_arch = "aarch64"))]
-    if let Some(tok) = WotsNeon::new() {
-        return tok.grind_salt_compact(msg_cv, salt_base, target_sum);
-    }
-    grind_salt_compact_scalar(msg_cv, salt_base, target_sum)
-}
 
 // ===========================================================================
 // 16-way AVX-512F In-Register WOTS+C Kernels (x86_64)
@@ -1196,7 +1141,7 @@ pub mod avx512 {
     /// 16-way AVX-512F deterministic WOTS+C v2 salt grinding (counter in `m[15]`, ZMM SWAR byte sum).
     #[inline]
     #[target_feature(enable = "avx512f")]
-    pub unsafe fn grind_salt_avx512<const ZERO_LAST_BYTE: bool>(
+    pub unsafe fn grind_salt_avx512(
         msg_cv: &[u32; 8],
         salt_base: &[u32; 4],
         target_sum: u32,
@@ -1254,11 +1199,7 @@ pub mod avx512 {
             let total =
                 _mm512_add_epi32(_mm512_and_si512(s16, mask_ffff), _mm512_srli_epi32(s16, 16));
 
-            let mut hit = _mm512_cmpeq_epi32_mask(total, target_vec);
-            if ZERO_LAST_BYTE {
-                let z = _mm512_cmpeq_epi32_mask(_mm512_srli_epi32(o3, 24), zero);
-                hit &= z;
-            }
+            let hit = _mm512_cmpeq_epi32_mask(total, target_vec);
             if hit != 0 {
                 let lane = hit.trailing_zeros() as usize;
                 let mut a = [[0u32; 16]; 4];
@@ -1565,7 +1506,7 @@ pub mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn grind_salt_avx2<const ZERO_LAST_BYTE: bool>(
+    pub unsafe fn grind_salt_avx2(
         msg_cv: &[u32; 8],
         salt_base: &[u32; 4],
         target_sum: u32,
@@ -1659,11 +1600,7 @@ pub mod avx2 {
             );
             let s16 = _mm256_add_epi32(even, odd);
             let total = _mm256_add_epi32(_mm256_and_si256(s16, mask_ffff), _mm256_srli_epi32(s16, 16));
-            let mut eq = _mm256_cmpeq_epi32(total, target_vec);
-            if ZERO_LAST_BYTE {
-                let z = _mm256_cmpeq_epi32(_mm256_srli_epi32(o3, 24), zero);
-                eq = _mm256_and_si256(eq, z);
-            }
+            let eq = _mm256_cmpeq_epi32(total, target_vec);
             let hit = _mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32;
             if hit != 0 {
                 let lane = hit.trailing_zeros() as usize;
@@ -1972,7 +1909,7 @@ pub mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    pub unsafe fn grind_salt_neon<const ZERO_LAST_BYTE: bool>(
+    pub unsafe fn grind_salt_neon(
         msg_cv: &[u32; 8],
         salt_base: &[u32; 4],
         target_sum: u32,
@@ -2059,12 +1996,8 @@ pub mod neon {
             let total = vaddq_u32(vandq_u32(s16, mask_ffff), vshrq_n_u32::<16>(s16));
             let mut sums = [0u32; 4];
             vst1q_u32(sums.as_mut_ptr(), total);
-            let mut a3_chk = [0u32; 4];
-            if ZERO_LAST_BYTE {
-                vst1q_u32(a3_chk.as_mut_ptr(), o3);
-            }
             for lane in 0..4 {
-                if sums[lane] == target_sum && (!ZERO_LAST_BYTE || (a3_chk[lane] >> 24) == 0) {
+                if sums[lane] == target_sum {
                     let mut a0 = [0u32; 4];
                     let mut a1 = [0u32; 4];
                     let mut a2 = [0u32; 4];

@@ -10,11 +10,13 @@
 extern crate alloc;
 
 pub mod account;
+pub mod archive;
 pub mod consensus;
 pub mod simd_blake3;
 pub mod wots;
 
 pub use account::{ACCOUNT_AUTH_BYTES, AccountAuth, AccountState, verify_accounts_batch};
+pub use archive::{PathArchive, VotePath};
 pub use consensus::{
     EpochRegistration, EpochSigner, EpochTree, FAULT_BODY_BYTES, FINALIZE_FAST_BODY_BYTES,
     FINALIZE_FULL_BODY_BYTES, FinalizeFastVote, FinalizeFullVote, LOWER_PATH_BYTES,
@@ -25,10 +27,9 @@ pub use consensus::{
 };
 pub use simd_blake3::{Hash16, Hash32, active_backend_name};
 pub use wots::{
-    CHAINS, COMPACT_CHAINS, COMPACT_SIGNATURE_BYTES, COMPACT_TARGET_SUM, Domain, HASH_BYTES,
-    MAX_STEP, SIGNATURE_BYTES, TARGET_SUM, VERIFY_HASHES, WotsCompactKeyPair, WotsCompactSignature,
-    WotsKeyPair, WotsPrecomputed, WotsPublicKey, WotsSignature, recover_pk, recover_pk_compact, recover_pks_batch, verify_batch,
-    verify_batch_compact, verify_one, verify_one_compact,
+    CHAINS, Domain, HASH_BYTES, MAX_STEP, SIGNATURE_BYTES, TARGET_SUM, VERIFY_HASHES, WotsKeyPair,
+    WotsPrecomputed, WotsPublicKey, WotsSignature, recover_pk, recover_pks_batch, verify_batch,
+    verify_one,
 };
 
 #[cfg(test)]
@@ -37,7 +38,7 @@ mod tests {
 
     use super::*;
     use crate::simd_blake3::{
-        ChainJob, grind_salt_compact_scalar, grind_salt_scalar, walk_chains_16_scalar,
+        ChainJob, grind_salt_scalar, walk_chains_16_scalar,
         walk_chains_pool_scalar,
     };
 
@@ -82,17 +83,12 @@ mod tests {
             assert_eq!(a.val, b.val);
         }
 
-        // Salt grinding consistency (standard 272B and compact 256B)
+        // Salt grinding consistency
         let msg_cv = wots::prehash_message(&Domain::new([0x42u8; 16], 99), b"test message");
         let salt_base = [0x0102_0304, 0x0506_0708, 0x090a_0b0c, 0x0d0e_0f10];
         let exp_salt = grind_salt_scalar(&msg_cv, &salt_base, TARGET_SUM);
         let got_salt = simd_blake3::grind_salt(&msg_cv, &salt_base, TARGET_SUM);
         assert_eq!(got_salt, exp_salt);
-
-        let exp_compact = grind_salt_compact_scalar(&msg_cv, &salt_base, COMPACT_TARGET_SUM);
-        let got_compact = simd_blake3::grind_salt_compact(&msg_cv, &salt_base, COMPACT_TARGET_SUM);
-        assert_eq!(got_compact, exp_compact);
-        assert_eq!(got_compact.1[3] >> 24, 0);
 
         #[cfg(all(feature = "hardware-accel", target_arch = "x86_64"))]
         {
@@ -106,10 +102,6 @@ mod tests {
                     assert_eq!(a.val, b.val);
                 }
                 assert_eq!(tok.grind_salt(&msg_cv, &salt_base, TARGET_SUM), exp_salt);
-                assert_eq!(
-                    tok.grind_salt_compact(&msg_cv, &salt_base, COMPACT_TARGET_SUM),
-                    exp_compact
-                );
             }
             if let Some(tok) = simd_blake3::WotsX86Avx2::new() {
                 let mut v = init_vals;
@@ -121,10 +113,6 @@ mod tests {
                     assert_eq!(a.val, b.val);
                 }
                 assert_eq!(tok.grind_salt(&msg_cv, &salt_base, TARGET_SUM), exp_salt);
-                assert_eq!(
-                    tok.grind_salt_compact(&msg_cv, &salt_base, COMPACT_TARGET_SUM),
-                    exp_compact
-                );
             }
         }
     }
@@ -237,28 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_256b_wots_and_batch_accounts() {
-        let seed = [0x44u8; 32];
-        let dom = Domain::new([0x55u8; 16], 777);
-        let kp = WotsCompactKeyPair::derive(&seed, dom);
-        let msg = b"compact 256-byte wots+c message";
-        let sig = kp.sign(msg);
-        assert_eq!(sig.to_bytes().len(), 256);
-        assert_eq!(WotsCompactSignature::from_bytes(&sig.to_bytes()), sig);
-        assert!(verify_one_compact(&kp.pk, &dom, msg, &sig));
-        assert!(!verify_one_compact(&kp.pk, &dom, b"tampered", &sig));
-
-        let kps: Vec<WotsCompactKeyPair> = (0..19u64)
-            .map(|i| WotsCompactKeyPair::derive(&[i as u8; 32], Domain::new([i as u8; 16], i)))
-            .collect();
-        let sigs: Vec<WotsCompactSignature> = kps.iter().map(|k| k.sign(msg)).collect();
-        let items: Vec<_> = kps
-            .iter()
-            .zip(sigs.iter())
-            .map(|(k, s)| (&k.pk, k.domain, msg.as_slice(), s))
-            .collect();
-        assert!(verify_batch_compact(&items));
-
+    fn batch_accounts_rotate_atomically() {
         // Batch account verification (rotates all on success, none on failure)
         let mut accts: Vec<AccountState> = (0..12u8)
             .map(|i| AccountState::genesis(&[i; 32], [i ^ 0xA5; 16]))
@@ -313,6 +280,59 @@ mod tests {
         shifted.base_view += 256;
         assert!(!verify_notarize(&shifted, view, block, &vote));
         assert!(!verify_notarize(&reg, epoch_base + 256, block, &vote));
+    }
+
+    #[test]
+    fn archive_dedups_upper_paths_and_round_trips() {
+        let seed = [0x31u8; 32];
+        let vid = [0x47u8; 16];
+        let base = 256u64;
+        let mut signer = EpochSigner::new(seed, EpochTree::build_sequential(seed, vid, base, 3));
+        let reg = signer.registration();
+        let block = b"archived block";
+
+        let mut archive = PathArchive::new();
+        let mut stored_n = Vec::new();
+        let mut stored_x = Vec::new();
+        // 40 views: window 0 (32 views) + 8 views of window 1 -> 2 archive entries
+        for view in base..base + 40 {
+            let mut n = signer.sign_notarize(view, block);
+            let mut x = signer.sign_nullify(view);
+            assert!(verify_notarize(&reg, view, block, &n) && verify_nullify(&reg, view, &x));
+            assert!(archive.compress_vote(&reg, view, &mut n));
+            assert!(archive.compress_vote(&reg, view, &mut x));
+            assert_eq!(n.to_bytes().len(), NOTARIZE_BODY_BYTES + LOWER_PATH_BYTES);
+            stored_n.push(n.to_bytes());
+            stored_x.push(x.to_bytes());
+        }
+        assert_eq!(archive.len(), 2);
+
+        // Serialize, reload, expand and re-verify every stored vote
+        let reloaded = PathArchive::from_bytes(&archive.to_bytes()).unwrap();
+        assert_eq!(reloaded, archive);
+        assert_eq!(archive.to_bytes().len(), archive.encoded_len());
+        for (i, view) in (base..base + 40).enumerate() {
+            let mut n = NotarizeVote::from_bytes(&stored_n[i], SUBTREE_DEPTH).unwrap();
+            let mut x = NullifyVote::from_bytes(&stored_x[i], SUBTREE_DEPTH).unwrap();
+            assert!(reloaded.expand_vote(&reg, view, &mut n));
+            assert!(reloaded.expand_vote(&reg, view, &mut x));
+            assert!(verify_notarize(&reg, view, block, &n));
+            assert!(verify_nullify(&reg, view, &x));
+        }
+
+        // A conflicting upper path for a stored window is rejected and leaves the vote intact
+        let mut forged = signer.sign_notarize(base + 3, block);
+        forged.path[SUBTREE_DEPTH][0] ^= 1;
+        let before = forged.clone();
+        assert!(!archive.compress_vote(&reg, base + 3, &mut forged));
+        assert_eq!(forged, before);
+        // Views outside the epoch, missing windows and malformed encodings are rejected
+        assert!(archive.expand(&reg, base + 256, &[[0u8; 16]; SUBTREE_DEPTH]).is_none());
+        assert!(archive.expand(&reg, base + 100, &[[0u8; 16]; SUBTREE_DEPTH]).is_none());
+        let mut enc = archive.to_bytes();
+        enc.push(0);
+        assert!(PathArchive::from_bytes(&enc).is_none());
+        assert!(PathArchive::from_bytes(&archive.to_bytes()[..30]).is_none());
     }
 
     #[test]

@@ -6,9 +6,9 @@ use std::time::Instant;
 use ligerito_wots::simd_blake3::{self, ChainJob};
 use ligerito_wots::wots::{TARGET_SUM, VERIFY_HASHES};
 use ligerito_wots::{
-    AccountState, Domain, EpochRegistration, EpochSigner, EpochTree, ValidatorSubtree, WotsCompactKeyPair, WotsKeyPair,
-    active_backend_name, verify_batch, verify_batch_compact, verify_finalize_full_batch,
-    verify_notarize_batch, verify_nullify, verify_one, verify_one_compact,
+    AccountState, Domain, EpochRegistration, PathArchive, EpochSigner, EpochTree, ValidatorSubtree, WotsKeyPair,
+    active_backend_name, verify_batch, verify_finalize_full_batch, verify_notarize_batch,
+    verify_nullify, verify_one,
 };
 
 fn main() {
@@ -117,71 +117,6 @@ fn main() {
     );
     println!();
 
-    // 1b. Compact 256-byte WOTS+C (`L = 15`, 8 zero-bit + fixed-sum 1,912 grinding)
-    let ckp = WotsCompactKeyPair::derive(&[0x11u8; 32], Domain::new([0x22u8; 16], 100));
-    let csig = ckp.sign(msg);
-    assert!(verify_one_compact(&ckp.pk, &ckp.domain, msg, &csig));
-
-    let c_iters = 50usize;
-    let mut best_csign = u128::MAX;
-    let mut sum_csign = 0u128;
-    for i in 0..c_iters {
-        let m = [i as u8; 32];
-        let t0 = Instant::now();
-        let s = ckp.sign(&m);
-        let dt = t0.elapsed().as_nanos();
-        std::hint::black_box(&s);
-        best_csign = best_csign.min(dt);
-        sum_csign += dt;
-    }
-    let mut best_cver = u128::MAX;
-    let mut sum_cver = 0u128;
-    for _ in 0..iters {
-        let t0 = Instant::now();
-        assert!(verify_one_compact(&ckp.pk, &ckp.domain, msg, &csig));
-        let dt = t0.elapsed().as_nanos();
-        best_cver = best_cver.min(dt);
-        sum_cver += dt;
-    }
-    let ckps: Vec<_> = (0..67usize)
-        .map(|i| {
-            let mut s = [0u8; 32];
-            s[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            let mut e = [0u8; 16];
-            e[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            WotsCompactKeyPair::derive(&s, Domain::new(e, 1000))
-        })
-        .collect();
-    let csigs: Vec<_> = ckps.iter().map(|k| k.sign(msg)).collect();
-    let citems: Vec<_> = ckps
-        .iter()
-        .zip(csigs.iter())
-        .map(|(k, s)| (&k.pk, k.domain, msg.as_slice(), s))
-        .collect();
-    let mut best_cbatch = u128::MAX;
-    for _ in 0..50 {
-        let t0 = Instant::now();
-        assert!(verify_batch_compact(&citems));
-        best_cbatch = best_cbatch.min(t0.elapsed().as_nanos());
-    }
-    println!("=== Compact WOTS+C (256 B sig, 15 chains + 8 zero bits, S = 1,912, 1,913 verify hashes, 1 core) ===");
-    println!(
-        "  Sign   (grind+walk)  : min = {:>6.2} us, avg = {:>6.2} us",
-        best_csign as f64 / 1e3,
-        sum_csign as f64 / (c_iters as f64 * 1e3),
-    );
-    println!(
-        "  Verify (single sig)  : min = {:>6.2} us, avg = {:>6.2} us",
-        best_cver as f64 / 1e3,
-        sum_cver as f64 / (iters as f64 * 1e3),
-    );
-    println!(
-        "  Batch  (67 signers)  : total = {:>6.3} ms ({:>5.2} us/sig, {:>5.2} ns/hash)",
-        best_cbatch as f64 / 1e6,
-        best_cbatch as f64 / (67.0 * 1e3),
-        best_cbatch as f64 / (67.0 * 1912.0),
-    );
-    println!();
 
     // 2. Batch WOTS+C verify (67 signers = Simplex cert, 667 signers = Polkadot cert)
     println!("=== Batch WOTS+C Verify (Dynamic 16-Lane Pool Refill, 1 core) ===");
@@ -477,6 +412,32 @@ fn main() {
     println!(
         "  67-signer FinalizeFast cert ({:>4.1} KB)  : (preimage reveal, same cost as nullify)",
         kb(fast_bytes),
+    );
+
+    // Archival storage: a full 32-view window of 67-signer notarize + nullify certificates,
+    // with each validator's 17 upper siblings stored once per window.
+    let mut archive = PathArchive::new();
+    let (mut wire_n, mut wire_x, mut arch_n, mut arch_x) = (0usize, 0usize, 0usize, 0usize);
+    for view in 0..32u64 {
+        for (signer, reg) in signers.iter_mut().zip(regs.iter()) {
+            let mut n = signer.sign_notarize(view, msg);
+            let mut x = signer.sign_nullify(view);
+            wire_n += n.to_bytes().len();
+            wire_x += x.to_bytes().len();
+            assert!(archive.compress_vote(reg, view, &mut n) && archive.compress_vote(reg, view, &mut x));
+            arch_n += n.to_bytes().len();
+            arch_x += x.to_bytes().len();
+        }
+    }
+    let table = archive.encoded_len();
+    println!(
+        "  Archive, 32 views x 67 signers: notarize {:.1} -> {:.1} KB/view, nullify {:.1} -> {:.1} KB/view (+ {:.1} KB/view shared upper paths, {} entries)",
+        kb(wire_n) / 32.0,
+        kb(arch_n) / 32.0,
+        kb(wire_x) / 32.0,
+        kb(arch_x) / 32.0,
+        kb(table) / 32.0,
+        archive.len(),
     );
 
     // 5. Chained account tx sign + verify (288 B auth)

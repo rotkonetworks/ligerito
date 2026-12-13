@@ -23,6 +23,9 @@
 //! - `FinalizeFullVote` (self-contained): 304 B `(F, H(N), WOTS+C(K_fin))` + 16·D B (**672 B**)
 //! - `NullifyFinalizeFault`: 48 B `(N, F, K_fin)` + 16·D B (**416 B**)
 //!
+//! Archived votes need not carry the shared upper siblings: [`crate::archive::PathArchive`] stores
+//! them once per validator per 32-view window.
+//!
 //! Not implemented here (see `commonwarexyz/monorepo#6022` follow-ups): multi-root registration
 //! (shorter paths for a larger registration) and the hypertree / SLH-DSA fallback tiers.
 
