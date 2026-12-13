@@ -20,8 +20,10 @@ pub use account::{ACCOUNT_AUTH_BYTES, AccountAuth, AccountState, verify_accounts
 pub use archive::{PathArchive, VotePath};
 pub use bonsai::{
     BONSAI_FORS_HEIGHT, BONSAI_FORS_TREES, BONSAI_HT_LAYERS, BONSAI_HT_SUBTREE_HEIGHT,
-    BONSAI_NODE_BYTES, BONSAI_PK_BYTES, BONSAI_SIG_BYTES, BonsaiForsTreeSig, BonsaiHtLayerSig,
-    BonsaiKeyPair, BonsaiPublicKey, BonsaiSignature, verify_bonsai,
+    BONSAI_NODE_BYTES, BONSAI_PK_BYTES, BONSAI_SIG_BYTES, BONSAI_WOTS_CHAINS,
+    BONSAI_WOTS_MAX_STEP, BONSAI_WOTS_SIG_BYTES, BONSAI_WOTS_TARGET_SUM, BonsaiForsTreeSig,
+    BonsaiHtLayerSig, BonsaiKeyPair, BonsaiPublicKey, BonsaiSignature, BonsaiWotsSig,
+    verify_bonsai,
 };
 pub use consensus::{
     EpochRegistration, EpochSigner, EpochTree, FAULT_BODY_BYTES, FINALIZE_FAST_BODY_BYTES,
