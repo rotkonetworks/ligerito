@@ -10,12 +10,21 @@
 //! (`levels 0..6`) followed by an upper path (`levels 6..6+upper_depth`) is cryptographically
 //! identical to a unified Merkle inclusion proof of depth `6 + upper_depth`.
 //!
-//! Exact wire vote sizes (before cached upper path):
-//! - `NotarizeVote`: 272 B WOTS+C + 96 B path = **368 B**
-//! - `NullifyVote`: 48 B `(N, H(F), K_fin)` + 96 B path = **144 B**
-//! - `FinalizeFastVote` (validator-to-validator): 48 B `(F, H(N), K_fin)` + 96 B path = **144 B**
-//! - `FinalizeFullVote` (self-contained): 304 B `(F, H(N), WOTS+C(K_fin))` + 96 B path = **400 B**
-//! - `NullifyFinalizeFault`: 48 B `(N, F, K_fin)` + 96 B path = **144 B**
+//! **Stateless verification.** Each validator registers one [`EpochRegistration`] (its 16 B epoch
+//! root, base view and depth) on-chain during epoch `e - 1`. Every vote and fault carries the
+//! *full* authentication path from its leaf to that registered root
+//! (`SUBTREE_DEPTH + upper_depth` siblings), so verification needs no cached subtree roots, no
+//! upper-path gossip and no extra round trips: a vote verifies on arrival against chain state.
+//!
+//! Wire sizes for path depth `D = 6 + upper_depth` (`D = 23` for a 2^22-view, ~1 week epoch):
+//! - `NotarizeVote`: 272 B WOTS+C + 16·D B path (**640 B** at D = 23)
+//! - `NullifyVote`: 48 B `(N, H(F), K_fin)` + 16·D B path (**416 B**)
+//! - `FinalizeFastVote` (validator-to-validator): 48 B `(F, H(N), K_fin)` + 16·D B (**416 B**)
+//! - `FinalizeFullVote` (self-contained): 304 B `(F, H(N), WOTS+C(K_fin))` + 16·D B (**672 B**)
+//! - `NullifyFinalizeFault`: 48 B `(N, F, K_fin)` + 16·D B (**416 B**)
+//!
+//! Not implemented here (see `commonwarexyz/monorepo#6022` follow-ups): multi-root registration
+//! (shorter paths for a larger registration) and the hypertree / SLH-DSA fallback tiers.
 
 #[cfg(feature = "std")]
 use alloc::vec;
@@ -27,8 +36,8 @@ use crate::simd_blake3::{
     compress_cv_scalar, words4_to_bytes16,
 };
 use crate::wots::{
-    Domain, SIGNATURE_BYTES, WotsKeyPair, WotsPublicKey, WotsSignature, recover_pk,
-    recover_pks_batch,
+    Domain, SIGNATURE_BYTES, WotsKeyPair, WotsPrecomputed, WotsPublicKey, WotsSignature,
+    recover_pk, recover_pks_batch,
 };
 
 pub const SUBTREE_DEPTH: usize = 6; // 64 leaves = 32 views × 2 leaves/view
@@ -36,11 +45,12 @@ pub const VIEWS_PER_SUBTREE: usize = 1 << (SUBTREE_DEPTH - 1); // 32
 pub const LEAVES_PER_SUBTREE: usize = 1 << SUBTREE_DEPTH; // 64
 pub const LOWER_PATH_BYTES: usize = SUBTREE_DEPTH * 16; // 96 B
 
-pub const NOTARIZE_VOTE_BYTES: usize = SIGNATURE_BYTES + LOWER_PATH_BYTES; // 368 B
-pub const NULLIFY_VOTE_BYTES: usize = 48 + LOWER_PATH_BYTES; // 144 B
-pub const FINALIZE_FAST_BYTES: usize = 48 + LOWER_PATH_BYTES; // 144 B
-pub const FINALIZE_FULL_BYTES: usize = 32 + SIGNATURE_BYTES + LOWER_PATH_BYTES; // 400 B
-pub const FAULT_BYTES: usize = 48 + LOWER_PATH_BYTES; // 144 B
+/// Vote body sizes, excluding the `16 × path_len` authentication path.
+pub const NOTARIZE_BODY_BYTES: usize = SIGNATURE_BYTES; // 272 B
+pub const NULLIFY_BODY_BYTES: usize = 48;
+pub const FINALIZE_FAST_BODY_BYTES: usize = 48;
+pub const FINALIZE_FULL_BODY_BYTES: usize = 32 + SIGNATURE_BYTES; // 304 B
+pub const FAULT_BODY_BYTES: usize = 48;
 
 const DOMAIN_NODE: u64 = 0x4D54_4E4F_4445_0001;
 const DOMAIN_SECRET_N: u64 = 0x5345_4352_4554_4E03;
@@ -159,70 +169,6 @@ pub fn hash_parent16(
     words4_to_bytes16(&[out[0], out[1], out[2], out[3]])
 }
 
-/// Fold a 6-level lower authentication path (`96 B`) from `leaf` up to its `subtree_root`.
-#[inline]
-pub fn fold_lower_path(
-    validator_id: &Hash16,
-    base_view: u64,
-    leaf_idx: usize,
-    leaf: Hash16,
-    path: &[Hash16; SUBTREE_DEPTH],
-) -> Hash16 {
-    let mut cur = leaf;
-    let mut global_idx = (base_view << 1) | (leaf_idx as u64);
-    for level in 0..SUBTREE_DEPTH {
-        let parent_pos = global_idx >> 1;
-        cur = if global_idx & 1 == 0 {
-            hash_parent16(validator_id, level as u32, parent_pos, &cur, &path[level])
-        } else {
-            hash_parent16(validator_id, level as u32, parent_pos, &path[level], &cur)
-        };
-        global_idx >>= 1;
-    }
-    cur
-}
-
-/// Verify a 6-level lower Merkle authentication path (`96 B`) up to a 16-byte `subtree_root`.
-#[inline]
-pub fn verify_lower_path(
-    validator_id: &Hash16,
-    base_view: u64,
-    leaf_idx: usize,
-    leaf: Hash16,
-    path: &[Hash16; SUBTREE_DEPTH],
-    subtree_root: &Hash16,
-) -> bool {
-    if base_view % (VIEWS_PER_SUBTREE as u64) != 0 || leaf_idx >= LEAVES_PER_SUBTREE {
-        return false;
-    }
-    fold_lower_path(validator_id, base_view, leaf_idx, leaf, path) == *subtree_root
-}
-
-/// Verify an upper-tree authentication path from a cached `subtree_root` (at `subtree_idx = base_view / 32`)
-/// up to the validator's on-chain `epoch_root`.
-#[inline]
-pub fn verify_upper_path(
-    validator_id: &Hash16,
-    subtree_idx: u64,
-    subtree_root: &Hash16,
-    upper_path: &[Hash16],
-    epoch_root: &Hash16,
-) -> bool {
-    let mut cur = *subtree_root;
-    let mut idx = subtree_idx;
-    for (u_level, sib) in upper_path.iter().enumerate() {
-        let global_level = (SUBTREE_DEPTH + u_level) as u32;
-        let parent_pos = idx >> 1;
-        cur = if idx & 1 == 0 {
-            hash_parent16(validator_id, global_level, parent_pos, &cur, sib)
-        } else {
-            hash_parent16(validator_id, global_level, parent_pos, sib, &cur)
-        };
-        idx >>= 1;
-    }
-    cur == *epoch_root
-}
-
 #[inline]
 fn derive_view_secret(seed: &Hash32, validator_id: &Hash16, view: u64, domain_tag: u64) -> Hash16 {
     let cv = bytes32_to_words8(seed);
@@ -267,19 +213,24 @@ pub const fn finalize_slot(view: u64) -> u64 {
 }
 
 #[inline]
-fn write_path(dst: &mut [u8], path: &[Hash16; SUBTREE_DEPTH]) {
-    for i in 0..SUBTREE_DEPTH {
-        dst[i * 16..(i + 1) * 16].copy_from_slice(&path[i]);
+fn write_path(out: &mut Vec<u8>, path: &[Hash16]) {
+    for h in path {
+        out.extend_from_slice(h);
     }
 }
 
+/// Parse exactly `path_len` 16-byte siblings; `None` on any length mismatch.
 #[inline]
-fn read_path(src: &[u8]) -> [Hash16; SUBTREE_DEPTH] {
-    let mut path = [[0u8; 16]; SUBTREE_DEPTH];
-    for i in 0..SUBTREE_DEPTH {
-        path[i].copy_from_slice(&src[i * 16..(i + 1) * 16]);
+fn read_path(src: &[u8], path_len: usize) -> Option<Vec<Hash16>> {
+    if src.len() != path_len * 16 {
+        return None;
     }
-    path
+    Some(src.chunks_exact(16).map(|c| c.try_into().unwrap()).collect())
+}
+
+#[inline]
+fn read16(src: &[u8], off: usize) -> Hash16 {
+    src[off..off + 16].try_into().unwrap()
 }
 
 /// A 32-view (64-leaf, depth-6) validator subtree for one aligned 32-view window.
@@ -289,13 +240,25 @@ pub struct ValidatorSubtree {
     pub base_view: u64,
     pub root: Hash16,
     layers: [[Hash16; LEAVES_PER_SUBTREE]; SUBTREE_DEPTH + 1],
-    seed: Hash32,
+    /// `K_fin` per view, cached at build time so `sign_nullify` needs no WOTS+C keygen.
+    fin_pks: [WotsPublicKey; VIEWS_PER_SUBTREE],
+}
+
+/// Precomputed signing tables for one view's two WOTS+C keys (`K_notarize`, `K_fin`), 128 KiB.
+///
+/// Build it for view `v + 1` while view `v` runs ([`EpochSigner::precompute_view`]); the
+/// critical-path `notarize` / `finalize` then cost only the salt grind plus 16 lookups.
+/// Signatures are bit-identical to the on-demand path.
+pub struct ViewSigningKeys {
+    pub view: u64,
+    notarize: WotsPrecomputed,
+    finalize: WotsPrecomputed,
 }
 
 /// Full 2-level per-view validator epoch tree (`2^upper_depth` subtrees × 32 views each).
 ///
-/// For a week-long epoch (`2^22` views = `4,194,304` views), `upper_depth = 17` (`131,072` subtrees,
-/// `272 B` upper path cached once per 32-view window).
+/// For a week-long epoch (`2^22` views = `4,194,304` views), `upper_depth = 17` (`131,072` subtrees);
+/// every vote then carries a 23-sibling (368 B) path to [`EpochTree::root`].
 #[derive(Clone, Debug)]
 pub struct EpochTree {
     pub validator_id: Hash16,
@@ -305,173 +268,240 @@ pub struct EpochTree {
     upper_layers: Vec<Vec<Hash16>>,
 }
 
+/// Largest accepted `upper_depth` (2^32 subtrees = 2^37 views); registrations are chain data,
+/// so this bounds the shift in [`EpochRegistration::total_views`].
+pub const MAX_UPPER_DEPTH: u8 = 32;
+
+/// What the chain stores per validator for one epoch (registered during epoch `e - 1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpochRegistration {
+    pub validator_id: Hash16,
+    /// First view of the epoch (aligned to `VIEWS_PER_SUBTREE << upper_depth`).
+    pub base_view: u64,
+    /// Upper-tree depth: the epoch covers `32 << upper_depth` views.
+    pub upper_depth: u8,
+    /// 16-byte root over all `2 × 32 << upper_depth` leaves.
+    pub root: Hash16,
+}
+
+impl EpochRegistration {
+    /// Siblings carried by every vote: `SUBTREE_DEPTH + upper_depth`.
+    #[inline]
+    pub const fn path_len(&self) -> usize {
+        SUBTREE_DEPTH + self.upper_depth as usize
+    }
+
+    /// Views covered (`32 << upper_depth`); 0 for an out-of-range `upper_depth`.
+    #[inline]
+    pub const fn total_views(&self) -> u64 {
+        if self.upper_depth > MAX_UPPER_DEPTH {
+            return 0;
+        }
+        (VIEWS_PER_SUBTREE as u64) << self.upper_depth
+    }
+
+    /// `view` lies in this epoch (always false for a malformed registration).
+    #[inline]
+    pub fn contains(&self, view: u64) -> bool {
+        view.checked_sub(self.base_view).is_some_and(|d| d < self.total_views())
+    }
+}
+
+/// Fold a full authentication path from global leaf index `2·view + slot_bit` to the root, using
+/// the same global `(level, pos)` domain separation as subtree and epoch tree construction.
+#[inline]
+pub fn fold_path(validator_id: &Hash16, global_leaf: u64, leaf: Hash16, path: &[Hash16]) -> Hash16 {
+    let mut cur = leaf;
+    let mut idx = global_leaf;
+    for (level, sib) in path.iter().enumerate() {
+        let parent_pos = idx >> 1;
+        cur = if idx & 1 == 0 {
+            hash_parent16(validator_id, level as u32, parent_pos, &cur, sib)
+        } else {
+            hash_parent16(validator_id, level as u32, parent_pos, sib, &cur)
+        };
+        idx >>= 1;
+    }
+    cur
+}
+
+/// Stateless leaf check against a registered epoch root (`slot_bit`: 0 = `leaf_A`, 1 = `leaf_B`).
+#[inline]
+pub fn verify_path(
+    reg: &EpochRegistration,
+    view: u64,
+    slot_bit: u64,
+    leaf: Hash16,
+    path: &[Hash16],
+) -> bool {
+    if !reg.contains(view)
+        || path.len() != reg.path_len()
+        || reg.base_view % reg.total_views() != 0
+    {
+        return false;
+    }
+    fold_path(&reg.validator_id, (view << 1) | slot_bit, leaf, path) == reg.root
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotarizeVote {
     pub sig: WotsSignature,
-    pub path: [Hash16; SUBTREE_DEPTH],
+    pub path: Vec<Hash16>,
 }
 
 impl NotarizeVote {
-    pub fn to_bytes(&self) -> [u8; NOTARIZE_VOTE_BYTES] {
-        let mut out = [0u8; NOTARIZE_VOTE_BYTES];
-        out[..SIGNATURE_BYTES].copy_from_slice(&self.sig.to_bytes());
-        write_path(&mut out[SIGNATURE_BYTES..], &self.path);
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(NOTARIZE_BODY_BYTES + 16 * self.path.len());
+        out.extend_from_slice(&self.sig.to_bytes());
+        write_path(&mut out, &self.path);
         out
     }
 
-    pub fn from_bytes(bytes: &[u8; NOTARIZE_VOTE_BYTES]) -> Self {
-        let sig_bytes: &[u8; SIGNATURE_BYTES] = bytes[..SIGNATURE_BYTES].try_into().unwrap();
-        Self {
-            sig: WotsSignature::from_bytes(sig_bytes),
-            path: read_path(&bytes[SIGNATURE_BYTES..]),
+    pub fn from_bytes(bytes: &[u8], path_len: usize) -> Option<Self> {
+        if bytes.len() < NOTARIZE_BODY_BYTES {
+            return None;
         }
+        let sig_bytes: &[u8; SIGNATURE_BYTES] = bytes[..SIGNATURE_BYTES].try_into().ok()?;
+        Some(Self {
+            sig: WotsSignature::from_bytes(sig_bytes),
+            path: read_path(&bytes[NOTARIZE_BODY_BYTES..], path_len)?,
+        })
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NullifyVote {
     pub secret_n: Hash16,
     pub h_f: Hash16,
     pub k_fin: WotsPublicKey,
-    pub path: [Hash16; SUBTREE_DEPTH],
+    pub path: Vec<Hash16>,
 }
 
 impl NullifyVote {
-    pub fn to_bytes(&self) -> [u8; NULLIFY_VOTE_BYTES] {
-        let mut out = [0u8; NULLIFY_VOTE_BYTES];
-        out[0..16].copy_from_slice(&self.secret_n);
-        out[16..32].copy_from_slice(&self.h_f);
-        out[32..48].copy_from_slice(&self.k_fin.0);
-        write_path(&mut out[48..], &self.path);
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(NULLIFY_BODY_BYTES + 16 * self.path.len());
+        out.extend_from_slice(&self.secret_n);
+        out.extend_from_slice(&self.h_f);
+        out.extend_from_slice(&self.k_fin.0);
+        write_path(&mut out, &self.path);
         out
     }
 
-    pub fn from_bytes(bytes: &[u8; NULLIFY_VOTE_BYTES]) -> Self {
-        let mut secret_n = [0u8; 16];
-        let mut h_f = [0u8; 16];
-        let mut k_fin = [0u8; 16];
-        secret_n.copy_from_slice(&bytes[0..16]);
-        h_f.copy_from_slice(&bytes[16..32]);
-        k_fin.copy_from_slice(&bytes[32..48]);
-        Self {
-            secret_n,
-            h_f,
-            k_fin: WotsPublicKey(k_fin),
-            path: read_path(&bytes[48..]),
+    pub fn from_bytes(bytes: &[u8], path_len: usize) -> Option<Self> {
+        if bytes.len() < NULLIFY_BODY_BYTES {
+            return None;
         }
+        Some(Self {
+            secret_n: read16(bytes, 0),
+            h_f: read16(bytes, 16),
+            k_fin: WotsPublicKey(read16(bytes, 32)),
+            path: read_path(&bytes[NULLIFY_BODY_BYTES..], path_len)?,
+        })
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinalizeFastVote {
     pub secret_f: Hash16,
     pub h_n: Hash16,
     pub k_fin: WotsPublicKey,
-    pub path: [Hash16; SUBTREE_DEPTH],
+    pub path: Vec<Hash16>,
 }
 
 impl FinalizeFastVote {
-    pub fn to_bytes(&self) -> [u8; FINALIZE_FAST_BYTES] {
-        let mut out = [0u8; FINALIZE_FAST_BYTES];
-        out[0..16].copy_from_slice(&self.secret_f);
-        out[16..32].copy_from_slice(&self.h_n);
-        out[32..48].copy_from_slice(&self.k_fin.0);
-        write_path(&mut out[48..], &self.path);
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(FINALIZE_FAST_BODY_BYTES + 16 * self.path.len());
+        out.extend_from_slice(&self.secret_f);
+        out.extend_from_slice(&self.h_n);
+        out.extend_from_slice(&self.k_fin.0);
+        write_path(&mut out, &self.path);
         out
     }
 
-    pub fn from_bytes(bytes: &[u8; FINALIZE_FAST_BYTES]) -> Self {
-        let mut secret_f = [0u8; 16];
-        let mut h_n = [0u8; 16];
-        let mut k_fin = [0u8; 16];
-        secret_f.copy_from_slice(&bytes[0..16]);
-        h_n.copy_from_slice(&bytes[16..32]);
-        k_fin.copy_from_slice(&bytes[32..48]);
-        Self {
-            secret_f,
-            h_n,
-            k_fin: WotsPublicKey(k_fin),
-            path: read_path(&bytes[48..]),
+    pub fn from_bytes(bytes: &[u8], path_len: usize) -> Option<Self> {
+        if bytes.len() < FINALIZE_FAST_BODY_BYTES {
+            return None;
         }
+        Some(Self {
+            secret_f: read16(bytes, 0),
+            h_n: read16(bytes, 16),
+            k_fin: WotsPublicKey(read16(bytes, 32)),
+            path: read_path(&bytes[FINALIZE_FAST_BODY_BYTES..], path_len)?,
+        })
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinalizeFullVote {
     pub secret_f: Hash16,
     pub h_n: Hash16,
     pub sig_fin: WotsSignature,
-    pub path: [Hash16; SUBTREE_DEPTH],
+    pub path: Vec<Hash16>,
 }
 
 impl FinalizeFullVote {
-    /// Strip the WOTS+C signature for validator-to-validator fast finalization (`144 B`).
+    /// Strip the WOTS+C signature for validator-to-validator fast finalization.
     pub fn to_fast(&self, k_fin: WotsPublicKey) -> FinalizeFastVote {
         FinalizeFastVote {
             secret_f: self.secret_f,
             h_n: self.h_n,
             k_fin,
-            path: self.path,
+            path: self.path.clone(),
         }
     }
 
-    pub fn to_bytes(&self) -> [u8; FINALIZE_FULL_BYTES] {
-        let mut out = [0u8; FINALIZE_FULL_BYTES];
-        out[0..16].copy_from_slice(&self.secret_f);
-        out[16..32].copy_from_slice(&self.h_n);
-        out[32..32 + SIGNATURE_BYTES].copy_from_slice(&self.sig_fin.to_bytes());
-        write_path(&mut out[32 + SIGNATURE_BYTES..], &self.path);
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(FINALIZE_FULL_BODY_BYTES + 16 * self.path.len());
+        out.extend_from_slice(&self.secret_f);
+        out.extend_from_slice(&self.h_n);
+        out.extend_from_slice(&self.sig_fin.to_bytes());
+        write_path(&mut out, &self.path);
         out
     }
 
-    pub fn from_bytes(bytes: &[u8; FINALIZE_FULL_BYTES]) -> Self {
-        let mut secret_f = [0u8; 16];
-        let mut h_n = [0u8; 16];
-        secret_f.copy_from_slice(&bytes[0..16]);
-        h_n.copy_from_slice(&bytes[16..32]);
-        let sig_bytes: &[u8; SIGNATURE_BYTES] =
-            bytes[32..32 + SIGNATURE_BYTES].try_into().unwrap();
-        Self {
-            secret_f,
-            h_n,
-            sig_fin: WotsSignature::from_bytes(sig_bytes),
-            path: read_path(&bytes[32 + SIGNATURE_BYTES..]),
+    pub fn from_bytes(bytes: &[u8], path_len: usize) -> Option<Self> {
+        if bytes.len() < FINALIZE_FULL_BODY_BYTES {
+            return None;
         }
+        let sig_bytes: &[u8; SIGNATURE_BYTES] = bytes[32..32 + SIGNATURE_BYTES].try_into().ok()?;
+        Some(Self {
+            secret_f: read16(bytes, 0),
+            h_n: read16(bytes, 16),
+            sig_fin: WotsSignature::from_bytes(sig_bytes),
+            path: read_path(&bytes[FINALIZE_FULL_BODY_BYTES..], path_len)?,
+        })
     }
 }
 
 /// `NullifyFinalize` equivocation proof (proves validator revealed BOTH `N` and `F` for `view`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NullifyFinalizeFault {
     pub secret_n: Hash16,
     pub secret_f: Hash16,
     pub k_fin: WotsPublicKey,
-    pub path: [Hash16; SUBTREE_DEPTH],
+    pub path: Vec<Hash16>,
 }
 
 impl NullifyFinalizeFault {
-    pub fn to_bytes(&self) -> [u8; FAULT_BYTES] {
-        let mut out = [0u8; FAULT_BYTES];
-        out[0..16].copy_from_slice(&self.secret_n);
-        out[16..32].copy_from_slice(&self.secret_f);
-        out[32..48].copy_from_slice(&self.k_fin.0);
-        write_path(&mut out[48..], &self.path);
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(FAULT_BODY_BYTES + 16 * self.path.len());
+        out.extend_from_slice(&self.secret_n);
+        out.extend_from_slice(&self.secret_f);
+        out.extend_from_slice(&self.k_fin.0);
+        write_path(&mut out, &self.path);
         out
     }
 
-    pub fn from_bytes(bytes: &[u8; FAULT_BYTES]) -> Self {
-        let mut secret_n = [0u8; 16];
-        let mut secret_f = [0u8; 16];
-        let mut k_fin = [0u8; 16];
-        secret_n.copy_from_slice(&bytes[0..16]);
-        secret_f.copy_from_slice(&bytes[16..32]);
-        k_fin.copy_from_slice(&bytes[32..48]);
-        Self {
-            secret_n,
-            secret_f,
-            k_fin: WotsPublicKey(k_fin),
-            path: read_path(&bytes[48..]),
+    pub fn from_bytes(bytes: &[u8], path_len: usize) -> Option<Self> {
+        if bytes.len() < FAULT_BODY_BYTES {
+            return None;
         }
+        Some(Self {
+            secret_n: read16(bytes, 0),
+            secret_f: read16(bytes, 16),
+            k_fin: WotsPublicKey(read16(bytes, 32)),
+            path: read_path(&bytes[FAULT_BODY_BYTES..], path_len)?,
+        })
     }
 }
 
@@ -486,6 +516,7 @@ impl ValidatorSubtree {
         );
         let subtree_idx = base_view / (VIEWS_PER_SUBTREE as u64);
         let mut layers = [[[0u8; 16]; LEAVES_PER_SUBTREE]; SUBTREE_DEPTH + 1];
+        let mut fin_pks = [WotsPublicKey([0u8; 16]); VIEWS_PER_SUBTREE];
 
         for local in 0..VIEWS_PER_SUBTREE {
             let view = base_view + local as u64;
@@ -498,6 +529,7 @@ impl ValidatorSubtree {
 
             layers[0][2 * local] = kp_not.pk.0;
             layers[0][2 * local + 1] = hash_leaf_b(&validator_id, view, &h_n, &h_f, &kp_fin.pk);
+            fin_pks[local] = kp_fin.pk;
         }
 
         for level in 0..SUBTREE_DEPTH {
@@ -520,7 +552,7 @@ impl ValidatorSubtree {
             base_view,
             root,
             layers,
-            seed,
+            fin_pks,
         }
     }
 
@@ -535,7 +567,7 @@ impl ValidatorSubtree {
         self.base_view / (VIEWS_PER_SUBTREE as u64)
     }
 
-    fn lower_path(&self, leaf_idx: usize) -> [Hash16; SUBTREE_DEPTH] {
+    pub(crate) fn lower_path(&self, leaf_idx: usize) -> [Hash16; SUBTREE_DEPTH] {
         let mut path = [[0u8; 16]; SUBTREE_DEPTH];
         let mut idx = leaf_idx;
         for level in 0..SUBTREE_DEPTH {
@@ -543,49 +575,6 @@ impl ValidatorSubtree {
             idx >>= 1;
         }
         path
-    }
-
-    /// Sign `notarize(view, block_digest)` (368 B).
-    pub fn sign_notarize(&self, view: u64, block_digest: &[u8]) -> NotarizeVote {
-        let local = (view - self.base_view) as usize;
-        assert!(local < VIEWS_PER_SUBTREE);
-        let kp = WotsKeyPair::derive(&self.seed, Domain::new(self.validator_id, notarize_slot(view)));
-        NotarizeVote {
-            sig: kp.sign(block_digest),
-            path: self.lower_path(2 * local),
-        }
-    }
-
-    /// Emit `nullify(view)` by revealing preimage `N` (144 B, zero WOTS+C signing!).
-    pub fn sign_nullify(&self, view: u64) -> NullifyVote {
-        let local = (view - self.base_view) as usize;
-        assert!(local < VIEWS_PER_SUBTREE);
-        let kp_fin =
-            WotsKeyPair::derive(&self.seed, Domain::new(self.validator_id, finalize_slot(view)));
-        let n = derive_view_secret(&self.seed, &self.validator_id, view, DOMAIN_SECRET_N);
-        let f = derive_view_secret(&self.seed, &self.validator_id, view, DOMAIN_SECRET_F);
-        NullifyVote {
-            secret_n: n,
-            h_f: hash_secret16(&self.validator_id, view, 1, &f),
-            k_fin: kp_fin.pk,
-            path: self.lower_path(2 * local + 1),
-        }
-    }
-
-    /// Emit `finalize(view, block_digest)` (400 B full, also strips to 144 B fast-path).
-    pub fn sign_finalize(&self, view: u64, block_digest: &[u8]) -> FinalizeFullVote {
-        let local = (view - self.base_view) as usize;
-        assert!(local < VIEWS_PER_SUBTREE);
-        let kp_fin =
-            WotsKeyPair::derive(&self.seed, Domain::new(self.validator_id, finalize_slot(view)));
-        let n = derive_view_secret(&self.seed, &self.validator_id, view, DOMAIN_SECRET_N);
-        let f = derive_view_secret(&self.seed, &self.validator_id, view, DOMAIN_SECRET_F);
-        FinalizeFullVote {
-            secret_f: f,
-            h_n: hash_secret16(&self.validator_id, view, 0, &n),
-            sig_fin: kp_fin.sign(block_digest),
-            path: self.lower_path(2 * local + 1),
-        }
     }
 }
 
@@ -722,215 +711,242 @@ impl EpochTree {
     }
 }
 
-/// Verify a single `NotarizeVote` (`368 B`) against the cached `subtree_root`.
-pub fn verify_notarize(
-    validator_id: &Hash16,
-    base_view: u64,
-    view: u64,
-    block_digest: &[u8],
-    vote: &NotarizeVote,
-    subtree_root: &Hash16,
-) -> bool {
-    let Some(local) = view.checked_sub(base_view) else {
-        return false;
-    };
-    if local as usize >= VIEWS_PER_SUBTREE {
+impl EpochTree {
+    /// The on-chain registration a verifier needs for this epoch.
+    pub fn registration(&self) -> EpochRegistration {
+        EpochRegistration {
+            validator_id: self.validator_id,
+            base_view: self.epoch_base_view,
+            upper_depth: self.upper_depth as u8,
+            root: self.root,
+        }
+    }
+}
+
+/// Signs stateless votes for one validator and epoch: lower path from the (cached) 32-view
+/// subtree plus the upper path from the [`EpochTree`], i.e. a full path to the registered root.
+///
+/// It keeps two 32-view subtrees: the current window and the next one. `precompute_view` builds
+/// the window of the view it prepares, so a lookahead across a 32-view boundary moves the ~2 ms
+/// subtree build off the critical path along with the WOTS+C tables.
+pub struct EpochSigner {
+    seed: Hash32,
+    tree: EpochTree,
+    /// Two-slot cache; `subtrees[mru]` was used last.
+    subtrees: [Option<ValidatorSubtree>; 2],
+    mru: usize,
+}
+
+impl EpochSigner {
+    pub fn new(seed: Hash32, tree: EpochTree) -> Self {
+        Self { seed, tree, subtrees: [None, None], mru: 0 }
+    }
+
+    #[inline]
+    pub fn registration(&self) -> EpochRegistration {
+        self.tree.registration()
+    }
+
+    #[inline]
+    pub fn tree(&self) -> &EpochTree {
+        &self.tree
+    }
+
+    /// Subtree holding `view`: served from the two-slot cache, otherwise built into the
+    /// least-recently-used slot.
+    fn subtree(&mut self, view: u64) -> &ValidatorSubtree {
+        let reg = self.tree.registration();
+        assert!(reg.contains(view), "view outside this epoch");
+        let base = view - view % VIEWS_PER_SUBTREE as u64;
+        let hit = (0..2).find(|&i| self.subtrees[i].as_ref().is_some_and(|s| s.base_view == base));
+        let slot = match hit {
+            Some(i) => i,
+            None => {
+                let lru = 1 - self.mru;
+                self.subtrees[lru] =
+                    Some(ValidatorSubtree::build(self.seed, self.tree.validator_id, base));
+                lru
+            }
+        };
+        self.mru = slot;
+        self.subtrees[slot].as_ref().unwrap()
+    }
+
+    /// Full path (`SUBTREE_DEPTH + upper_depth` siblings) for leaf `slot_bit` of `view`.
+    fn full_path(&mut self, view: u64, slot_bit: usize) -> Vec<Hash16> {
+        let local_sub = ((view - self.tree.epoch_base_view) / VIEWS_PER_SUBTREE as u64) as usize;
+        let local = (view % VIEWS_PER_SUBTREE as u64) as usize;
+        let lower = self.subtree(view).lower_path(2 * local + slot_bit);
+        let mut path = Vec::with_capacity(SUBTREE_DEPTH + self.tree.upper_depth);
+        path.extend_from_slice(&lower);
+        path.extend(self.tree.upper_path(local_sub));
+        path
+    }
+
+    fn view_secrets(&self, view: u64) -> (Hash16, Hash16) {
+        let vid = self.tree.validator_id;
+        (
+            derive_view_secret(&self.seed, &vid, view, DOMAIN_SECRET_N),
+            derive_view_secret(&self.seed, &vid, view, DOMAIN_SECRET_F),
+        )
+    }
+
+    /// Sign `notarize(view, block_digest)` (on-demand keygen).
+    pub fn sign_notarize(&mut self, view: u64, block_digest: &[u8]) -> NotarizeVote {
+        let path = self.full_path(view, 0);
+        let kp = WotsKeyPair::derive(&self.seed, Domain::new(self.tree.validator_id, notarize_slot(view)));
+        NotarizeVote { sig: kp.sign(block_digest), path }
+    }
+
+    /// Emit `nullify(view)` by revealing preimage `N` (zero WOTS+C work: `K_fin` is cached).
+    pub fn sign_nullify(&mut self, view: u64) -> NullifyVote {
+        let path = self.full_path(view, 1);
+        let local = (view % VIEWS_PER_SUBTREE as u64) as usize;
+        let k_fin = self.subtree(view).fin_pks[local];
+        let (n, f) = self.view_secrets(view);
+        NullifyVote {
+            secret_n: n,
+            h_f: hash_secret16(&self.tree.validator_id, view, 1, &f),
+            k_fin,
+            path,
+        }
+    }
+
+    /// Emit `finalize(view, block_digest)` (self-contained; strips to fast form via `to_fast`).
+    pub fn sign_finalize(&mut self, view: u64, block_digest: &[u8]) -> FinalizeFullVote {
+        let path = self.full_path(view, 1);
+        let kp_fin = WotsKeyPair::derive(&self.seed, Domain::new(self.tree.validator_id, finalize_slot(view)));
+        let (n, f) = self.view_secrets(view);
+        FinalizeFullVote {
+            secret_f: f,
+            h_n: hash_secret16(&self.tree.validator_id, view, 0, &n),
+            sig_fin: kp_fin.sign(block_digest),
+            path,
+        }
+    }
+
+    /// Build both of `view`'s signing tables (2 × 4,080 hashes, 128 KiB); run one view ahead.
+    pub fn precompute_view(&mut self, view: u64) -> ViewSigningKeys {
+        let vid = self.tree.validator_id;
+        let notarize = WotsKeyPair::derive_precomputed(&self.seed, Domain::new(vid, notarize_slot(view)));
+        let finalize = WotsKeyPair::derive_precomputed(&self.seed, Domain::new(vid, finalize_slot(view)));
+        // Build (or touch) the view's subtree now, off the critical path. Done unconditionally:
+        // when `view` starts a new 32-view window this is the ~2 ms subtree build.
+        let local = (view % VIEWS_PER_SUBTREE as u64) as usize;
+        let fin_pk = self.subtree(view).fin_pks[local];
+        debug_assert_eq!(finalize.pk(), fin_pk);
+        ViewSigningKeys { view, notarize, finalize }
+    }
+
+    /// `sign_notarize` from precomputed tables (bit-identical output).
+    pub fn sign_notarize_precomputed(&mut self, keys: &ViewSigningKeys, block_digest: &[u8]) -> NotarizeVote {
+        NotarizeVote { sig: keys.notarize.sign(block_digest), path: self.full_path(keys.view, 0) }
+    }
+
+    /// `sign_finalize` from precomputed tables (bit-identical output).
+    pub fn sign_finalize_precomputed(&mut self, keys: &ViewSigningKeys, block_digest: &[u8]) -> FinalizeFullVote {
+        let view = keys.view;
+        let (n, f) = self.view_secrets(view);
+        FinalizeFullVote {
+            secret_f: f,
+            h_n: hash_secret16(&self.tree.validator_id, view, 0, &n),
+            sig_fin: keys.finalize.sign(block_digest),
+            path: self.full_path(view, 1),
+        }
+    }
+}
+
+/// Verify a `NotarizeVote` statelessly against the validator's registered epoch root.
+pub fn verify_notarize(reg: &EpochRegistration, view: u64, block_digest: &[u8], vote: &NotarizeVote) -> bool {
+    if !reg.contains(view) {
         return false;
     }
-    let domain = Domain::new(*validator_id, notarize_slot(view));
+    let domain = Domain::new(reg.validator_id, notarize_slot(view));
     let Some(pk) = recover_pk(&domain, block_digest, &vote.sig) else {
         return false;
     };
-    verify_lower_path(
-        validator_id,
-        base_view,
-        2 * (local as usize),
-        pk.0,
-        &vote.path,
-        subtree_root,
-    )
+    verify_path(reg, view, 0, pk.0, &vote.path)
 }
 
-/// Batch-verify a notarization quorum (`N` validators, e.g. 67 for Simplex or 667 for Polkadot)
-/// using dynamic lane-refilling 16-way AVX-512F / 8-way AVX2 / 4-way NEON!
-pub fn verify_notarize_batch(
-    base_view: u64,
-    view: u64,
-    block_digest: &[u8],
-    votes: &[(&Hash16, &NotarizeVote, &Hash16)],
-) -> bool {
-    let Some(local) = view.checked_sub(base_view) else {
-        return false;
-    };
-    if local as usize >= VIEWS_PER_SUBTREE {
+/// Batch-verify a notarization quorum (e.g. 67 Simplex / 667 Polkadot validators) with the
+/// dynamic lane-refilling SIMD pool.
+pub fn verify_notarize_batch(view: u64, block_digest: &[u8], votes: &[(&EpochRegistration, &NotarizeVote)]) -> bool {
+    if votes.iter().any(|(reg, _)| !reg.contains(view)) {
         return false;
     }
-    let mut items = Vec::with_capacity(votes.len());
-    for &(vid, vote, _root) in votes {
-        items.push((Domain::new(*vid, notarize_slot(view)), block_digest, &vote.sig));
-    }
+    let items: Vec<_> = votes
+        .iter()
+        .map(|(reg, vote)| (Domain::new(reg.validator_id, notarize_slot(view)), block_digest, &vote.sig))
+        .collect();
     let Some(pks) = recover_pks_batch(&items) else {
         return false;
     };
-    for ((vid, vote, root), pk) in votes.iter().zip(pks.iter()) {
-        if !verify_lower_path(
-            vid,
-            base_view,
-            2 * (local as usize),
-            pk.0,
-            &vote.path,
-            root,
-        ) {
-            return false;
-        }
-    }
-    true
+    votes
+        .iter()
+        .zip(pks.iter())
+        .all(|((reg, vote), pk)| verify_path(reg, view, 0, pk.0, &vote.path))
 }
 
-/// Verify a `NullifyVote` (`144 B` — pure 7-hash preimage check, zero WOTS+C!).
-pub fn verify_nullify(
-    validator_id: &Hash16,
-    base_view: u64,
-    view: u64,
-    vote: &NullifyVote,
-    subtree_root: &Hash16,
-) -> bool {
-    let Some(local) = view.checked_sub(base_view) else {
-        return false;
-    };
-    if local as usize >= VIEWS_PER_SUBTREE {
-        return false;
-    }
-    let h_n = hash_secret16(validator_id, view, 0, &vote.secret_n);
-    let leaf_b = hash_leaf_b(validator_id, view, &h_n, &vote.h_f, &vote.k_fin);
-    verify_lower_path(
-        validator_id,
-        base_view,
-        2 * (local as usize) + 1,
-        leaf_b,
-        &vote.path,
-        subtree_root,
-    )
+/// Verify a `NullifyVote` (preimage reveal, zero WOTS+C work).
+pub fn verify_nullify(reg: &EpochRegistration, view: u64, vote: &NullifyVote) -> bool {
+    let h_n = hash_secret16(&reg.validator_id, view, 0, &vote.secret_n);
+    let leaf_b = hash_leaf_b(&reg.validator_id, view, &h_n, &vote.h_f, &vote.k_fin);
+    verify_path(reg, view, 1, leaf_b, &vote.path)
 }
 
-/// Verify a fast `FinalizeFastVote` (`144 B` — validator already holds notarization for `view`).
-pub fn verify_finalize_fast(
-    validator_id: &Hash16,
-    base_view: u64,
-    view: u64,
-    vote: &FinalizeFastVote,
-    subtree_root: &Hash16,
-) -> bool {
-    let Some(local) = view.checked_sub(base_view) else {
-        return false;
-    };
-    if local as usize >= VIEWS_PER_SUBTREE {
-        return false;
-    }
-    let h_f = hash_secret16(validator_id, view, 1, &vote.secret_f);
-    let leaf_b = hash_leaf_b(validator_id, view, &vote.h_n, &h_f, &vote.k_fin);
-    verify_lower_path(
-        validator_id,
-        base_view,
-        2 * (local as usize) + 1,
-        leaf_b,
-        &vote.path,
-        subtree_root,
-    )
+/// Verify a `FinalizeFastVote` (validator already holds the notarization for `view`).
+pub fn verify_finalize_fast(reg: &EpochRegistration, view: u64, vote: &FinalizeFastVote) -> bool {
+    let h_f = hash_secret16(&reg.validator_id, view, 1, &vote.secret_f);
+    let leaf_b = hash_leaf_b(&reg.validator_id, view, &vote.h_n, &h_f, &vote.k_fin);
+    verify_path(reg, view, 1, leaf_b, &vote.path)
 }
 
-/// Verify a full `FinalizeFullVote` (`400 B` — binds `block_digest` for self-contained certs).
+/// Verify a self-contained `FinalizeFullVote` (binds `block_digest`).
 pub fn verify_finalize_full(
-    validator_id: &Hash16,
-    base_view: u64,
+    reg: &EpochRegistration,
     view: u64,
     block_digest: &[u8],
     vote: &FinalizeFullVote,
-    subtree_root: &Hash16,
 ) -> bool {
-    let Some(local) = view.checked_sub(base_view) else {
-        return false;
-    };
-    if local as usize >= VIEWS_PER_SUBTREE {
+    if !reg.contains(view) {
         return false;
     }
-    let domain = Domain::new(*validator_id, finalize_slot(view));
+    let domain = Domain::new(reg.validator_id, finalize_slot(view));
     let Some(k_fin) = recover_pk(&domain, block_digest, &vote.sig_fin) else {
         return false;
     };
-    let h_f = hash_secret16(validator_id, view, 1, &vote.secret_f);
-    let leaf_b = hash_leaf_b(validator_id, view, &vote.h_n, &h_f, &k_fin);
-    verify_lower_path(
-        validator_id,
-        base_view,
-        2 * (local as usize) + 1,
-        leaf_b,
-        &vote.path,
-        subtree_root,
-    )
+    let h_f = hash_secret16(&reg.validator_id, view, 1, &vote.secret_f);
+    let leaf_b = hash_leaf_b(&reg.validator_id, view, &vote.h_n, &h_f, &k_fin);
+    verify_path(reg, view, 1, leaf_b, &vote.path)
 }
 
-/// Batch-verify a self-contained finalization certificate (`N` validators) using the dynamic
-/// lane-refilling SIMD pool.
+/// Batch-verify a self-contained finalization certificate with the SIMD pool.
 pub fn verify_finalize_full_batch(
-    base_view: u64,
     view: u64,
     block_digest: &[u8],
-    votes: &[(&Hash16, &FinalizeFullVote, &Hash16)],
+    votes: &[(&EpochRegistration, &FinalizeFullVote)],
 ) -> bool {
-    let Some(local) = view.checked_sub(base_view) else {
-        return false;
-    };
-    if local as usize >= VIEWS_PER_SUBTREE {
+    if votes.iter().any(|(reg, _)| !reg.contains(view)) {
         return false;
     }
-    let mut items = Vec::with_capacity(votes.len());
-    for &(vid, vote, _root) in votes {
-        items.push((Domain::new(*vid, finalize_slot(view)), block_digest, &vote.sig_fin));
-    }
+    let items: Vec<_> = votes
+        .iter()
+        .map(|(reg, vote)| (Domain::new(reg.validator_id, finalize_slot(view)), block_digest, &vote.sig_fin))
+        .collect();
     let Some(k_fins) = recover_pks_batch(&items) else {
         return false;
     };
-    for ((vid, vote, root), k_fin) in votes.iter().zip(k_fins.iter()) {
-        let h_f = hash_secret16(vid, view, 1, &vote.secret_f);
-        let leaf_b = hash_leaf_b(vid, view, &vote.h_n, &h_f, k_fin);
-        if !verify_lower_path(
-            vid,
-            base_view,
-            2 * (local as usize) + 1,
-            leaf_b,
-            &vote.path,
-            root,
-        ) {
-            return false;
-        }
-    }
-    true
+    votes.iter().zip(k_fins.iter()).all(|((reg, vote), k_fin)| {
+        let h_f = hash_secret16(&reg.validator_id, view, 1, &vote.secret_f);
+        let leaf_b = hash_leaf_b(&reg.validator_id, view, &vote.h_n, &h_f, k_fin);
+        verify_path(reg, view, 1, leaf_b, &vote.path)
+    })
 }
 
-/// Verify a `NullifyFinalize` equivocation fault (proves validator revealed BOTH `N` and `F`).
-pub fn verify_nullify_finalize_fault(
-    validator_id: &Hash16,
-    base_view: u64,
-    view: u64,
-    fault: &NullifyFinalizeFault,
-    subtree_root: &Hash16,
-) -> bool {
-    let Some(local) = view.checked_sub(base_view) else {
-        return false;
-    };
-    if local as usize >= VIEWS_PER_SUBTREE {
-        return false;
-    }
-    let h_n = hash_secret16(validator_id, view, 0, &fault.secret_n);
-    let h_f = hash_secret16(validator_id, view, 1, &fault.secret_f);
-    let leaf_b = hash_leaf_b(validator_id, view, &h_n, &h_f, &fault.k_fin);
-    verify_lower_path(
-        validator_id,
-        base_view,
-        2 * (local as usize) + 1,
-        leaf_b,
-        &fault.path,
-        subtree_root,
-    )
+/// Verify a `NullifyFinalize` equivocation fault (validator revealed BOTH `N` and `F`).
+pub fn verify_nullify_finalize_fault(reg: &EpochRegistration, view: u64, fault: &NullifyFinalizeFault) -> bool {
+    let h_n = hash_secret16(&reg.validator_id, view, 0, &fault.secret_n);
+    let h_f = hash_secret16(&reg.validator_id, view, 1, &fault.secret_f);
+    let leaf_b = hash_leaf_b(&reg.validator_id, view, &h_n, &h_f, &fault.k_fin);
+    verify_path(reg, view, 1, leaf_b, &fault.path)
 }

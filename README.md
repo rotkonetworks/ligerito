@@ -17,8 +17,8 @@
 - **12 ms proving, 1 ms verifying for 2²⁰ polynomials (4 MB, 149 KB proof)** using a bare-metal BLAKE3 sponge default transcript (zero extra deps, `no_std` + WASM compatible; SHA-256, Merlin, and BLAKE2b remain available).
 - **Sub-100 µs post-quantum VEIL-ZK signatures** ([`ligerito-veil`](ligerito-veil/)): `0.093 ms` sign and `0.043 ms` verify (`0 B` verifier allocations) on a single core — **9.4×–34.2× faster** than [`angeris/silly-ligerito-veil-signature`](https://github.com/angeris/silly-ligerito-veil-signature) under plain `cargo run --release` (**3.9×–9.9×** under `-C target-cpu=native`), with byte-identical proof sizes and a full constructive zero-knowledge simulator.
 - **Pluggable capability-token SIMD — zero `RUSTFLAGS` required**: modeled after `commonware-simd`, zero-sized execution tokens (`NativeX86V4`, `NativeX86V3`, `NativeX86Sse`, `NativeNeon`, `Portable`) perform runtime CPU feature detection under `std` and enter `#[target_feature]` **once** at the outer loop boundary (compile-time fallback under `no_std`). Plain `cargo build --release` gets full AVX-512 + VPCLMULQDQ / AVX2 / PCLMULQDQ on x86_64 and NEON + PMULL on Apple Silicon / AArch64.
-- **16-way in-register BLAKE3 WOTS+C, chained accounts & 2-level Simplex consensus** ([`ligerito-wots`](ligerito-wots/)): zero-`RUSTFLAGS` 16-way AVX-512F / 8-way AVX2 / 4-way NEON WOTS+C (`272 B` standard & `256 B` compact mode) with **24.67 µs** single verify and **14.09 µs/sig** 67-signer batch verify (**3.1× faster** than SHA-256 `hash_many x16` in `commonwarexyz/monorepo#6022`), plus **25.22 µs/sig** on AVX2-only and a 2-level `EpochTree` scaling `2²²` views to **~3.9 min (1 core) / 14.4 s (32 threads)**.
-- **Machine-checked Lean 4 formal verification** ([`lean/`](lean/)): **16/16 Lake jobs, 0 `sorry`s, standard axioms only** — proving VEIL completeness/soundness/single- & multi-use perfect ZK, `ligerito-merkle` `verify_batch` + Graypaper `trace`, `ligerito-wots` WOTS+C fixed-sum/compact unforgeability + chained account replay impossibility + 2-level Merkle soundness, LCH Additive NTT linearity, concrete verifier refinement, zero-axiom `decide` security parameter tables, and bit-for-bit Rust ↔ Lean cross-checks.
+- **16-way in-register BLAKE3 WOTS+C, chained accounts & stateless Simplex consensus** ([`ligerito-wots`](ligerito-wots/)): wire format v2 (standard BLAKE3 `keyed_hash` chain steps, target sum 2,585), zero-`RUSTFLAGS` 16-way AVX-512F / 8-way AVX2 / 4-way NEON, **~10.7 µs/sig** 67-signer batch verify and **21.3 µs** single verify on a Ryzen 7945HX, 64 KiB precomputed signing tables, and full-path votes verified against an epoch-registered root.
+- **Machine-checked Lean 4 formal verification** ([`lean/`](lean/)): **20/20 Lake jobs, 0 `sorry`s, standard axioms only** — proving VEIL completeness/soundness/single- & multi-use perfect ZK, `ligerito-merkle` `verify_batch` + Graypaper `trace`, `ligerito-wots` WOTS+C fixed-sum/compact unforgeability + chained account replay impossibility + 2-level Merkle soundness, LCH Additive NTT linearity, concrete verifier refinement, zero-axiom `decide` security parameter tables, and bit-for-bit Rust ↔ Lean cross-checks.
 - **`#![no_std]` + `alloc` everywhere**: minimal `verifier-only` builds for PolkaVM, Substrate runtimes, embedded targets, and single-/multi-threaded WebAssembly.
 
 ---
@@ -146,20 +146,16 @@ Head-to-head on the same CPU against [`angeris/silly-ligerito-veil-signature`](h
 
 *On Apple Silicon / AArch64, `NativeNeon` (6-PMULL GHASH) and `Blake3Neon` (8-way NEON) activate automatically via `is_aarch64_feature_detected!` with zero `RUSTFLAGS`.*
 
-### `ligerito-wots` 128-bit BLAKE3 WOTS+C & Simplex Consensus (plain `cargo run --release`, zero `RUSTFLAGS`)
+### `ligerito-wots` 128-bit BLAKE3 WOTS+C & Simplex Consensus (wire format v2, plain `cargo run --release`, zero `RUSTFLAGS`)
 
-Filling in the 16-way short-message BLAKE3 kernel row for [`commonwarexyz/monorepo#6022`](https://github.com/commonwarexyz/monorepo/issues/6022):
+| Benchmark (Ryzen 9 7945HX, 1 core) | `ligerito-wots` v2 |
+|---|---:|
+| Chain-step kernel (16 lanes) | **5.85–5.93 ns/hash** (Commonware `step_wots_x16`, same core: 5.68–5.69) |
+| Batch verify, 67 / 667 signers | **10.7–11.7 / 10.7–10.9 µs/sig** (v1: 14.9 / 15.0) |
+| Single verify (1,495 hashes) | **21.3 µs** (v1: 27.3) |
+| 67-signer stateless Notarize cert (D = 23, 42.9 KB) | **0.85 ms** |
 
-| Benchmark | `ligerito-wots` (BLAKE3) | Commonware #6022 baseline | Speedup |
-|---|---:|---:|---:|
-| Single WOTS+C verify (`272 B`, 2,040 hashes, 1 core) | **24.67 µs** (avg 25.15 µs) | 70 µs (SHA-256) / 136 µs (BLAKE3) / 654 µs (Keccak) | **2.8× / 5.5× / 26.5×** |
-| Batch WOTS+C verify (`67` signers, AVX-512, 1 core) | **0.944 ms (14.09 µs/sig)** | 44 µs/sig (SHA-256 `hash_many x16`) | **3.1×** |
-| Batch WOTS+C verify (`667` signers, AVX-512, 1 core) | **9.545 ms (14.31 µs/sig)** | — | `7.01 ns/hash` |
-| Compact WOTS+C (`256 B`, `L = 15` + 8 zero bits, 67 signers) | **0.889 ms (13.27 µs/sig)** | — | `6.94 ns/hash` |
-| Batch pool (`67` signers, **AVX2-only**, 1 core) | **1.690 ms (25.22 µs/sig)** | 44 µs/sig (SHA-256 `hash_many x16`) | **1.7×** |
-| Batch pool (`67` signers, **AVX-512**, 1 core) | **0.871 ms (13.00 µs/sig)** | 11.427 ms scalar (`83.60 ns/hash`) | **13.1× vs scalar** |
-| `67`-signer Simplex `Notarize` (`24.7 KB`) / `FinalizeFull` (`26.8 KB`) / `Nullify` (`9.6 KB`) | **0.987 ms / 1.000 ms / 0.041 ms** | — | `14.7 / 14.9 / 0.62 µs/signer` |
-| `16,384`-view 2-level `EpochTree` (`1` core / `32` threads) | **0.904 s / 0.056 s** | — | **16.1×** → `2²²` views in **~3.9 min / 14.4 s** |
+See [`ligerito-wots/README.md`](ligerito-wots/README.md) for the full table and the v1 comparison.
 
 ### Executable VEIL Zero-Knowledge Simulator (`ligerito-veil::simulator`)
 

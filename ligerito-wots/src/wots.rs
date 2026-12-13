@@ -4,29 +4,40 @@
 //! - `N = 16` bytes (truncated BLAKE3)
 //! - `L = 16` hash chains (maps 1-to-1 onto 16 AVX-512F ZMM lanes!)
 //! - `W = 256` (`MAX_STEP = 255` steps per chain)
-//! - `TARGET_SUM = 2,040` (`16 × 127.5`): eliminates checksum chains
+//! - `TARGET_SUM = 2,585` (shifted above the `2,040` midpoint): fixed digit sum eliminates checksum
+//!   chains; the shift moves work from verifier to signer (verify = `16 × 255 − 2,585 = 1,495` hashes,
+//!   −27% vs midpoint) at unchanged 128-bit security (see `TARGET_SUM`)
 //! - Signature size: **272 bytes** (`16 × 16 B` chain values + `16 B` salt)
 //! - Public key size: **16 bytes** (`K = H_pk(entity, slot, e_0 || ... || e_15)`)
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::simd_blake3::{
     ChainJob, FLAG_CHUNK_END, FLAG_CHUNK_START, FLAG_DERIVE_KEY_MATERIAL, FLAG_ROOT, Hash16,
     Hash32, absorb_cv, byte_sum_words4, bytes16_to_words4, bytes32_to_words8, compress_cv_scalar,
-    grind_salt, grind_salt_compact, msg_salt_hash_scalar, walk_chains_16, walk_chains_pool,
-    words4_to_bytes16,
+    ChainTable, grind_salt, grind_salt_compact, msg_salt_hash_scalar, walk_chains_16,
+    walk_chains_16_record, walk_chains_pool, words4_to_bytes16,
 };
 
 pub const HASH_BYTES: usize = 16;
 pub const CHAINS: usize = 16;
 pub const MAX_STEP: u32 = 255;
-pub const TARGET_SUM: u32 = 2_040;
+/// Fixed digit sum. Above the `2,040` midpoint so verification walks `16 × 255 − 2,585 = 1,495`
+/// hashes instead of `2,040`; signing grinds ~5.3× more salts (≈4,000 tries). Security is
+/// unchanged: no-dominance holds for any fixed sum (`WotsC.wotsc_fixed_sum_no_dominance`), and an
+/// exact digest match costs `(|layer S| / 2^128) · (1 / |layer S|) = 2^-128` per query for every `S`.
+pub const TARGET_SUM: u32 = 2_585;
+/// Hash-chain steps a verifier walks per standard signature (`16 × 255 − TARGET_SUM`).
+pub const VERIFY_HASHES: u32 = CHAINS as u32 * MAX_STEP - TARGET_SUM;
 pub const SIGNATURE_BYTES: usize = CHAINS * HASH_BYTES + HASH_BYTES; // 272 B
 
 /// Compact 256-byte WOTS+C mode (`L = 15` chains + 1 zero byte `d[15] == 0` + 16 B salt).
 /// Retains full 128-bit second-preimage resistance (`d[15] == 0` + fixed sum `1,912` forces exact
 /// 16-byte digest match) while shrinking every signature to an exact 256 bytes and reducing
-/// verification work from 2,040 to 1,912 hashes.
+/// Its digit sum stays at the midpoint (`1,913` verify hashes): shifting it would multiply an already
+/// ~1.5 ms grind. Since the standard mode moved to `TARGET_SUM = 2,585` (`1,495` verify hashes), compact
+/// is purely a 16-byte size option that now costs more to verify.
 pub const COMPACT_CHAINS: usize = 15;
 pub const COMPACT_TARGET_SUM: u32 = 1_912;
 pub const COMPACT_SIGNATURE_BYTES: usize = COMPACT_CHAINS * HASH_BYTES + HASH_BYTES; // 256 B
@@ -195,7 +206,8 @@ pub fn digest_to_digits(digest: &[u32; 4]) -> [u32; CHAINS] {
 impl WotsKeyPair {
     /// Deterministically derive a WOTS+C keypair from `(master_seed, domain)` and compute its
     /// 16-byte public key via 16-way in-register SIMD BLAKE3 (all 16 chains × 255 steps in lockstep).
-    pub fn derive(master_seed: &Hash32, domain: Domain) -> Self {
+    /// Derive the 16 chain seeds and the salt seed for `(master_seed, domain)`.
+    fn derive_secrets(master_seed: &Hash32, domain: &Domain) -> ([[u32; 4]; CHAINS], [u32; 4]) {
         let seed_cv = bytes32_to_words8(master_seed);
         let (ent, slot_lo, slot_hi) = domain.words();
 
@@ -228,6 +240,12 @@ impl WotsKeyPair {
         );
         let salt_seed = [salt_out[0], salt_out[1], salt_out[2], salt_out[3]];
 
+        (seeds, salt_seed)
+    }
+
+    pub fn derive(master_seed: &Hash32, domain: Domain) -> Self {
+        let (ent, slot_lo, slot_hi) = domain.words();
+        let (seeds, salt_seed) = Self::derive_secrets(master_seed, &domain);
         let mut ends = seeds;
         let starts = [0u32; CHAINS];
         let counts = [MAX_STEP; CHAINS];
@@ -244,7 +262,9 @@ impl WotsKeyPair {
 
     /// Deterministically sign `msg` (idempotent on retries: same `(seed, domain, msg)` always
     /// produces the exact same 272-byte signature!).
-    pub fn sign(&self, msg: &[u8]) -> WotsSignature {
+    /// Deterministic message grind shared by [`WotsKeyPair::sign`] and
+    /// [`WotsPrecomputed::sign`]: returns `(salt_words, digits)`.
+    fn grind_message(&self, msg: &[u8]) -> ([u32; 4], [u32; CHAINS]) {
         let msg_cv = prehash_message(&self.domain, msg);
         // Derive deterministic base salt from `(salt_seed, msg_cv)` so retries emit identical bytes.
         let m_salt = [
@@ -275,7 +295,11 @@ impl WotsKeyPair {
         let salt_base = [s_out[0], s_out[1], s_out[2], s_out[3]];
 
         let (salt_words, digest_words) = grind_salt(&msg_cv, &salt_base, TARGET_SUM);
-        let digits = digest_to_digits(&digest_words);
+        (salt_words, digest_to_digits(&digest_words))
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> WotsSignature {
+        let (salt_words, digits) = self.grind_message(msg);
 
         let (ent, slot_lo, slot_hi) = self.domain.words();
         let mut vals = self.seeds;
@@ -291,6 +315,116 @@ impl WotsKeyPair {
             chains,
             salt: words4_to_bytes16(&salt_words),
         }
+    }
+}
+
+impl WotsKeyPair {
+    /// Build the 64 KiB [`WotsPrecomputed`] signing table for this key (one 4,080-hash walk).
+    /// Signing from the table costs only the salt grind plus 16 lookups and is bit-identical
+    /// to [`WotsKeyPair::sign`].
+    pub fn precompute(&self) -> WotsPrecomputed {
+        let (ent, slot_lo, slot_hi) = self.domain.words();
+        let mut table = new_chain_table();
+        walk_chains_16_record(&ent, slot_lo, slot_hi, &self.seeds, &mut table);
+        let pre = WotsPrecomputed {
+            kp: self.clone(),
+            table,
+        };
+        debug_assert_eq!(pre.table_pk(), self.pk);
+        pre
+    }
+
+    /// Derive a keypair and its signing table in a single chain walk (same cost as
+    /// [`WotsKeyPair::derive`], which already walks every chain to its end).
+    pub fn derive_precomputed(master_seed: &Hash32, domain: Domain) -> WotsPrecomputed {
+        let (ent, slot_lo, slot_hi) = domain.words();
+        let (seeds, salt_seed) = Self::derive_secrets(master_seed, &domain);
+        let mut table = new_chain_table();
+        walk_chains_16_record(&ent, slot_lo, slot_hi, &seeds, &mut table);
+        let mut ends = [[0u32; 4]; CHAINS];
+        for c in 0..CHAINS {
+            for w in 0..4 {
+                ends[c][w] = table[255][w][c];
+            }
+        }
+        let pk = hash_chain_ends(&domain, &ends);
+        WotsPrecomputed {
+            kp: WotsKeyPair {
+                domain,
+                pk,
+                seeds,
+                salt_seed,
+            },
+            table,
+        }
+    }
+}
+
+/// Heap-allocate a zeroed [`ChainTable`] without a 64 KiB stack temporary.
+fn new_chain_table() -> Box<ChainTable> {
+    alloc::vec![[[0u32; 16]; 4]; 256]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!())
+}
+
+/// A WOTS+C key with every chain position precomputed (64 KiB).
+///
+/// Built off the critical path (e.g. for the next consensus view while the current one runs),
+/// it turns signing into the salt grind plus 16 table lookups. The table holds secret chain
+/// values and is zeroed on drop.
+pub struct WotsPrecomputed {
+    kp: WotsKeyPair,
+    table: Box<ChainTable>,
+}
+
+impl WotsPrecomputed {
+    #[inline]
+    pub fn keypair(&self) -> &WotsKeyPair {
+        &self.kp
+    }
+
+    #[inline]
+    pub fn pk(&self) -> WotsPublicKey {
+        self.kp.pk
+    }
+
+    /// Sign `msg` from the table. Bit-identical to `self.keypair().sign(msg)`, so a signer that
+    /// switches between the two paths (e.g. across a restart) never emits two different
+    /// signatures under one key for the same message.
+    pub fn sign(&self, msg: &[u8]) -> WotsSignature {
+        let (salt_words, digits) = self.kp.grind_message(msg);
+        let mut chains = [[0u8; 16]; CHAINS];
+        for c in 0..CHAINS {
+            let row = &self.table[digits[c] as usize];
+            chains[c] = words4_to_bytes16(&[row[0][c], row[1][c], row[2][c], row[3][c]]);
+        }
+        WotsSignature {
+            chains,
+            salt: words4_to_bytes16(&salt_words),
+        }
+    }
+
+    /// Recompute the public key from the table's chain ends (self-check).
+    pub fn table_pk(&self) -> WotsPublicKey {
+        let mut ends = [[0u32; 4]; CHAINS];
+        for c in 0..CHAINS {
+            for w in 0..4 {
+                ends[c][w] = self.table[255][w][c];
+            }
+        }
+        hash_chain_ends(&self.kp.domain, &ends)
+    }
+}
+
+impl Drop for WotsPrecomputed {
+    fn drop(&mut self) {
+        let words = self.table.as_flattened_mut().as_flattened_mut();
+        for w in words.iter_mut() {
+            // Volatile so the wipe of secret chain values is not elided as a dead store.
+            unsafe { core::ptr::write_volatile(w, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -318,7 +452,7 @@ pub fn verify_one(pk: &WotsPublicKey, domain: &Domain, msg: &[u8], sig: &WotsSig
 }
 
 /// Recover the 16-byte WOTS+C public key implied by `(domain, msg, sig)` (returns `None` if
-/// the fixed digit sum `!= 2,040`). Used when verifying against a Merkle tree root!
+/// the fixed digit sum `!= TARGET_SUM`). Used when verifying against a Merkle tree root!
 pub fn recover_pk(domain: &Domain, msg: &[u8], sig: &WotsSignature) -> Option<WotsPublicKey> {
     let msg_cv = prehash_message(domain, msg);
     let salt_words = bytes16_to_words4(&sig.salt);
@@ -387,7 +521,7 @@ pub fn verify_batch(items: &[(&WotsPublicKey, Domain, &[u8], &WotsSignature)]) -
 }
 
 /// Batch-recover public keys for `N` signatures (for consensus Merkle certificate batch verification).
-/// Returns `None` if any signature fails the fixed-sum check `sum(d) == 2,040`.
+/// Returns `None` if any signature fails the fixed-sum check `sum(d) == TARGET_SUM`.
 pub fn recover_pks_batch(items: &[(Domain, &[u8], &WotsSignature)]) -> Option<Vec<WotsPublicKey>> {
     let mut jobs = Vec::with_capacity(items.len() * CHAINS);
     for &(domain, msg, sig) in items {

@@ -4,43 +4,70 @@ Bare-metal, `#![no_std]` + `alloc`, zero-dependency **128-bit BLAKE3 WOTS+C**, *
 
 Built to benchmark and fill in the missing 16-way short-message BLAKE3 kernel row from [`commonwarexyz/monorepo#6022`](https://github.com/commonwarexyz/monorepo/issues/6022) (*Post-quantum stack from hash-based assumptions alone*).
 
-## Why 16-Way In-Register BLAKE3 Beats SHA-256 for WOTS+C
+## Wire Format v2
 
-Standard `blake3::hash` compresses a single 48-byte chain step at a time (~136 µs per WOTS+C verify). WOTS+C has `L = 16` independent hash chains, which map **1-to-1 onto 16 AVX-512F ZMM lanes** (or 8-way AVX2 / 4-way NEON):
+Every WOTS+C hash is a standard single-block BLAKE3 `keyed_hash`, truncated to 16 bytes, so any BLAKE3 implementation can check it (the test suite pins vectors produced by the reference Python `blake3` package):
 
-- **Zero transposes between chain steps**: all 16 × 16 B chain values stay resident in 4 ZMM registers across all 255 steps.
-- **Sparse-round specialization**: 48-byte chain steps have `m[12..16] == 0` and 16-byte salt grinding has `m[4..16] == 0`, skipping zero-word additions across all 7 BLAKE3 rounds.
-- **Dynamic lane-refilling pool (`walk_chains_pool`)**: during batch verification (quorum certificates or block account batches), finished chains immediately pull the next chain job into the freed SIMD lane, keeping **100% lane saturation** even for heterogeneous chain lengths and 15-chain compact mode.
-- **Zero `RUSTFLAGS`**: runtime capability tokens (`WotsX86Avx512`, `WotsX86Avx2`, `WotsNeon`, portable scalar fallback) hit full AVX-512 / AVX2 / NEON speed with plain `cargo build --release`.
+| Hash | 32-byte key | 64-byte block | live words |
+|---|---|---|---:|
+| chain step | `entity(16) ‖ slot_le(8) ‖ "WOTS+Cv2"` (packed tweak, no derivation) | `0^40 ‖ chain_le(4) ‖ val(16) ‖ step_le(4)` | 6 |
+| message/salt | `msg_cv` (32 B pre-hash of entity, slot, msg) | `0^48 ‖ salt(16)`, grind counter in salt word 3 | 4 |
 
-## Benchmarks (AMD Ryzen 9 7945HX, plain `cargo run --release -p ligerito-wots --bin wots-bench`, zero `RUSTFLAGS`)
+- **Target sum `S = 2,585`**, above the 2,040 midpoint, so verify walks `16 × 255 − 2,585 = 1,495` hashes (−27%) while the signer grinds ~4,000 salts. Security is unchanged: no-dominance holds for any fixed sum, and an exact digest match costs `2^-128` per query for every `S`.
+- **Compact mode stays at its midpoint** (`S = 1,912`, 1,913 verify hashes). It is now purely a 16-byte size option that costs more to verify than standard mode.
+- **v1 → v2 is a breaking change**: chain values, public keys and signatures all differ.
 
-| Operation | `ligerito-wots` (BLAKE3) | Commonware #6022 baseline | Speedup |
-|---|---:|---:|---:|
-| Single WOTS+C verify (`272 B`, 2,040 hashes, 1 core) | **24.67 µs** (avg 25.15 µs) | 70 µs (SHA-256) / 136 µs (BLAKE3) / 654 µs (Keccak) | **2.8× / 5.5× / 26.5×** |
-| Single WOTS+C KeyGen (`4,080` hashes, 1 core) | **26.64 µs** | — | — |
-| Single WOTS+C Sign (`272 B`, grind + walk, 1 core) | **21.78 µs** (avg 29.61 µs) | — | — |
-| Compact WOTS+C (`256 B`, `L = 15` + 8 zero bits, 67-signer batch) | **0.889 ms (13.27 µs/sig)** | — | `6.94 ns/hash` |
-| Batch WOTS+C verify (`67` signers, AVX-512, 1 core) | **0.944 ms (14.09 µs/sig)** | 44 µs/sig (SHA-256 `hash_many x16`) | **3.1×** |
-| Batch WOTS+C verify (`667` signers, AVX-512, 1 core) | **9.545 ms (14.31 µs/sig)** | — | `7.01 ns/hash` |
-| Batch pool (`67` signers, **AVX2-only**, 1 core) | **1.690 ms (25.22 µs/sig)** | 44 µs/sig (SHA-256 `hash_many x16`) | **1.7×** |
-| Batch pool (`67` signers, **AVX-512**, 1 core) | **0.871 ms (13.00 µs/sig)** | 11.427 ms scalar (`83.60 ns/hash`) | **13.1× vs scalar** |
-| `67`-signer Simplex `Notarize` cert (`24.7 KB`) | **0.987 ms (14.74 µs/signer)** | — | — |
-| `67`-signer Simplex `FinalizeFull` cert (`26.8 KB`) | **1.000 ms (14.92 µs/signer)** | — | — |
-| `67`-signer Simplex `Nullify` cert (`9.6 KB`, preimage reveal) | **0.041 ms (0.62 µs/signer)** | — | zero WOTS+C |
-| `16,384`-view 2-level `EpochTree` (1 core / 32 threads) | **0.904 s / 0.056 s** | — | **16.1× multi-core** |
-| `2²²`-view week `EpochTree` (scaled from 16,384-view build) | **~3.9 min (1c) / 14.4 s (32t)** | ~12 min (1c) / <1 min (mc) | **~3×** |
+## Kernels
+
+`L = 16` chains map 1-to-1 onto 16 AVX-512F lanes (8-way AVX2, 4-way NEON):
+
+- **Register-resident chains**: chain values stay in 4 ZMM registers across all steps, with no transposes between steps.
+- **Constant-folded sparse blocks**: all 7 rounds are unrolled with literal message indices (generated from `MSG_SCHEDULE`), so LLVM drops the zero message words.
+- **Per-lane round-0 hoist (AVX-512)**: chain-step words `m[0..10]` are zero, so round-0 G0..G4 depend only on the lane key. They run once per walk, or once per pool refill. Measured: no change in the plain walker (LLVM already hoists it), about 3% on 67-signer batch verify. In the grinder the counter sits in `m[15]`, the last word round 0 consumes; LLVM hoists that prefix on its own, and an explicit version measured no faster.
+- **Dynamic lane-refilling pool (`walk_chains_pool`)** for batch verification.
+- **Zero `RUSTFLAGS`**: runtime capability tokens pick AVX-512 / AVX2 / NEON / scalar.
+
+The NEON path is compile-checked for `aarch64-unknown-linux-gnu` but has not been executed on ARM hardware in this revision.
+
+## Benchmarks (AMD Ryzen 9 7945HX, 1 core pinned, plain `cargo run --release -p ligerito-wots --bin wots-bench`)
+
+Every number here comes from one session, two alternating runs per build. The v1 column is the previous format (48-byte chain steps, S = 2,040, subtree-root-cached votes), rebuilt from the pre-v2 tree.
+
+| Operation | v2 | v1 |
+|---|---:|---:|
+| 16-lane chain-step kernel | **5.85–5.93 ns/hash** (Commonware `step_wots_x16`, same core: 5.68–5.69) | — |
+| Batch verify, 67 signers | **10.7–11.7 µs/sig** | 14.9 |
+| Batch verify, 667 signers | **10.7–10.9 µs/sig** | 14.8–15.2 |
+| Single verify (avg) | **21.3 µs** | 27.1–27.5 |
+| AVX2-only 67-signer pool | **15.1–15.8 µs/sig** | 24.9–25.0 |
+| KeyGen (4,080 hashes) | 27.0–27.6 µs | 28.7 |
+| Salt grind | 22.5–22.9 µs (~3,940 tries, 5.7–5.8 ns/try) | ~4.9 µs (~750 tries) |
+| Sign from precomputed table (avg) | 30–31 µs | 5.6 |
+| Notarize / finalize, precomputed, avg across a 32-view boundary | 36–37 / 28 µs (max 157–162 / 106–112, grind tail) | 4.1–4.8 / 3.3–3.5 |
+| Notarize / finalize, on-demand (cold signer, incl. subtree builds) | 145 / 81 µs | 60–64 / 59–64 |
+| `precompute_view` (background, incl. next-window subtree) | 89–91 µs | 59–64 |
+| Nullify sign (cached `K_fin`) | 0.3 µs | 0.3 |
+| 67-signer Notarize cert | **0.85 ms**, 42.9 KB (stateless, D = 23) | 1.02–1.07 ms, 24.7 KB (lower path + cached subtree roots) |
+| 67-signer FinalizeFull cert | **0.84 ms**, 45.0 KB | 1.03–1.08 ms, 26.8 KB |
+| 67-signer Nullify cert | 0.135 ms, 27.9 KB | 0.044 ms, 9.6 KB |
+
+**Trade-offs:**
+- **Verify vs sign:** S = 2,585 cuts verification by ~27–29% but makes signing grind-bound. Precomputed vote signing goes from ~4 µs to ~30 µs.
+- **Stateless certificates:** full paths make certificates larger (notarize 24.7 → 42.9 KB) and nullify verification slower (17 path hashes more per vote). In return, there are no subtree-root caches, no upper-path gossip and no fetch round-trips.
 
 ## Modules & Wire Sizes
 
 - **`wots`**:
-  - Standard WOTS+C (`N = 16 B`, `L = 16`, `W = 256`, `TARGET_SUM = 2,040`): **272 B** signature, **16 B** public key, deterministic idempotent signing.
-  - Compact WOTS+C (`N = 16 B`, `L = 15`, 8 zero-bit grinding `d[15] == 0`, `COMPACT_TARGET_SUM = 1,912`): **256 B** exact power-of-2 signature, **16 B** public key, ~1.2 ms avg sign, `13.27 µs/sig` batch verify.
-- **`account`**:
-  - Chained WOTS+C accounts (`AccountState`, `AccountAuth` = **288 B** = `16 B next_key + 272 B sig`), enforcing rotate-on-revert (`verify_and_rotate`), CPFP fee-bump pairs (`verify_cpfp_pair`), and SIMD-pooled `verify_accounts_batch`.
-- **`consensus`**:
-  - 2-level per-view Merkle tree (`ValidatorSubtree` = 32 views / 64 leaves / 96 B lower path + `EpochTree` with sequential & `std::thread::scope` parallel builders, global `(level, pos)` domain separation, and collision-free keyed-BLAKE3 `leaf_B`).
-  - Wire codecs: `NotarizeVote` (**368 B**), `NullifyVote` (**144 B**), `FinalizeFastVote` (**144 B**), `FinalizeFullVote` (**400 B**), `NullifyFinalizeFault` (**144 B** including path, 32 B revealed secrets).
+  - Standard WOTS+C (`N = 16 B`, `L = 16`, `W = 256`, `TARGET_SUM = 2,585`): **272 B** signature, **16 B** public key, deterministic idempotent signing.
+  - Compact WOTS+C (`L = 15`, `d[15] == 0`, `COMPACT_TARGET_SUM = 1,912`): **256 B** signature, ~1.5 ms avg sign.
+  - Precomputed signing (`WotsKeyPair::precompute` / `derive_precomputed` → `WotsPrecomputed`): a 64 KiB `[pos][word][chain]` table recorded during the keygen walk (same cost as keygen) and zeroed on drop. Signing is the salt grind plus 16 lookups, **bit-identical** to `sign`, so switching paths across a restart can never produce two signatures under one one-time key.
+- **`account`**: chained WOTS+C accounts (`AccountAuth` = **288 B**), rotate-on-revert, CPFP fee-bump pairs, SIMD-pooled `verify_accounts_batch`.
+- **`consensus`** (stateless):
+  - Each validator registers an `EpochRegistration { validator_id, base_view, upper_depth, root }` during epoch `e − 1`.
+  - Every vote carries the full path (`D = 6 + upper_depth` siblings) to that root and verifies on arrival, with no subtree-root caches, upper-path gossip or fetch round-trips.
+  - `EpochSigner` owns the `EpochTree`, caches the current 32-view subtree, and signs on demand or from `precompute_view(v + 1)` tables.
+  - Vote sizes are body + `16·D`. At D = 23 (2^22 views, ~1 week): `NotarizeVote` **640 B**, `NullifyVote` / `FinalizeFastVote` / `NullifyFinalizeFault` **416 B**, `FinalizeFullVote` **672 B**.
+  - Not implemented: multi-root registration (shorter paths) and the hypertree / SLH-DSA fallback tiers.
 
 ## Security Boundary: 16 B vs. 32 B Digests
 
@@ -55,19 +82,22 @@ Core invariants are machine-checked with zero `sorry`s in [`lean/VeilLigerito/Wo
 - `wotsc_compact_no_dominance` — exact 16-byte digest forcing for compact 256-byte (`L = 15`, `d[15] = 0`, `sum = 1,912`) mode
 - `simplex_leafB_binds_secrets` — injective binding of `(N, F, K_fin)` for slashable `NullifyFinalize` equivocation
 - `account_rotate_strictly_monotone` & `cpfp_pair_advances_two` — replay impossibility and CPFP sequence binding for chained accounts
-- `two_level_merkle_sound` — equivalence of split lower subtree + upper epoch path folding to unified Merkle inclusion
+- `two_level_merkle_sound` — equivalence of split lower subtree + upper epoch path folding to unified Merkle inclusion (the basis for stateless full-path votes)
+- `wotsc_target_sum_2585_realizable`, `wotsc_verify_hashes_2585` — the v2 target sum is realizable and costs 1,495 verify hashes; the security theorems above are generic in the sum
 
 ## Running Tests & Benchmarks
 
 ```bash
-# Unit tests (bit-exactness across AVX-512, AVX2, and scalar; compact mode; 2-level EpochTree)
+# Unit tests (bit-exactness across AVX-512, AVX2 and scalar; reference-BLAKE3 wire vectors;
+# precomputed signing; stateless consensus votes)
 cargo test --release -p ligerito-wots
 
 # Benchmark suite (zero RUSTFLAGS)
 cargo run --release -p ligerito-wots --bin wots-bench
 
-# no_std + alloc build check
+# no_std + alloc build check, and NEON compile check
 cargo check -p ligerito-wots --no-default-features
+cargo check -p ligerito-wots --target aarch64-unknown-linux-gnu
 
 # Lean 4 formal proofs
 cd lean && lake build

@@ -18,10 +18,37 @@ pub const FLAG_ROOT: u32 = 1 << 3;
 pub const FLAG_KEYED_HASH: u32 = 1 << 4;
 pub const FLAG_DERIVE_KEY_MATERIAL: u32 = 1 << 6;
 
-/// Domain flags for a 48-byte WOTS+C chain step compression (`m[12..16] == 0`).
-pub const FLAG_CHAIN_STEP: u32 = FLAG_CHUNK_START | FLAG_CHUNK_END | FLAG_ROOT | FLAG_DERIVE_KEY_MATERIAL;
-/// Domain flags for a WOTS+C message-salt hash (`m[4..16] == 0`).
-pub const FLAG_MSG_SALT: u32 = FLAG_CHUNK_START | FLAG_CHUNK_END | FLAG_ROOT;
+// ---------------------------------------------------------------------------
+// Wire format v2 (keyed). Every WOTS+C hash is exactly a standard single-block
+// `blake3::keyed_hash(key, block64)` truncated to 16 bytes:
+//
+//   chain step : key   = entity(16) || slot_le(8) || "WOTS+Cv2"            (packed tweak, no derive)
+//                block = 0^40 || chain_le(4) || val(16) || step_le(4)      (6 live words: m10..m15)
+//   msg-salt   : key   = msg_cv (32 B pre-hash of (entity, slot, msg))
+//                block = "WOTSmsg2" || 0^40 || salt(16)                     (grind counter in m15)
+//
+// Domain separation is structural: chain-step blocks always have m0 = m1 = 0 while msg-salt
+// blocks carry the tag "WOTSmsg2" there, so the two can never be the same compression input
+// whatever the keys. The chain-step key additionally ends in "WOTS+Cv2", which no other keyed
+// hash in this crate uses (`KEY_LEAF_B` ends in "-leaf-b!").
+// ---------------------------------------------------------------------------
+
+/// Little-endian words of the chain-step key tag `b"WOTS+Cv2"` (key bytes 24..32).
+pub const CHAIN_KEY_TAG: [u32; 2] = [
+    u32::from_le_bytes(*b"WOTS"),
+    u32::from_le_bytes(*b"+Cv2"),
+];
+/// Little-endian words of the msg-salt block tag `b"WOTSmsg2"` (block bytes 0..8).
+pub const MSG_BLOCK_TAG: [u32; 2] = [
+    u32::from_le_bytes(*b"WOTS"),
+    u32::from_le_bytes(*b"msg2"),
+];
+/// Flags for a WOTS+C chain step: standard BLAKE3 `keyed_hash` of one 64-byte block.
+pub const FLAG_CHAIN_STEP: u32 = FLAG_CHUNK_START | FLAG_CHUNK_END | FLAG_ROOT | FLAG_KEYED_HASH;
+/// Flags for a WOTS+C message-salt hash: standard BLAKE3 `keyed_hash` of one 64-byte block.
+pub const FLAG_MSG_SALT: u32 = FLAG_CHUNK_START | FLAG_CHUNK_END | FLAG_ROOT | FLAG_KEYED_HASH;
+/// Block length of every WOTS+C chain-step / msg-salt compression.
+pub const WOTS_BLOCK_LEN: u32 = 64;
 
 const MSG_SCHEDULE: [[usize; 16]; 7] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
@@ -32,6 +59,147 @@ const MSG_SCHEDULE: [[usize; 16]; 7] = [
     [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
     [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
 ];
+
+/// All 7 BLAKE3 rounds fully unrolled with literal message indices (generated from
+/// `MSG_SCHEDULE`), so SIMD kernels index their message array with constants and LLVM can
+/// constant-fold the zero words of sparse blocks. `$g!(a, b, c, d, mx, my)` is the backend's G.
+macro_rules! blake3_rounds_unrolled {
+    ($g:ident) => {{
+        // round 0
+        $g!(0, 4, 8, 12, 0, 1);
+        $g!(1, 5, 9, 13, 2, 3);
+        $g!(2, 6, 10, 14, 4, 5);
+        $g!(3, 7, 11, 15, 6, 7);
+        $g!(0, 5, 10, 15, 8, 9);
+        $g!(1, 6, 11, 12, 10, 11);
+        $g!(2, 7, 8, 13, 12, 13);
+        $g!(3, 4, 9, 14, 14, 15);
+        // round 1
+        $g!(0, 4, 8, 12, 2, 6);
+        $g!(1, 5, 9, 13, 3, 10);
+        $g!(2, 6, 10, 14, 7, 0);
+        $g!(3, 7, 11, 15, 4, 13);
+        $g!(0, 5, 10, 15, 1, 11);
+        $g!(1, 6, 11, 12, 12, 5);
+        $g!(2, 7, 8, 13, 9, 14);
+        $g!(3, 4, 9, 14, 15, 8);
+        // round 2
+        $g!(0, 4, 8, 12, 3, 4);
+        $g!(1, 5, 9, 13, 10, 12);
+        $g!(2, 6, 10, 14, 13, 2);
+        $g!(3, 7, 11, 15, 7, 14);
+        $g!(0, 5, 10, 15, 6, 5);
+        $g!(1, 6, 11, 12, 9, 0);
+        $g!(2, 7, 8, 13, 11, 15);
+        $g!(3, 4, 9, 14, 8, 1);
+        // round 3
+        $g!(0, 4, 8, 12, 10, 7);
+        $g!(1, 5, 9, 13, 12, 9);
+        $g!(2, 6, 10, 14, 14, 3);
+        $g!(3, 7, 11, 15, 13, 15);
+        $g!(0, 5, 10, 15, 4, 0);
+        $g!(1, 6, 11, 12, 11, 2);
+        $g!(2, 7, 8, 13, 5, 8);
+        $g!(3, 4, 9, 14, 1, 6);
+        // round 4
+        $g!(0, 4, 8, 12, 12, 13);
+        $g!(1, 5, 9, 13, 9, 11);
+        $g!(2, 6, 10, 14, 15, 10);
+        $g!(3, 7, 11, 15, 14, 8);
+        $g!(0, 5, 10, 15, 7, 2);
+        $g!(1, 6, 11, 12, 5, 3);
+        $g!(2, 7, 8, 13, 0, 1);
+        $g!(3, 4, 9, 14, 6, 4);
+        // round 5
+        $g!(0, 4, 8, 12, 9, 14);
+        $g!(1, 5, 9, 13, 11, 5);
+        $g!(2, 6, 10, 14, 8, 12);
+        $g!(3, 7, 11, 15, 15, 1);
+        $g!(0, 5, 10, 15, 13, 3);
+        $g!(1, 6, 11, 12, 0, 10);
+        $g!(2, 7, 8, 13, 2, 6);
+        $g!(3, 4, 9, 14, 4, 7);
+        // round 6
+        $g!(0, 4, 8, 12, 11, 15);
+        $g!(1, 5, 9, 13, 5, 0);
+        $g!(2, 6, 10, 14, 1, 9);
+        $g!(3, 7, 11, 15, 8, 6);
+        $g!(0, 5, 10, 15, 14, 10);
+        $g!(1, 6, 11, 12, 2, 12);
+        $g!(2, 7, 8, 13, 3, 4);
+        $g!(3, 4, 9, 14, 7, 13);
+    }};
+}
+
+/// Round-0 G-functions 0..=4 only. For v2 chain steps they consume message words `m[0..10]`,
+/// which are all zero, so this prefix depends only on the per-lane key and is hoisted out of
+/// the step loop.
+macro_rules! blake3_round0_head {
+    ($g:ident) => {{
+        $g!(0, 4, 8, 12, 0, 1);
+        $g!(1, 5, 9, 13, 2, 3);
+        $g!(2, 6, 10, 14, 4, 5);
+        $g!(3, 7, 11, 15, 6, 7);
+        $g!(0, 5, 10, 15, 8, 9);
+    }};
+}
+
+/// Everything after [`blake3_round0_head`]: round-0 G5..=G7 and rounds 1..=6.
+macro_rules! blake3_after_round0_head {
+    ($g:ident) => {{
+        $g!(1, 6, 11, 12, 10, 11);
+        $g!(2, 7, 8, 13, 12, 13);
+        $g!(3, 4, 9, 14, 14, 15);
+        $g!(0, 4, 8, 12, 2, 6);
+        $g!(1, 5, 9, 13, 3, 10);
+        $g!(2, 6, 10, 14, 7, 0);
+        $g!(3, 7, 11, 15, 4, 13);
+        $g!(0, 5, 10, 15, 1, 11);
+        $g!(1, 6, 11, 12, 12, 5);
+        $g!(2, 7, 8, 13, 9, 14);
+        $g!(3, 4, 9, 14, 15, 8);
+        $g!(0, 4, 8, 12, 3, 4);
+        $g!(1, 5, 9, 13, 10, 12);
+        $g!(2, 6, 10, 14, 13, 2);
+        $g!(3, 7, 11, 15, 7, 14);
+        $g!(0, 5, 10, 15, 6, 5);
+        $g!(1, 6, 11, 12, 9, 0);
+        $g!(2, 7, 8, 13, 11, 15);
+        $g!(3, 4, 9, 14, 8, 1);
+        $g!(0, 4, 8, 12, 10, 7);
+        $g!(1, 5, 9, 13, 12, 9);
+        $g!(2, 6, 10, 14, 14, 3);
+        $g!(3, 7, 11, 15, 13, 15);
+        $g!(0, 5, 10, 15, 4, 0);
+        $g!(1, 6, 11, 12, 11, 2);
+        $g!(2, 7, 8, 13, 5, 8);
+        $g!(3, 4, 9, 14, 1, 6);
+        $g!(0, 4, 8, 12, 12, 13);
+        $g!(1, 5, 9, 13, 9, 11);
+        $g!(2, 6, 10, 14, 15, 10);
+        $g!(3, 7, 11, 15, 14, 8);
+        $g!(0, 5, 10, 15, 7, 2);
+        $g!(1, 6, 11, 12, 5, 3);
+        $g!(2, 7, 8, 13, 0, 1);
+        $g!(3, 4, 9, 14, 6, 4);
+        $g!(0, 4, 8, 12, 9, 14);
+        $g!(1, 5, 9, 13, 11, 5);
+        $g!(2, 6, 10, 14, 8, 12);
+        $g!(3, 7, 11, 15, 15, 1);
+        $g!(0, 5, 10, 15, 13, 3);
+        $g!(1, 6, 11, 12, 0, 10);
+        $g!(2, 7, 8, 13, 2, 6);
+        $g!(3, 4, 9, 14, 4, 7);
+        $g!(0, 4, 8, 12, 11, 15);
+        $g!(1, 5, 9, 13, 5, 0);
+        $g!(2, 6, 10, 14, 1, 9);
+        $g!(3, 7, 11, 15, 8, 6);
+        $g!(0, 5, 10, 15, 14, 10);
+        $g!(1, 6, 11, 12, 2, 12);
+        $g!(2, 7, 8, 13, 3, 4);
+        $g!(3, 4, 9, 14, 7, 13);
+    }};
+}
 
 /// One independent WOTS+C chain walk job for multi-signature batch verification.
 #[derive(Clone, Copy, Debug)]
@@ -178,7 +346,8 @@ pub fn absorb_cv(domain_tag: u64, data: &[u8]) -> [u32; 8] {
     cv
 }
 
-/// Single scalar WOTS+C 48-byte chain step: `H_chain(entity, slot, chain, step, val) -> 16 B`.
+/// Single scalar WOTS+C chain step (wire format v2):
+/// `keyed_hash(entity || slot || "WOTS+Cv2", 0^40 || chain || val || step)[..16]`.
 #[inline(always)]
 pub fn chain_step_scalar(
     entity: &[u32; 4],
@@ -188,36 +357,26 @@ pub fn chain_step_scalar(
     step: u32,
     val: &[u32; 4],
 ) -> [u32; 4] {
-    let m = [
-        entity[0], entity[1], entity[2], entity[3], slot_lo, slot_hi, chain, step, val[0], val[1],
-        val[2], val[3], 0, 0, 0, 0,
+    let key = [
+        entity[0], entity[1], entity[2], entity[3], slot_lo, slot_hi, CHAIN_KEY_TAG[0],
+        CHAIN_KEY_TAG[1],
     ];
-    let out = compress_cv_scalar(&BLAKE3_IV, &m, 0, 48, FLAG_CHAIN_STEP);
+    let m = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, chain, val[0], val[1], val[2], val[3], step,
+    ];
+    let out = compress_cv_scalar(&key, &m, 0, WOTS_BLOCK_LEN, FLAG_CHAIN_STEP);
     [out[0], out[1], out[2], out[3]]
 }
 
-/// Single scalar WOTS+C message-salt hash: `H_msg(msg_cv, salt) -> 16 B`.
+/// Single scalar WOTS+C message-salt hash (wire format v2):
+/// `keyed_hash(msg_cv, "WOTSmsg2" || 0^40 || salt)[..16]`.
 #[inline(always)]
 pub fn msg_salt_hash_scalar(msg_cv: &[u32; 8], salt_words: &[u32; 4]) -> [u32; 4] {
     let m = [
-        salt_words[0],
-        salt_words[1],
-        salt_words[2],
-        salt_words[3],
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
+        MSG_BLOCK_TAG[0], MSG_BLOCK_TAG[1], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, salt_words[0],
+        salt_words[1], salt_words[2], salt_words[3],
     ];
-    let out = compress_cv_scalar(msg_cv, &m, 0, 16, FLAG_MSG_SALT);
+    let out = compress_cv_scalar(msg_cv, &m, 0, WOTS_BLOCK_LEN, FLAG_MSG_SALT);
     [out[0], out[1], out[2], out[3]]
 }
 
@@ -268,7 +427,9 @@ pub fn walk_chains_pool_scalar(jobs: &mut [ChainJob]) {
 }
 
 /// Scalar deterministic salt grinding: finds the smallest `counter >= 0` such that
-/// `byte_sum(H_msg(msg_cv, [salt_base[0].wrapping_add(counter), salt_base[1], salt_base[2], salt_base[3]])) == target_sum`
+/// `byte_sum(H_msg(msg_cv, [salt_base[0], salt_base[1], salt_base[2], salt_base[3].wrapping_add(counter)])) == target_sum`
+/// (the counter lives in salt word 3 = block word `m[15]`, the last word round 0 consumes, so
+/// almost all of round 0 is loop-invariant during grinding)
 /// (and if `ZERO_LAST_BYTE`, also requires digest byte 15 `== 0x00`).
 pub fn grind_salt_scalar_impl<const ZERO_LAST_BYTE: bool>(
     msg_cv: &[u32; 8],
@@ -278,10 +439,10 @@ pub fn grind_salt_scalar_impl<const ZERO_LAST_BYTE: bool>(
     let mut c = 0u32;
     loop {
         let salt = [
-            salt_base[0].wrapping_add(c),
+            salt_base[0],
             salt_base[1],
             salt_base[2],
-            salt_base[3],
+            salt_base[3].wrapping_add(c),
         ];
         let digest = msg_salt_hash_scalar(msg_cv, &salt);
         if (!ZERO_LAST_BYTE || (digest[3] >> 24) == 0) && byte_sum_words4(&digest) == target_sum {
@@ -522,6 +683,56 @@ pub fn walk_chains_16(
     walk_chains_16_scalar(entity, slot_lo, slot_hi, start_steps, counts, vals);
 }
 
+/// Full per-chain position table for one 16-chain WOTS+C key, structure-of-arrays:
+/// `table[pos][word][chain]` is word `word` of chain `chain` at position `pos` (`0 = seed`,
+/// `255 = chain end`). 256 × 4 × 16 × 4 B = 64 KiB.
+pub type ChainTable = [[[u32; 16]; 4]; 256];
+
+/// Walk all 16 chains from their seeds (position 0) to position 255, recording every
+/// intermediate value into `table`. Bit-identical to 255 successive `walk_chains_16` steps.
+#[inline]
+pub fn walk_chains_16_record(
+    entity: &[u32; 4],
+    slot_lo: u32,
+    slot_hi: u32,
+    seeds: &[[u32; 4]; 16],
+    table: &mut ChainTable,
+) {
+    #[cfg(all(feature = "hardware-accel", target_arch = "x86_64"))]
+    if WotsX86Avx512::new().is_some() {
+        unsafe { avx512::walk_chains_16_record_avx512(entity, slot_lo, slot_hi, seeds, table) };
+        return;
+    }
+    walk_chains_16_record_generic(entity, slot_lo, slot_hi, seeds, table);
+}
+
+/// Portable recording walk: one dispatched `walk_chains_16` step per position.
+pub fn walk_chains_16_record_generic(
+    entity: &[u32; 4],
+    slot_lo: u32,
+    slot_hi: u32,
+    seeds: &[[u32; 4]; 16],
+    table: &mut ChainTable,
+) {
+    let mut vals = *seeds;
+    let ones = [1u32; 16];
+    let mut starts = [0u32; 16];
+    for pos in 0..256usize {
+        for c in 0..16 {
+            for w in 0..4 {
+                table[pos][w][c] = vals[c][w];
+            }
+        }
+        if pos == 255 {
+            break;
+        }
+        walk_chains_16(entity, slot_lo, slot_hi, &starts, &ones, &mut vals);
+        for st in starts.iter_mut() {
+            *st += 1;
+        }
+    }
+}
+
 /// Dispatched dynamic-refill chain pool walk (100% SIMD lane utilization for batch verify!).
 #[inline]
 pub fn walk_chains_pool(jobs: &mut [ChainJob]) {
@@ -597,152 +808,49 @@ pub fn grind_salt_compact(
 pub mod avx512 {
     use core::arch::x86_64::*;
 
-    use super::{BLAKE3_IV, ChainJob, FLAG_CHAIN_STEP, FLAG_MSG_SALT};
+    use super::{
+        BLAKE3_IV, CHAIN_KEY_TAG, ChainJob, FLAG_CHAIN_STEP, FLAG_MSG_SALT, MSG_BLOCK_TAG,
+        WOTS_BLOCK_LEN,
+    };
 
-    /// Specialized 7-round 16-way BLAKE3 compression for 48-byte chain steps (`m[12..16] == 0`),
-    /// returning the first 4 output words (`s[0..4] ^ s[8..12]`).
+    /// 16-way BLAKE3 compression of one block (`counter = 0`), returning output words 0..4.
+    /// Written over the full schedule; zero message words are constant-folded by LLVM.
     #[inline]
     #[target_feature(enable = "avx512f")]
-    unsafe fn compress16_chain_48(m: &[__m512i; 12]) -> [__m512i; 4] {
+    unsafe fn compress16(cv: &[__m512i; 8], m: &[__m512i; 16], flags: u32) -> [__m512i; 4] {
         let zero = _mm512_setzero_si512();
         let mut v = [
-            _mm512_set1_epi32(BLAKE3_IV[0] as i32),
-            _mm512_set1_epi32(BLAKE3_IV[1] as i32),
-            _mm512_set1_epi32(BLAKE3_IV[2] as i32),
-            _mm512_set1_epi32(BLAKE3_IV[3] as i32),
-            _mm512_set1_epi32(BLAKE3_IV[4] as i32),
-            _mm512_set1_epi32(BLAKE3_IV[5] as i32),
-            _mm512_set1_epi32(BLAKE3_IV[6] as i32),
-            _mm512_set1_epi32(BLAKE3_IV[7] as i32),
+            cv[0],
+            cv[1],
+            cv[2],
+            cv[3],
+            cv[4],
+            cv[5],
+            cv[6],
+            cv[7],
             _mm512_set1_epi32(BLAKE3_IV[0] as i32),
             _mm512_set1_epi32(BLAKE3_IV[1] as i32),
             _mm512_set1_epi32(BLAKE3_IV[2] as i32),
             _mm512_set1_epi32(BLAKE3_IV[3] as i32),
             zero,
             zero,
-            _mm512_set1_epi32(48),
-            _mm512_set1_epi32(FLAG_CHAIN_STEP as i32),
+            _mm512_set1_epi32(WOTS_BLOCK_LEN as i32),
+            _mm512_set1_epi32(flags as i32),
         ];
-
-        macro_rules! gxy {
-            ($a:expr, $b:expr, $c:expr, $d:expr, $mx:expr, $my:expr) => {{
-                v[$a] = _mm512_add_epi32(_mm512_add_epi32(v[$a], v[$b]), $mx);
-                v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 16);
-                v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 12);
-                v[$a] = _mm512_add_epi32(_mm512_add_epi32(v[$a], v[$b]), $my);
-                v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 8);
-                v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 7);
+        macro_rules! g {
+            ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
+                let (a, b, c, d) = ($a, $b, $c, $d);
+                v[a] = _mm512_add_epi32(_mm512_add_epi32(v[a], v[b]), m[$x]);
+                v[d] = _mm512_ror_epi32(_mm512_xor_si512(v[d], v[a]), 16);
+                v[c] = _mm512_add_epi32(v[c], v[d]);
+                v[b] = _mm512_ror_epi32(_mm512_xor_si512(v[b], v[c]), 12);
+                v[a] = _mm512_add_epi32(_mm512_add_epi32(v[a], v[b]), m[$y]);
+                v[d] = _mm512_ror_epi32(_mm512_xor_si512(v[d], v[a]), 8);
+                v[c] = _mm512_add_epi32(v[c], v[d]);
+                v[b] = _mm512_ror_epi32(_mm512_xor_si512(v[b], v[c]), 7);
             }};
         }
-        macro_rules! gx0 {
-            ($a:expr, $b:expr, $c:expr, $d:expr, $mx:expr) => {{
-                v[$a] = _mm512_add_epi32(_mm512_add_epi32(v[$a], v[$b]), $mx);
-                v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 16);
-                v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 12);
-                v[$a] = _mm512_add_epi32(v[$a], v[$b]);
-                v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 8);
-                v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 7);
-            }};
-        }
-        macro_rules! g0y {
-            ($a:expr, $b:expr, $c:expr, $d:expr, $my:expr) => {{
-                v[$a] = _mm512_add_epi32(v[$a], v[$b]);
-                v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 16);
-                v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 12);
-                v[$a] = _mm512_add_epi32(_mm512_add_epi32(v[$a], v[$b]), $my);
-                v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 8);
-                v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 7);
-            }};
-        }
-        macro_rules! g00 {
-            ($a:expr, $b:expr, $c:expr, $d:expr) => {{
-                v[$a] = _mm512_add_epi32(v[$a], v[$b]);
-                v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 16);
-                v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 12);
-                v[$a] = _mm512_add_epi32(v[$a], v[$b]);
-                v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 8);
-                v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 7);
-            }};
-        }
-
-        // Round 0: [0,1, 2,3, 4,5, 6,7, 8,9, 10,11, 12,13, 14,15]
-        gxy!(0, 4, 8, 12, m[0], m[1]);
-        gxy!(1, 5, 9, 13, m[2], m[3]);
-        gxy!(2, 6, 10, 14, m[4], m[5]);
-        gxy!(3, 7, 11, 15, m[6], m[7]);
-        gxy!(0, 5, 10, 15, m[8], m[9]);
-        gxy!(1, 6, 11, 12, m[10], m[11]);
-        g00!(2, 7, 8, 13);
-        g00!(3, 4, 9, 14);
-
-        // Round 1: [2,6, 3,10, 7,0, 4,13, 1,11, 12,5, 9,14, 15,8]
-        gxy!(0, 4, 8, 12, m[2], m[6]);
-        gxy!(1, 5, 9, 13, m[3], m[10]);
-        gxy!(2, 6, 10, 14, m[7], m[0]);
-        gx0!(3, 7, 11, 15, m[4]);
-        gxy!(0, 5, 10, 15, m[1], m[11]);
-        g0y!(1, 6, 11, 12, m[5]);
-        gx0!(2, 7, 8, 13, m[9]);
-        g0y!(3, 4, 9, 14, m[8]);
-
-        // Round 2: [3,4, 10,12, 13,2, 7,14, 6,5, 9,0, 11,15, 8,1]
-        gxy!(0, 4, 8, 12, m[3], m[4]);
-        gx0!(1, 5, 9, 13, m[10]);
-        g0y!(2, 6, 10, 14, m[2]);
-        gx0!(3, 7, 11, 15, m[7]);
-        gxy!(0, 5, 10, 15, m[6], m[5]);
-        gxy!(1, 6, 11, 12, m[9], m[0]);
-        gx0!(2, 7, 8, 13, m[11]);
-        gxy!(3, 4, 9, 14, m[8], m[1]);
-
-        // Round 3: [10,7, 12,9, 14,3, 13,15, 4,0, 11,2, 5,8, 1,6]
-        gxy!(0, 4, 8, 12, m[10], m[7]);
-        g0y!(1, 5, 9, 13, m[9]);
-        g0y!(2, 6, 10, 14, m[3]);
-        g00!(3, 7, 11, 15);
-        gxy!(0, 5, 10, 15, m[4], m[0]);
-        gxy!(1, 6, 11, 12, m[11], m[2]);
-        gxy!(2, 7, 8, 13, m[5], m[8]);
-        gxy!(3, 4, 9, 14, m[1], m[6]);
-
-        // Round 4: [12,13, 9,11, 15,10, 14,8, 7,2, 5,3, 0,1, 6,4]
-        g00!(0, 4, 8, 12);
-        gxy!(1, 5, 9, 13, m[9], m[11]);
-        g0y!(2, 6, 10, 14, m[10]);
-        g0y!(3, 7, 11, 15, m[8]);
-        gxy!(0, 5, 10, 15, m[7], m[2]);
-        gxy!(1, 6, 11, 12, m[5], m[3]);
-        gxy!(2, 7, 8, 13, m[0], m[1]);
-        gxy!(3, 4, 9, 14, m[6], m[4]);
-
-        // Round 5: [9,14, 11,5, 8,12, 15,1, 13,3, 0,10, 2,6, 4,7]
-        gx0!(0, 4, 8, 12, m[9]);
-        gxy!(1, 5, 9, 13, m[11], m[5]);
-        gx0!(2, 6, 10, 14, m[8]);
-        g0y!(3, 7, 11, 15, m[1]);
-        g0y!(0, 5, 10, 15, m[3]);
-        gxy!(1, 6, 11, 12, m[0], m[10]);
-        gxy!(2, 7, 8, 13, m[2], m[6]);
-        gxy!(3, 4, 9, 14, m[4], m[7]);
-
-        // Round 6: [11,15, 5,0, 1,9, 8,6, 14,10, 2,12, 3,4, 7,13]
-        gx0!(0, 4, 8, 12, m[11]);
-        gxy!(1, 5, 9, 13, m[5], m[0]);
-        gxy!(2, 6, 10, 14, m[1], m[9]);
-        gxy!(3, 7, 11, 15, m[8], m[6]);
-        g0y!(0, 5, 10, 15, m[10]);
-        gx0!(1, 6, 11, 12, m[2]);
-        gxy!(2, 7, 8, 13, m[3], m[4]);
-        gx0!(3, 4, 9, 14, m[7]);
-
+        blake3_rounds_unrolled!(g);
         [
             _mm512_xor_si512(v[0], v[8]),
             _mm512_xor_si512(v[1], v[9]),
@@ -751,8 +859,81 @@ pub mod avx512 {
         ]
     }
 
-    /// Walk all 16 chains of ONE WOTS+C keypair/signature in ZMM registers with ZERO transposes
-    /// between steps! Masked merge handles heterogeneous step counts across the 16 chains.
+    /// Round-0 G0..=G4 of a v2 chain step: depends only on the per-lane key (`m[0..6]`), so it
+    /// is computed once per walk (or per pool refill) instead of once per step.
+    /// Register layout: `m[0..4]` entity, `m[4..6]` slot, `m[6]` chain, `m[7]` step, `m[8..12]` val.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn chain_prefix16(m: &[__m512i; 12]) -> [__m512i; 16] {
+        let zero = _mm512_setzero_si512();
+        let mut v = [
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            m[4],
+            m[5],
+            _mm512_set1_epi32(CHAIN_KEY_TAG[0] as i32),
+            _mm512_set1_epi32(CHAIN_KEY_TAG[1] as i32),
+            _mm512_set1_epi32(BLAKE3_IV[0] as i32),
+            _mm512_set1_epi32(BLAKE3_IV[1] as i32),
+            _mm512_set1_epi32(BLAKE3_IV[2] as i32),
+            _mm512_set1_epi32(BLAKE3_IV[3] as i32),
+            zero,
+            zero,
+            _mm512_set1_epi32(WOTS_BLOCK_LEN as i32),
+            _mm512_set1_epi32(FLAG_CHAIN_STEP as i32),
+        ];
+        let blk = [zero; 16];
+        macro_rules! g {
+            ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
+                let (a, b, c, d) = ($a, $b, $c, $d);
+                v[a] = _mm512_add_epi32(_mm512_add_epi32(v[a], v[b]), blk[$x]);
+                v[d] = _mm512_ror_epi32(_mm512_xor_si512(v[d], v[a]), 16);
+                v[c] = _mm512_add_epi32(v[c], v[d]);
+                v[b] = _mm512_ror_epi32(_mm512_xor_si512(v[b], v[c]), 12);
+                v[a] = _mm512_add_epi32(_mm512_add_epi32(v[a], v[b]), blk[$y]);
+                v[d] = _mm512_ror_epi32(_mm512_xor_si512(v[d], v[a]), 8);
+                v[c] = _mm512_add_epi32(v[c], v[d]);
+                v[b] = _mm512_ror_epi32(_mm512_xor_si512(v[b], v[c]), 7);
+            }};
+        }
+        blake3_round0_head!(g);
+        v
+    }
+
+    /// Finish a v2 chain step from a [`chain_prefix16`] state (round-0 G5.. and rounds 1..6).
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn chain_finish16(pre: &[__m512i; 16], m: &[__m512i; 12]) -> [__m512i; 4] {
+        let zero = _mm512_setzero_si512();
+        let mut v = *pre;
+        let blk = [
+            zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m[6], m[8], m[9], m[10],
+            m[11], m[7],
+        ];
+        macro_rules! g {
+            ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
+                let (a, b, c, d) = ($a, $b, $c, $d);
+                v[a] = _mm512_add_epi32(_mm512_add_epi32(v[a], v[b]), blk[$x]);
+                v[d] = _mm512_ror_epi32(_mm512_xor_si512(v[d], v[a]), 16);
+                v[c] = _mm512_add_epi32(v[c], v[d]);
+                v[b] = _mm512_ror_epi32(_mm512_xor_si512(v[b], v[c]), 12);
+                v[a] = _mm512_add_epi32(_mm512_add_epi32(v[a], v[b]), blk[$y]);
+                v[d] = _mm512_ror_epi32(_mm512_xor_si512(v[d], v[a]), 8);
+                v[c] = _mm512_add_epi32(v[c], v[d]);
+                v[b] = _mm512_ror_epi32(_mm512_xor_si512(v[b], v[c]), 7);
+            }};
+        }
+        blake3_after_round0_head!(g);
+        [
+            _mm512_xor_si512(v[0], v[8]),
+            _mm512_xor_si512(v[1], v[9]),
+            _mm512_xor_si512(v[2], v[10]),
+            _mm512_xor_si512(v[3], v[11]),
+        ]
+    }
+
     #[inline]
     #[target_feature(enable = "avx512f")]
     pub unsafe fn walk_chains_16_avx512(
@@ -794,12 +975,13 @@ pub mod avx512 {
         let one = _mm512_set1_epi32(1);
         let mut rem = _mm512_loadu_si512(counts.as_ptr() as *const _);
 
+        let pre = chain_prefix16(&m);
         loop {
             let active = _mm512_cmpgt_epi32_mask(rem, zero);
             if active == 0 {
                 break;
             }
-            let out = compress16_chain_48(&m);
+            let out = chain_finish16(&pre, &m);
             m[8] = _mm512_mask_mov_epi32(m[8], active, out[0]);
             m[9] = _mm512_mask_mov_epi32(m[9], active, out[1]);
             m[10] = _mm512_mask_mov_epi32(m[10], active, out[2]);
@@ -814,6 +996,55 @@ pub mod avx512 {
         _mm512_storeu_si512(v3.as_mut_ptr() as *mut _, m[11]);
         for i in 0..16 {
             vals[i] = [v0[i], v1[i], v2[i], v3[i]];
+        }
+    }
+
+    /// Recording variant of `walk_chains_16_avx512`: all 16 lanes walk 255 steps in lockstep
+    /// from position 0, storing the 4 value registers into `table[pos]` before every step
+    /// (and the chain ends into `table[255]`). No masking: every lane is always active.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn walk_chains_16_record_avx512(
+        entity: &[u32; 4],
+        slot_lo: u32,
+        slot_hi: u32,
+        seeds: &[[u32; 4]; 16],
+        table: &mut super::ChainTable,
+    ) {
+        for c in 0..16 {
+            for w in 0..4 {
+                table[0][w][c] = seeds[c][w];
+            }
+        }
+        let chains_arr: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let mut m = [
+            _mm512_set1_epi32(entity[0] as i32),
+            _mm512_set1_epi32(entity[1] as i32),
+            _mm512_set1_epi32(entity[2] as i32),
+            _mm512_set1_epi32(entity[3] as i32),
+            _mm512_set1_epi32(slot_lo as i32),
+            _mm512_set1_epi32(slot_hi as i32),
+            _mm512_loadu_si512(chains_arr.as_ptr() as *const _),
+            _mm512_setzero_si512(),
+            _mm512_loadu_si512(table[0][0].as_ptr() as *const _),
+            _mm512_loadu_si512(table[0][1].as_ptr() as *const _),
+            _mm512_loadu_si512(table[0][2].as_ptr() as *const _),
+            _mm512_loadu_si512(table[0][3].as_ptr() as *const _),
+        ];
+        let one = _mm512_set1_epi32(1);
+        let pre = chain_prefix16(&m);
+        for pos in 1..256usize {
+            let out = chain_finish16(&pre, &m);
+            m[8] = out[0];
+            m[9] = out[1];
+            m[10] = out[2];
+            m[11] = out[3];
+            m[7] = _mm512_add_epi32(m[7], one);
+            let row = &mut table[pos];
+            _mm512_storeu_si512(row[0].as_mut_ptr() as *mut _, out[0]);
+            _mm512_storeu_si512(row[1].as_mut_ptr() as *mut _, out[1]);
+            _mm512_storeu_si512(row[2].as_mut_ptr() as *mut _, out[2]);
+            _mm512_storeu_si512(row[3].as_mut_ptr() as *mut _, out[3]);
         }
     }
 
@@ -907,8 +1138,10 @@ pub mod avx512 {
                 tmp &= tmp - 1;
             }
 
+            // Lane keys only change on refill, so the round-0 prefix is per outer iteration.
+            let pre = chain_prefix16(&m);
             for _ in 0..min_steps {
-                let out = compress16_chain_48(&m);
+                let out = chain_finish16(&pre, &m);
                 m[8] = _mm512_mask_mov_epi32(m[8], active, out[0]);
                 m[9] = _mm512_mask_mov_epi32(m[9], active, out[1]);
                 m[10] = _mm512_mask_mov_epi32(m[10], active, out[2]);
@@ -960,7 +1193,7 @@ pub mod avx512 {
         }
     }
 
-    /// 16-way AVX-512F deterministic WOTS+C salt grinding (`m[4..16] == 0`, pure ZMM SWAR byte sum).
+    /// 16-way AVX-512F deterministic WOTS+C v2 salt grinding (counter in `m[15]`, ZMM SWAR byte sum).
     #[inline]
     #[target_feature(enable = "avx512f")]
     pub unsafe fn grind_salt_avx512<const ZERO_LAST_BYTE: bool>(
@@ -970,15 +1203,17 @@ pub mod avx512 {
     ) -> ([u32; 4], [u32; 4]) {
         let zero = _mm512_setzero_si512();
         let lane_off: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let mut m0 = _mm512_add_epi32(
-            _mm512_set1_epi32(salt_base[0] as i32),
+        // Counter lives in salt word 3 = block word m[15].
+        let mut ctr = _mm512_add_epi32(
+            _mm512_set1_epi32(salt_base[3] as i32),
             _mm512_loadu_si512(lane_off.as_ptr() as *const _),
         );
         let step16 = _mm512_set1_epi32(16);
-        let m1 = _mm512_set1_epi32(salt_base[1] as i32);
-        let m2 = _mm512_set1_epi32(salt_base[2] as i32);
-        let m3 = _mm512_set1_epi32(salt_base[3] as i32);
-
+        let s0 = _mm512_set1_epi32(salt_base[0] as i32);
+        let s1 = _mm512_set1_epi32(salt_base[1] as i32);
+        let s2 = _mm512_set1_epi32(salt_base[2] as i32);
+        let tag0 = _mm512_set1_epi32(MSG_BLOCK_TAG[0] as i32);
+        let tag1 = _mm512_set1_epi32(MSG_BLOCK_TAG[1] as i32);
         let cv = [
             _mm512_set1_epi32(msg_cv[0] as i32),
             _mm512_set1_epi32(msg_cv[1] as i32),
@@ -989,147 +1224,17 @@ pub mod avx512 {
             _mm512_set1_epi32(msg_cv[6] as i32),
             _mm512_set1_epi32(msg_cv[7] as i32),
         ];
-        let iv0 = _mm512_set1_epi32(BLAKE3_IV[0] as i32);
-        let iv1 = _mm512_set1_epi32(BLAKE3_IV[1] as i32);
-        let iv2 = _mm512_set1_epi32(BLAKE3_IV[2] as i32);
-        let iv3 = _mm512_set1_epi32(BLAKE3_IV[3] as i32);
-        let blen = _mm512_set1_epi32(16);
-        let flv = _mm512_set1_epi32(FLAG_MSG_SALT as i32);
         let mask_ff = _mm512_set1_epi32(0x00ff_00ff);
         let mask_ffff = _mm512_set1_epi32(0x0000_ffff);
         let target_vec = _mm512_set1_epi32(target_sum as i32);
 
         let mut base_c = 0u32;
         loop {
-            let mut v = [
-                cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], iv0, iv1, iv2, iv3, zero,
-                zero, blen, flv,
+            let block = [
+                tag0, tag1, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, s0, s1, s2,
+                ctr,
             ];
-
-            macro_rules! gxy {
-                ($a:expr, $b:expr, $c:expr, $d:expr, $mx:expr, $my:expr) => {{
-                    v[$a] = _mm512_add_epi32(_mm512_add_epi32(v[$a], v[$b]), $mx);
-                    v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 16);
-                    v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                    v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 12);
-                    v[$a] = _mm512_add_epi32(_mm512_add_epi32(v[$a], v[$b]), $my);
-                    v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 8);
-                    v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                    v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 7);
-                }};
-            }
-            macro_rules! gx0 {
-                ($a:expr, $b:expr, $c:expr, $d:expr, $mx:expr) => {{
-                    v[$a] = _mm512_add_epi32(_mm512_add_epi32(v[$a], v[$b]), $mx);
-                    v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 16);
-                    v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                    v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 12);
-                    v[$a] = _mm512_add_epi32(v[$a], v[$b]);
-                    v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 8);
-                    v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                    v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 7);
-                }};
-            }
-            macro_rules! g0y {
-                ($a:expr, $b:expr, $c:expr, $d:expr, $my:expr) => {{
-                    v[$a] = _mm512_add_epi32(v[$a], v[$b]);
-                    v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 16);
-                    v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                    v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 12);
-                    v[$a] = _mm512_add_epi32(_mm512_add_epi32(v[$a], v[$b]), $my);
-                    v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 8);
-                    v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                    v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 7);
-                }};
-            }
-            macro_rules! g00 {
-                ($a:expr, $b:expr, $c:expr, $d:expr) => {{
-                    v[$a] = _mm512_add_epi32(v[$a], v[$b]);
-                    v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 16);
-                    v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                    v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 12);
-                    v[$a] = _mm512_add_epi32(v[$a], v[$b]);
-                    v[$d] = _mm512_ror_epi32(_mm512_xor_si512(v[$d], v[$a]), 8);
-                    v[$c] = _mm512_add_epi32(v[$c], v[$d]);
-                    v[$b] = _mm512_ror_epi32(_mm512_xor_si512(v[$b], v[$c]), 7);
-                }};
-            }
-
-            // Sparse 7 rounds (`m[4..16] == 0`)
-            // Round 0: [0,1, 2,3, ...]
-            gxy!(0, 4, 8, 12, m0, m1);
-            gxy!(1, 5, 9, 13, m2, m3);
-            g00!(2, 6, 10, 14);
-            g00!(3, 7, 11, 15);
-            g00!(0, 5, 10, 15);
-            g00!(1, 6, 11, 12);
-            g00!(2, 7, 8, 13);
-            g00!(3, 4, 9, 14);
-
-            // Round 1: [2,6, 3,10, 7,0, 4,13, 1,11, 12,5, 9,14, 15,8]
-            gx0!(0, 4, 8, 12, m2);
-            gx0!(1, 5, 9, 13, m3);
-            g0y!(2, 6, 10, 14, m0);
-            g00!(3, 7, 11, 15);
-            gx0!(0, 5, 10, 15, m1);
-            g00!(1, 6, 11, 12);
-            g00!(2, 7, 8, 13);
-            g00!(3, 4, 9, 14);
-
-            // Round 2: [3,4, 10,12, 13,2, 7,14, 6,5, 9,0, 11,15, 8,1]
-            gx0!(0, 4, 8, 12, m3);
-            g00!(1, 5, 9, 13);
-            g0y!(2, 6, 10, 14, m2);
-            g00!(3, 7, 11, 15);
-            g00!(0, 5, 10, 15);
-            g0y!(1, 6, 11, 12, m0);
-            g00!(2, 7, 8, 13);
-            g0y!(3, 4, 9, 14, m1);
-
-            // Round 3: [10,7, 12,9, 14,3, 13,15, 4,0, 11,2, 5,8, 1,6]
-            g00!(0, 4, 8, 12);
-            g00!(1, 5, 9, 13);
-            g0y!(2, 6, 10, 14, m3);
-            g00!(3, 7, 11, 15);
-            g0y!(0, 5, 10, 15, m0);
-            g0y!(1, 6, 11, 12, m2);
-            g00!(2, 7, 8, 13);
-            gx0!(3, 4, 9, 14, m1);
-
-            // Round 4: [12,13, 9,11, 15,10, 14,8, 7,2, 5,3, 0,1, 6,4]
-            g00!(0, 4, 8, 12);
-            g00!(1, 5, 9, 13);
-            g00!(2, 6, 10, 14);
-            g00!(3, 7, 11, 15);
-            g0y!(0, 5, 10, 15, m2);
-            g0y!(1, 6, 11, 12, m3);
-            gxy!(2, 7, 8, 13, m0, m1);
-            g00!(3, 4, 9, 14);
-
-            // Round 5: [9,14, 11,5, 8,12, 15,1, 13,3, 0,10, 2,6, 4,7]
-            g00!(0, 4, 8, 12);
-            g00!(1, 5, 9, 13);
-            g00!(2, 6, 10, 14);
-            g0y!(3, 7, 11, 15, m1);
-            g0y!(0, 5, 10, 15, m3);
-            gx0!(1, 6, 11, 12, m0);
-            gx0!(2, 7, 8, 13, m2);
-            g00!(3, 4, 9, 14);
-
-            // Round 6: [11,15, 5,0, 1,9, 8,6, 14,10, 2,12, 3,4, 7,13]
-            g00!(0, 4, 8, 12);
-            g0y!(1, 5, 9, 13, m0);
-            gx0!(2, 6, 10, 14, m1);
-            g00!(3, 7, 11, 15);
-            g00!(0, 5, 10, 15);
-            gx0!(1, 6, 11, 12, m2);
-            gx0!(2, 7, 8, 13, m3);
-            g00!(3, 4, 9, 14);
-
-            let o0 = _mm512_xor_si512(v[0], v[8]);
-            let o1 = _mm512_xor_si512(v[1], v[9]);
-            let o2 = _mm512_xor_si512(v[2], v[10]);
-            let o3 = _mm512_xor_si512(v[3], v[11]);
+            let [o0, o1, o2, o3] = compress16(&cv, &block, FLAG_MSG_SALT);
 
             let even = _mm512_add_epi32(
                 _mm512_add_epi32(_mm512_and_si512(o0, mask_ff), _mm512_and_si512(o1, mask_ff)),
@@ -1146,7 +1251,8 @@ pub mod avx512 {
                 ),
             );
             let s16 = _mm512_add_epi32(even, odd);
-            let total = _mm512_add_epi32(_mm512_and_si512(s16, mask_ffff), _mm512_srli_epi32(s16, 16));
+            let total =
+                _mm512_add_epi32(_mm512_and_si512(s16, mask_ffff), _mm512_srli_epi32(s16, 16));
 
             let mut hit = _mm512_cmpeq_epi32_mask(total, target_vec);
             if ZERO_LAST_BYTE {
@@ -1155,24 +1261,21 @@ pub mod avx512 {
             }
             if hit != 0 {
                 let lane = hit.trailing_zeros() as usize;
-                let mut a0 = [0u32; 16];
-                let mut a1 = [0u32; 16];
-                let mut a2 = [0u32; 16];
-                let mut a3 = [0u32; 16];
-                _mm512_storeu_si512(a0.as_mut_ptr() as *mut _, o0);
-                _mm512_storeu_si512(a1.as_mut_ptr() as *mut _, o1);
-                _mm512_storeu_si512(a2.as_mut_ptr() as *mut _, o2);
-                _mm512_storeu_si512(a3.as_mut_ptr() as *mut _, o3);
+                let mut a = [[0u32; 16]; 4];
+                _mm512_storeu_si512(a[0].as_mut_ptr() as *mut _, o0);
+                _mm512_storeu_si512(a[1].as_mut_ptr() as *mut _, o1);
+                _mm512_storeu_si512(a[2].as_mut_ptr() as *mut _, o2);
+                _mm512_storeu_si512(a[3].as_mut_ptr() as *mut _, o3);
                 let salt = [
-                    salt_base[0].wrapping_add(base_c.wrapping_add(lane as u32)),
+                    salt_base[0],
                     salt_base[1],
                     salt_base[2],
-                    salt_base[3],
+                    salt_base[3].wrapping_add(base_c.wrapping_add(lane as u32)),
                 ];
-                return (salt, [a0[lane], a1[lane], a2[lane], a3[lane]]);
+                return (salt, [a[0][lane], a[1][lane], a[2][lane], a[3][lane]]);
             }
 
-            m0 = _mm512_add_epi32(m0, step16);
+            ctr = _mm512_add_epi32(ctr, step16);
             base_c = base_c.wrapping_add(16);
         }
     }
@@ -1185,11 +1288,15 @@ pub mod avx512 {
 pub mod avx2 {
     use core::arch::x86_64::*;
 
-    use super::{BLAKE3_IV, ChainJob, FLAG_CHAIN_STEP, FLAG_MSG_SALT, MSG_SCHEDULE};
+    use super::{
+        BLAKE3_IV, CHAIN_KEY_TAG, ChainJob, FLAG_CHAIN_STEP, FLAG_MSG_SALT, MSG_BLOCK_TAG,
+        WOTS_BLOCK_LEN,
+    };
 
+    /// 8-way WOTS+C v2 chain step from the walker's register layout (keyed 64-byte block).
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn compress8_chain_48(m: &[__m256i; 12]) -> [__m256i; 4] {
+    unsafe fn compress8_chain_step(m: &[__m256i; 12]) -> [__m256i; 4] {
         let zero = _mm256_setzero_si256();
         let shuf16 = _mm256_set_epi8(
             13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
@@ -1199,26 +1306,27 @@ pub mod avx2 {
             12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
             12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
         );
+        // v2 keyed chain step: key = entity || slot || tag, block = 0^40 || chain || val || step
         let m16 = [
-            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], zero, zero,
-            zero, zero,
+            zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m[6], m[8], m[9], m[10],
+            m[11], m[7],
         ];
         let mut v = [
-            _mm256_set1_epi32(BLAKE3_IV[0] as i32),
-            _mm256_set1_epi32(BLAKE3_IV[1] as i32),
-            _mm256_set1_epi32(BLAKE3_IV[2] as i32),
-            _mm256_set1_epi32(BLAKE3_IV[3] as i32),
-            _mm256_set1_epi32(BLAKE3_IV[4] as i32),
-            _mm256_set1_epi32(BLAKE3_IV[5] as i32),
-            _mm256_set1_epi32(BLAKE3_IV[6] as i32),
-            _mm256_set1_epi32(BLAKE3_IV[7] as i32),
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            m[4],
+            m[5],
+            _mm256_set1_epi32(CHAIN_KEY_TAG[0] as i32),
+            _mm256_set1_epi32(CHAIN_KEY_TAG[1] as i32),
             _mm256_set1_epi32(BLAKE3_IV[0] as i32),
             _mm256_set1_epi32(BLAKE3_IV[1] as i32),
             _mm256_set1_epi32(BLAKE3_IV[2] as i32),
             _mm256_set1_epi32(BLAKE3_IV[3] as i32),
             zero,
             zero,
-            _mm256_set1_epi32(48),
+            _mm256_set1_epi32(WOTS_BLOCK_LEN as i32),
             _mm256_set1_epi32(FLAG_CHAIN_STEP as i32),
         ];
 
@@ -1238,16 +1346,7 @@ pub mod avx2 {
             }};
         }
 
-        for s in &MSG_SCHEDULE {
-            g8!(0, 4, 8, 12, s[0], s[1]);
-            g8!(1, 5, 9, 13, s[2], s[3]);
-            g8!(2, 6, 10, 14, s[4], s[5]);
-            g8!(3, 7, 11, 15, s[6], s[7]);
-            g8!(0, 5, 10, 15, s[8], s[9]);
-            g8!(1, 6, 11, 12, s[10], s[11]);
-            g8!(2, 7, 8, 13, s[12], s[13]);
-            g8!(3, 4, 9, 14, s[14], s[15]);
-        }
+        blake3_rounds_unrolled!(g8);
 
         [
             _mm256_xor_si256(v[0], v[8]),
@@ -1310,7 +1409,7 @@ pub mod avx2 {
                 if _mm256_testz_si256(mask_vec, mask_vec) != 0 {
                     break;
                 }
-                let out = compress8_chain_48(&m);
+                let out = compress8_chain_step(&m);
                 m[8] = _mm256_blendv_epi8(m[8], out[0], mask_vec);
                 m[9] = _mm256_blendv_epi8(m[9], out[1], mask_vec);
                 m[10] = _mm256_blendv_epi8(m[10], out[2], mask_vec);
@@ -1413,7 +1512,7 @@ pub mod avx2 {
             }
 
             for _ in 0..min_steps {
-                let out = compress8_chain_48(&m);
+                let out = compress8_chain_step(&m);
                 m[8] = _mm256_blendv_epi8(m[8], out[0], active_vec);
                 m[9] = _mm256_blendv_epi8(m[9], out[1], active_vec);
                 m[10] = _mm256_blendv_epi8(m[10], out[2], active_vec);
@@ -1474,13 +1573,15 @@ pub mod avx2 {
         let zero = _mm256_setzero_si256();
         let lane_off: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
         let mut m0 = _mm256_add_epi32(
-            _mm256_set1_epi32(salt_base[0] as i32),
+            _mm256_set1_epi32(salt_base[3] as i32),
             _mm256_loadu_si256(lane_off.as_ptr() as *const __m256i),
         );
         let step8 = _mm256_set1_epi32(8);
-        let m1 = _mm256_set1_epi32(salt_base[1] as i32);
-        let m2 = _mm256_set1_epi32(salt_base[2] as i32);
-        let m3 = _mm256_set1_epi32(salt_base[3] as i32);
+        let m1 = _mm256_set1_epi32(salt_base[0] as i32);
+        let m2 = _mm256_set1_epi32(salt_base[1] as i32);
+        let m3 = _mm256_set1_epi32(salt_base[2] as i32);
+        let tag0 = _mm256_set1_epi32(MSG_BLOCK_TAG[0] as i32);
+        let tag1 = _mm256_set1_epi32(MSG_BLOCK_TAG[1] as i32);
         let shuf16 = _mm256_set_epi8(
             13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
             13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
@@ -1495,9 +1596,10 @@ pub mod avx2 {
 
         let mut base_c = 0u32;
         loop {
+            // v2: block = "WOTSmsg2" || 0^40 || salt0 || salt1 || salt2 || (salt3 + ctr)
             let m16 = [
-                m0, m1, m2, m3, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero,
-                zero,
+                tag0, tag1, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m1, m2, m3,
+                m0,
             ];
             let mut v = [
                 _mm256_set1_epi32(msg_cv[0] as i32),
@@ -1514,7 +1616,7 @@ pub mod avx2 {
                 _mm256_set1_epi32(BLAKE3_IV[3] as i32),
                 zero,
                 zero,
-                _mm256_set1_epi32(16),
+                _mm256_set1_epi32(WOTS_BLOCK_LEN as i32),
                 _mm256_set1_epi32(FLAG_MSG_SALT as i32),
             ];
 
@@ -1534,16 +1636,7 @@ pub mod avx2 {
                 }};
             }
 
-            for s in &MSG_SCHEDULE {
-                g8!(0, 4, 8, 12, s[0], s[1]);
-                g8!(1, 5, 9, 13, s[2], s[3]);
-                g8!(2, 6, 10, 14, s[4], s[5]);
-                g8!(3, 7, 11, 15, s[6], s[7]);
-                g8!(0, 5, 10, 15, s[8], s[9]);
-                g8!(1, 6, 11, 12, s[10], s[11]);
-                g8!(2, 7, 8, 13, s[12], s[13]);
-                g8!(3, 4, 9, 14, s[14], s[15]);
-            }
+            blake3_rounds_unrolled!(g8);
 
             let o0 = _mm256_xor_si256(v[0], v[8]);
             let o1 = _mm256_xor_si256(v[1], v[9]);
@@ -1583,10 +1676,10 @@ pub mod avx2 {
                 _mm256_storeu_si256(a2.as_mut_ptr() as *mut __m256i, o2);
                 _mm256_storeu_si256(a3.as_mut_ptr() as *mut __m256i, o3);
                 let salt = [
-                    salt_base[0].wrapping_add(base_c.wrapping_add(lane as u32)),
+                    salt_base[0],
                     salt_base[1],
                     salt_base[2],
-                    salt_base[3],
+                    salt_base[3].wrapping_add(base_c.wrapping_add(lane as u32)),
                 ];
                 return (salt, [a0[lane], a1[lane], a2[lane], a3[lane]]);
             }
@@ -1604,34 +1697,39 @@ pub mod avx2 {
 pub mod neon {
     use core::arch::aarch64::*;
 
-    use super::{BLAKE3_IV, ChainJob, FLAG_CHAIN_STEP, FLAG_MSG_SALT, MSG_SCHEDULE};
+    use super::{
+        BLAKE3_IV, CHAIN_KEY_TAG, ChainJob, FLAG_CHAIN_STEP, FLAG_MSG_SALT, MSG_BLOCK_TAG,
+        WOTS_BLOCK_LEN,
+    };
 
     const ROT8_TABLE: [u8; 16] = [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12];
 
+    /// 4-way WOTS+C v2 chain step from the walker's register layout (keyed 64-byte block).
     #[inline]
     #[target_feature(enable = "neon")]
-    unsafe fn compress4_chain_48(m: &[uint32x4_t; 12], tbl: uint8x16_t) -> [uint32x4_t; 4] {
+    unsafe fn compress4_chain_step(m: &[uint32x4_t; 12], tbl: uint8x16_t) -> [uint32x4_t; 4] {
         let zero = vdupq_n_u32(0);
+        // v2 keyed chain step: key = entity || slot || tag, block = 0^40 || chain || val || step
         let m16 = [
-            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], zero, zero,
-            zero, zero,
+            zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m[6], m[8], m[9], m[10],
+            m[11], m[7],
         ];
         let mut v = [
-            vdupq_n_u32(BLAKE3_IV[0]),
-            vdupq_n_u32(BLAKE3_IV[1]),
-            vdupq_n_u32(BLAKE3_IV[2]),
-            vdupq_n_u32(BLAKE3_IV[3]),
-            vdupq_n_u32(BLAKE3_IV[4]),
-            vdupq_n_u32(BLAKE3_IV[5]),
-            vdupq_n_u32(BLAKE3_IV[6]),
-            vdupq_n_u32(BLAKE3_IV[7]),
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            m[4],
+            m[5],
+            vdupq_n_u32(CHAIN_KEY_TAG[0]),
+            vdupq_n_u32(CHAIN_KEY_TAG[1]),
             vdupq_n_u32(BLAKE3_IV[0]),
             vdupq_n_u32(BLAKE3_IV[1]),
             vdupq_n_u32(BLAKE3_IV[2]),
             vdupq_n_u32(BLAKE3_IV[3]),
             zero,
             zero,
-            vdupq_n_u32(48),
+            vdupq_n_u32(WOTS_BLOCK_LEN),
             vdupq_n_u32(FLAG_CHAIN_STEP),
         ];
 
@@ -1656,16 +1754,7 @@ pub mod neon {
             }};
         }
 
-        for s in &MSG_SCHEDULE {
-            g4!(0, 4, 8, 12, s[0], s[1]);
-            g4!(1, 5, 9, 13, s[2], s[3]);
-            g4!(2, 6, 10, 14, s[4], s[5]);
-            g4!(3, 7, 11, 15, s[6], s[7]);
-            g4!(0, 5, 10, 15, s[8], s[9]);
-            g4!(1, 6, 11, 12, s[10], s[11]);
-            g4!(2, 7, 8, 13, s[12], s[13]);
-            g4!(3, 4, 9, 14, s[14], s[15]);
-        }
+        blake3_rounds_unrolled!(g4);
 
         [
             veorq_u32(v[0], v[8]),
@@ -1729,7 +1818,7 @@ pub mod neon {
                 if vmaxvq_u32(mask) == 0 {
                     break;
                 }
-                let out = compress4_chain_48(&m, tbl);
+                let out = compress4_chain_step(&m, tbl);
                 m[8] = vbslq_u32(mask, out[0], m[8]);
                 m[9] = vbslq_u32(mask, out[1], m[9]);
                 m[10] = vbslq_u32(mask, out[2], m[10]);
@@ -1829,7 +1918,7 @@ pub mod neon {
                 }
             }
             for _ in 0..min_steps {
-                let out = compress4_chain_48(&m, tbl);
+                let out = compress4_chain_step(&m, tbl);
                 m[8] = vbslq_u32(active, out[0], m[8]);
                 m[9] = vbslq_u32(active, out[1], m[9]);
                 m[10] = vbslq_u32(active, out[2], m[10]);
@@ -1891,19 +1980,22 @@ pub mod neon {
         let tbl = vld1q_u8(ROT8_TABLE.as_ptr());
         let zero = vdupq_n_u32(0);
         let lane_off: [u32; 4] = [0, 1, 2, 3];
-        let mut m0 = vaddq_u32(vdupq_n_u32(salt_base[0]), vld1q_u32(lane_off.as_ptr()));
+        let mut m0 = vaddq_u32(vdupq_n_u32(salt_base[3]), vld1q_u32(lane_off.as_ptr()));
         let step4 = vdupq_n_u32(4);
-        let m1 = vdupq_n_u32(salt_base[1]);
-        let m2 = vdupq_n_u32(salt_base[2]);
-        let m3 = vdupq_n_u32(salt_base[3]);
+        let m1 = vdupq_n_u32(salt_base[0]);
+        let m2 = vdupq_n_u32(salt_base[1]);
+        let m3 = vdupq_n_u32(salt_base[2]);
+        let tag0 = vdupq_n_u32(MSG_BLOCK_TAG[0]);
+        let tag1 = vdupq_n_u32(MSG_BLOCK_TAG[1]);
         let mask_ff = vdupq_n_u32(0x00ff_00ff);
         let mask_ffff = vdupq_n_u32(0x0000_ffff);
 
         let mut base_c = 0u32;
         loop {
+            // v2: block = "WOTSmsg2" || 0^40 || salt0 || salt1 || salt2 || (salt3 + ctr)
             let m16 = [
-                m0, m1, m2, m3, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero,
-                zero,
+                tag0, tag1, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m1, m2, m3,
+                m0,
             ];
             let mut v = [
                 vdupq_n_u32(msg_cv[0]),
@@ -1920,7 +2012,7 @@ pub mod neon {
                 vdupq_n_u32(BLAKE3_IV[3]),
                 zero,
                 zero,
-                vdupq_n_u32(16),
+                vdupq_n_u32(WOTS_BLOCK_LEN),
                 vdupq_n_u32(FLAG_MSG_SALT),
             ];
             macro_rules! g4 {
@@ -1943,16 +2035,7 @@ pub mod neon {
                     v[b] = vsriq_n_u32::<7>(vshlq_n_u32::<25>(t), t);
                 }};
             }
-            for s in &MSG_SCHEDULE {
-                g4!(0, 4, 8, 12, s[0], s[1]);
-                g4!(1, 5, 9, 13, s[2], s[3]);
-                g4!(2, 6, 10, 14, s[4], s[5]);
-                g4!(3, 7, 11, 15, s[6], s[7]);
-                g4!(0, 5, 10, 15, s[8], s[9]);
-                g4!(1, 6, 11, 12, s[10], s[11]);
-                g4!(2, 7, 8, 13, s[12], s[13]);
-                g4!(3, 4, 9, 14, s[14], s[15]);
-            }
+            blake3_rounds_unrolled!(g4);
             let o0 = veorq_u32(v[0], v[8]);
             let o1 = veorq_u32(v[1], v[9]);
             let o2 = veorq_u32(v[2], v[10]);
@@ -1991,10 +2074,10 @@ pub mod neon {
                     vst1q_u32(a2.as_mut_ptr(), o2);
                     vst1q_u32(a3.as_mut_ptr(), o3);
                     let salt = [
-                        salt_base[0].wrapping_add(base_c.wrapping_add(lane as u32)),
+                        salt_base[0],
                         salt_base[1],
                         salt_base[2],
-                        salt_base[3],
+                        salt_base[3].wrapping_add(base_c.wrapping_add(lane as u32)),
                     ];
                     return (salt, [a0[lane], a1[lane], a2[lane], a3[lane]]);
                 }

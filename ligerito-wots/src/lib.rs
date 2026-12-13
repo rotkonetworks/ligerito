@@ -16,17 +16,18 @@ pub mod wots;
 
 pub use account::{ACCOUNT_AUTH_BYTES, AccountAuth, AccountState, verify_accounts_batch};
 pub use consensus::{
-    EpochTree, FAULT_BYTES, FINALIZE_FAST_BYTES, FINALIZE_FULL_BYTES, FinalizeFastVote,
-    FinalizeFullVote, LOWER_PATH_BYTES, NOTARIZE_VOTE_BYTES, NULLIFY_VOTE_BYTES, NotarizeVote,
-    NullifyFinalizeFault, NullifyVote, SUBTREE_DEPTH, VIEWS_PER_SUBTREE, ValidatorSubtree,
+    EpochRegistration, EpochSigner, EpochTree, FAULT_BODY_BYTES, FINALIZE_FAST_BODY_BYTES,
+    FINALIZE_FULL_BODY_BYTES, FinalizeFastVote, FinalizeFullVote, LOWER_PATH_BYTES,
+    NOTARIZE_BODY_BYTES, NULLIFY_BODY_BYTES, NotarizeVote, NullifyFinalizeFault, NullifyVote,
+    SUBTREE_DEPTH, VIEWS_PER_SUBTREE, ValidatorSubtree, ViewSigningKeys, fold_path,
     verify_finalize_fast, verify_finalize_full, verify_finalize_full_batch, verify_notarize,
-    verify_notarize_batch, verify_nullify, verify_nullify_finalize_fault, verify_upper_path,
+    verify_notarize_batch, verify_nullify, verify_nullify_finalize_fault, verify_path,
 };
 pub use simd_blake3::{Hash16, Hash32, active_backend_name};
 pub use wots::{
     CHAINS, COMPACT_CHAINS, COMPACT_SIGNATURE_BYTES, COMPACT_TARGET_SUM, Domain, HASH_BYTES,
-    MAX_STEP, SIGNATURE_BYTES, TARGET_SUM, WotsCompactKeyPair, WotsCompactSignature, WotsKeyPair,
-    WotsPublicKey, WotsSignature, recover_pk, recover_pk_compact, recover_pks_batch, verify_batch,
+    MAX_STEP, SIGNATURE_BYTES, TARGET_SUM, VERIFY_HASHES, WotsCompactKeyPair, WotsCompactSignature,
+    WotsKeyPair, WotsPrecomputed, WotsPublicKey, WotsSignature, recover_pk, recover_pk_compact, recover_pks_batch, verify_batch,
     verify_batch_compact, verify_one, verify_one_compact,
 };
 
@@ -186,44 +187,53 @@ mod tests {
     fn simplex_consensus_votes_and_equivocation_fault() {
         let seed = [0x77u8; 32];
         let vid = [0x33u8; 16];
-        let base_view = 64u64;
-        let subtree = ValidatorSubtree::build(seed, vid, base_view);
+        let tree = EpochTree::build_sequential(seed, vid, 0, 2); // 128 views, path = 8 siblings
+        let mut signer = EpochSigner::new(seed, tree);
+        let reg = signer.registration();
+        assert_eq!(reg.path_len(), SUBTREE_DEPTH + 2);
 
         let view = 75u64;
         let block = b"block_hash_view_75";
 
-        let notarize = subtree.sign_notarize(view, block);
-        assert!(verify_notarize(&vid, base_view, view, block, &notarize, &subtree.root));
-        assert!(!verify_notarize(&vid, base_view, view, b"other_block", &notarize, &subtree.root));
+        let notarize = signer.sign_notarize(view, block);
+        assert_eq!(notarize.path.len(), reg.path_len());
+        assert!(verify_notarize(&reg, view, block, &notarize));
+        assert!(!verify_notarize(&reg, view, b"other_block", &notarize));
+        assert!(!verify_notarize(&reg, view + 1, block, &notarize));
 
-        let nullify = subtree.sign_nullify(view);
-        assert!(verify_nullify(&vid, base_view, view, &nullify, &subtree.root));
+        let nullify = signer.sign_nullify(view);
+        assert!(verify_nullify(&reg, view, &nullify));
 
-        let finalize_full = subtree.sign_finalize(view, block);
-        assert!(verify_finalize_full(&vid, base_view, view, block, &finalize_full, &subtree.root));
+        let finalize_full = signer.sign_finalize(view, block);
+        assert!(verify_finalize_full(&reg, view, block, &finalize_full));
         let finalize_fast = finalize_full.to_fast(nullify.k_fin);
-        assert!(verify_finalize_fast(&vid, base_view, view, &finalize_fast, &subtree.root));
+        assert!(verify_finalize_fast(&reg, view, &finalize_fast));
 
-        // Revealing both N and F forms a 32-byte-secret equivocation fault
+        // Revealing both N and F forms an equivocation fault
         let fault = NullifyFinalizeFault {
             secret_n: nullify.secret_n,
             secret_f: finalize_full.secret_f,
             k_fin: nullify.k_fin,
-            path: nullify.path,
+            path: nullify.path.clone(),
         };
-        assert!(verify_nullify_finalize_fault(&vid, base_view, view, &fault, &subtree.root));
+        assert!(verify_nullify_finalize_fault(&reg, view, &fault));
 
-        // Batch notarization & finalization verification + wire round-trips
-        assert_eq!(NotarizeVote::from_bytes(&notarize.to_bytes()), notarize);
-        assert_eq!(NullifyVote::from_bytes(&nullify.to_bytes()), nullify);
-        assert_eq!(FinalizeFastVote::from_bytes(&finalize_fast.to_bytes()), finalize_fast);
-        assert_eq!(FinalizeFullVote::from_bytes(&finalize_full.to_bytes()), finalize_full);
-        assert_eq!(NullifyFinalizeFault::from_bytes(&fault.to_bytes()), fault);
+        // Wire round-trips (path length comes from the registration)
+        let d = reg.path_len();
+        assert_eq!(NotarizeVote::from_bytes(&notarize.to_bytes(), d), Some(notarize.clone()));
+        assert_eq!(NullifyVote::from_bytes(&nullify.to_bytes(), d), Some(nullify.clone()));
+        assert_eq!(FinalizeFastVote::from_bytes(&finalize_fast.to_bytes(), d), Some(finalize_fast));
+        assert_eq!(FinalizeFullVote::from_bytes(&finalize_full.to_bytes(), d), Some(finalize_full.clone()));
+        assert_eq!(NullifyFinalizeFault::from_bytes(&fault.to_bytes(), d), Some(fault));
+        assert_eq!(notarize.to_bytes().len(), NOTARIZE_BODY_BYTES + 16 * d);
+        // wrong path length is rejected at decode and at verify
+        assert_eq!(NotarizeVote::from_bytes(&notarize.to_bytes(), d + 1), None);
+        let mut short = notarize.clone();
+        short.path.pop();
+        assert!(!verify_notarize(&reg, view, block, &short));
 
-        let votes = [(&vid, &notarize, &subtree.root)];
-        assert!(verify_notarize_batch(base_view, view, block, &votes));
-        let fin_votes = [(&vid, &finalize_full, &subtree.root)];
-        assert!(verify_finalize_full_batch(base_view, view, block, &fin_votes));
+        assert!(verify_notarize_batch(view, block, &[(&reg, &notarize)]));
+        assert!(verify_finalize_full_batch(view, block, &[(&reg, &finalize_full)]));
     }
 
     #[test]
@@ -276,25 +286,186 @@ mod tests {
 
         let seq = EpochTree::build_sequential(seed, vid, epoch_base, upper_depth);
         assert_eq!(seq.total_views(), 256);
-
         #[cfg(feature = "std")]
         {
             let par = EpochTree::build_parallel(seed, vid, epoch_base, upper_depth, 4);
             assert_eq!(par.root, seq.root);
         }
 
-        // Verify a vote in subtree 5 (view = 256 + 5*32 + 13 = 429) all the way to epoch_root!
+        // The unified full path from a leaf equals subtree construction + upper tree construction.
         let view = epoch_base + 5 * 32 + 13;
         let sub = seq.derive_subtree_for_view(seed, view);
         assert_eq!(sub.root, seq.subtree_root(5));
-        let upper = seq.upper_path(5);
-        assert!(verify_upper_path(&vid, sub.subtree_idx(), &sub.root, &upper, &seq.root));
 
+        let mut signer = EpochSigner::new(seed, seq);
+        let reg = signer.registration();
         let block = b"epoch_view_429_block";
-        let vote = sub.sign_notarize(view, block);
-        assert!(verify_notarize(&vid, sub.base_view, view, block, &vote, &sub.root));
-        // Wrong subtree index / base_view rejected
-        assert!(!verify_upper_path(&vid, sub.subtree_idx() + 1, &sub.root, &upper, &seq.root));
-        assert!(!verify_notarize(&vid, sub.base_view + 32, view, block, &vote, &sub.root));
+        let vote = signer.sign_notarize(view, block);
+        assert!(verify_notarize(&reg, view, block, &vote));
+        // Stateless: a vote for a view in another subtree also verifies against the same root
+        let vote2 = signer.sign_notarize(epoch_base + 1, block);
+        assert!(verify_notarize(&reg, epoch_base + 1, block, &vote2));
+        // Wrong root, wrong epoch window, or a view outside the epoch are rejected
+        let mut bad = reg;
+        bad.root[0] ^= 1;
+        assert!(!verify_notarize(&bad, view, block, &vote));
+        let mut shifted = reg;
+        shifted.base_view += 256;
+        assert!(!verify_notarize(&shifted, view, block, &vote));
+        assert!(!verify_notarize(&reg, epoch_base + 256, block, &vote));
+    }
+
+    #[test]
+    fn recording_walk_matches_generic_and_single_steps() {
+        use crate::simd_blake3::{
+            walk_chains_16_record, walk_chains_16_record_generic, ChainTable,
+        };
+        let ent = [0xdead_beef, 1, 2, 3];
+        let mut seeds = [[0u32; 4]; 16];
+        for (c, s) in seeds.iter_mut().enumerate() {
+            *s = [
+                c as u32 * 0x0101_0101,
+                7,
+                c as u32 ^ 0x55,
+                0xffff_0000 | c as u32,
+            ];
+        }
+        let mut a: alloc::boxed::Box<ChainTable> = alloc::boxed::Box::new([[[0; 16]; 4]; 256]);
+        let mut b: alloc::boxed::Box<ChainTable> = alloc::boxed::Box::new([[[1; 16]; 4]; 256]);
+        walk_chains_16_record(&ent, 9, 0, &seeds, &mut a);
+        walk_chains_16_record_generic(&ent, 9, 0, &seeds, &mut b);
+        assert!(a == b, "dispatched recording walk differs from generic");
+        // spot-check positions against the scalar walker
+        for &pos in &[0u32, 1, 2, 127, 254, 255] {
+            let mut vals = seeds;
+            walk_chains_16_scalar(&ent, 9, 0, &[0; 16], &[pos; 16], &mut vals);
+            for c in 0..16 {
+                for w in 0..4 {
+                    assert_eq!(a[pos as usize][w][c], vals[c][w], "pos {pos} chain {c}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn precomputed_signing_is_bit_identical() {
+        let seed = [0x42u8; 32];
+        for slot in [0u64, 1, 77, u64::MAX - 3] {
+            let domain = Domain::new([slot as u8; 16], slot);
+            let kp = WotsKeyPair::derive(&seed, domain);
+            let pre = kp.precompute();
+            let pre2 = WotsKeyPair::derive_precomputed(&seed, domain);
+            assert_eq!(pre.pk(), kp.pk);
+            assert_eq!(pre2.pk(), kp.pk);
+            assert_eq!(pre.table_pk(), kp.pk);
+            for i in 0..16u32 {
+                let msg = [i as u8, (slot >> 3) as u8, 0xa5, i.wrapping_mul(31) as u8];
+                let sig = kp.sign(&msg);
+                assert_eq!(pre.sign(&msg), sig);
+                assert_eq!(pre2.sign(&msg), sig);
+                assert!(verify_one(&kp.pk, &domain, &msg, &sig));
+            }
+        }
+    }
+
+    #[test]
+    fn consensus_precomputed_votes_match_on_demand() {
+        let seed = [0x19u8; 32];
+        let vid = [0x2au8; 16];
+        let tree = EpochTree::build_sequential(seed, vid, 0, 2);
+        let mut signer = EpochSigner::new(seed, tree);
+        let reg = signer.registration();
+        for view in [0u64, 31, 32, 100, 127] {
+            let keys = signer.precompute_view(view);
+            let block = [view as u8; 32];
+            let n1 = signer.sign_notarize(view, &block);
+            let n2 = signer.sign_notarize_precomputed(&keys, &block);
+            assert_eq!(n1, n2);
+            assert!(verify_notarize(&reg, view, &block, &n2));
+            let f1 = signer.sign_finalize(view, &block);
+            let f2 = signer.sign_finalize_precomputed(&keys, &block);
+            assert_eq!(f1, f2);
+            assert!(verify_finalize_full(&reg, view, &block, &f2));
+            // nullify uses the cached K_fin; it must equal the derived key
+            let nul = signer.sign_nullify(view);
+            let kp_fin = WotsKeyPair::derive(&seed, Domain::new(vid, consensus::finalize_slot(view)));
+            assert_eq!(nul.k_fin, kp_fin.pk);
+            assert!(verify_nullify(&reg, view, &nul));
+        }
+    }
+
+    /// Wire-format v2 known-answer vectors, generated independently with the reference
+    /// Python `blake3` package: `blake3(block, key=key).digest()[:16]`.
+    #[test]
+    fn wire_format_v2_matches_reference_blake3_keyed_hash() {
+        use crate::simd_blake3::{chain_step_scalar, msg_salt_hash_scalar};
+        // key = bytes 0x10..0x20 || 0x0123456789abcdef_le || "WOTS+Cv2"
+        let ent = [0x1312_1110, 0x1716_1514, 0x1b1a_1918, 0x1f1e_1d1c];
+        let (slo, shi) = (0x89ab_cdef, 0x0123_4567);
+        let cases: [(u32, u32, [u32; 4], [u32; 4]); 3] = [
+            (0, 0, [0; 4], [0x51fa_beb8, 0xeab7_97ed, 0xe94a_321f, 0xfa21_1377]),
+            (
+                7,
+                200,
+                [0xa3a2_a1a0, 0xa7a6_a5a4, 0xabaa_a9a8, 0xafae_adac],
+                [0x08ec_d1d9, 0x0bc1_4b44, 0x5b76_bd28, 0x1e39_9d58],
+            ),
+            (15, 254, [u32::MAX; 4], [0x3254_6b33, 0x73d1_98cf, 0xb60b_e676, 0x735a_c066]),
+        ];
+        for (chain, step, val, want) in cases {
+            assert_eq!(chain_step_scalar(&ent, slo, shi, chain, step, &val), want);
+            // every SIMD backend must agree on the same step
+            let mut vals = [[0u32; 4]; 16];
+            vals[chain as usize] = val;
+            let mut starts = [0u32; 16];
+            starts[chain as usize] = step;
+            let mut counts = [0u32; 16];
+            counts[chain as usize] = 1;
+            crate::simd_blake3::walk_chains_16(&ent, slo, shi, &starts, &counts, &mut vals);
+            assert_eq!(vals[chain as usize], want);
+        }
+        // msg_cv = bytes 0x40..0x60; block = "WOTSmsg2" || 0^40 || salt
+        let mcv = [
+            0x4342_4140, 0x4746_4544, 0x4b4a_4948, 0x4f4e_4d4c, 0x5352_5150, 0x5756_5554,
+            0x5b5a_5958, 0x5f5e_5d5c,
+        ];
+        assert_eq!(
+            msg_salt_hash_scalar(&mcv, &[0; 4]),
+            [0xf28d_4740, 0x7e72_f19a, 0xb991_a37d, 0x39fc_c0b0]
+        );
+        assert_eq!(
+            msg_salt_hash_scalar(&mcv, &[0x0403_0201, 0x0807_0605, 0x0c0b_0a09, 0x100f_0e0d]),
+            [0x919f_d920, 0x6057_d378, 0x4d46_894f, 0x10b1_ceb1]
+        );
+    }
+
+    /// End-to-end regression anchor for wire format v2 (`TARGET_SUM = 2,585`): a fixed key's
+    /// public key and deterministic signature. Any change to key derivation, chain stepping,
+    /// message pre-hashing, salt grinding or encoding breaks this test.
+    #[test]
+    fn wire_format_v2_end_to_end_vector() {
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        };
+        let domain = Domain::new(*b"e2e-vector-v2!!!", 42);
+        let msg = b"ligerito-wots wire format v2";
+        let kp = WotsKeyPair::derive(&[0x5eu8; 32], domain);
+        assert_eq!(kp.pk.0.to_vec(), hex("0a067cb1840e75fd24c991eb2d6195bb"));
+        let want: alloc::string::String = [
+            "27891cdd54745cfe504fa866235a09a41eeed3e4021dacef93008c0fc0249971",
+            "f6f57acc0ea38c1c63c5561f17457279889e78776d3b67f18d2a0c67154d8e1e",
+            "9aeab80cab1902c56700a443d52115de1d7ee36614c319cedd3edb6624e603c4",
+            "95499d30b25ee1a3e75fbcb7b061529b5756246737f92252a07728697c316b91",
+            "fef8a65d80eb4149d643577ded8a7e8bf965368a8f10bddf8bd4f8ef280e642f",
+            "2820fd592d05d8dcc47175552bf29c064ed4895121b6b60f0a419515a93f30e7",
+            "3988d13d6da593d9b3d67c9d8ed122a66c4017cfd93309f210c49ba7d23bc15a",
+            "7424ce16999dea4f08717603bb5185f7f7ca7927b26fdd06c6b74077737cdc3e",
+            "affbcb84e062d6d7be58c0fb854bff78",
+        ]
+        .concat();
+        let sig = kp.sign(msg);
+        assert_eq!(sig.to_bytes().to_vec(), hex(&want));
+        assert_eq!(kp.precompute().sign(msg), sig);
+        assert!(verify_one(&kp.pk, &domain, msg, &sig));
     }
 }
