@@ -22,7 +22,7 @@ Wire-compatible with [`angeris/silly-ligerito-veil-signature`](https://github.co
 | **`Slim128`** | 16,167 | 0.028 / 0.097 / 0.026 ms | 0.025 / 0.086 / 0.024 ms | 0 B | 1 |
 | **`Multi4Udr128`** | 58,471 | 0.364 / 0.351 / 0.122 ms | 0.340 / 0.324 / 0.118 ms | 0 B | 4 |
 
-On the same x86_64 CPU, this is **9.4×–34.2× faster** than `angeris/silly-ligerito-veil-signature` under plain `cargo run --release` and **3.9×–9.9× faster** with `RUSTFLAGS="-C target-cpu=native"`.
+On the same x86_64 CPU, this is **9.4×–34.2× faster** than the v1 (prefix-reveal) version of `angeris/silly-ligerito-veil-signature` (upstream HEAD is now the different v2 circuit scheme) under plain `cargo run --release` and **3.9×–9.9× faster** with `RUSTFLAGS="-C target-cpu=native"`.
 
 ## Running Tests & Benchmarks
 
@@ -34,4 +34,4 @@ cargo check -p ligerito-veil --no-default-features
 
 ## Formal Verification (`../lean/`)
 
-All 11 Lean 4 modules build cleanly with **0 `sorry`s** (`cd lean && lake build`), including `Merkle.verifyMulti_sound` + `Merkle.verifyMulti_complete`, `Concrete.rsEncodeLinearCode`, `VerifierImpl.verifyImpl_refines_protocol`, `ZeroKnowledge.perfect_zk_{single,multi}_use`, zero-axiom `decide` verification of both VEIL and core `ligerito` security query tables, and bit-for-bit Rust ↔ Lean `CrossCheck` vectors.
+All 17 Lean 4 modules build cleanly with **0 `sorry`s** (`cd lean && lake build`), including the ported v2 circuit proofs (`Blake3AdderR1CS.add32_r1cs_iff`, `Blake3FullR1CS.blake3Compress64_r1cs_iff` — repaired here, it does not compile upstream — plus a kernel-checked known-answer anchor `blake3Compress64_kat` against real BLAKE3, `VeilCompilerV2.veil_rst_bijection`, `ParametersV2.{secure,compact}Udr128_v2_verified`; these describe upstream's v2 BLAKE3-preimage circuit, which has no Rust counterpart in this crate yet), `Merkle.verifyMulti_sound` + `Merkle.verifyMulti_complete`, `Concrete.rsEncodeLinearCode`, `VerifierImpl.verifyImpl_refines_protocol`, `ZeroKnowledge.perfect_zk_{single,multi}_use`, zero-axiom `decide` verification of both VEIL and core `ligerito` security query tables, and bit-for-bit Rust ↔ Lean `CrossCheck` vectors.

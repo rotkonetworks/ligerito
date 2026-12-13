@@ -11,6 +11,10 @@ import VeilLigerito.WotsC
 import VeilLigerito.ConcreteFieldNtt
 import VeilLigerito.VerifierImpl
 import VeilLigerito.CrossCheck
+import VeilLigerito.Blake3AdderR1CS
+import VeilLigerito.Blake3FullR1CS
+import VeilLigerito.VeilCompilerV2
+import VeilLigerito.ParametersV2
 
 /-!
 # VEIL-Ligerito Prefix-Reveal Signature Scheme — Top-Level Verified Summary
@@ -51,7 +55,8 @@ non-standard axioms.
 #print axioms VeilLigerito.WotsC.account_rotate_strictly_monotone
 #print axioms VeilLigerito.WotsC.cpfp_pair_advances_two
 #print axioms VeilLigerito.WotsC.two_level_merkle_sound
-#print axioms VeilLigerito.WotsC.wotsc_target_sum_2040_balanced
+#print axioms VeilLigerito.WotsC.wotsc_target_sum_2585_realizable
+#print axioms VeilLigerito.WotsC.wotsc_verify_hashes_2585
 #print axioms VeilLigerito.WotsC.wotsc_compact_target_1912_balanced
 #print axioms VeilLigerito.Concrete.nttLayer_add
 #print axioms VeilLigerito.Concrete.nttLayer_smul
@@ -64,3 +69,13 @@ non-standard axioms.
 #print axioms VeilLigerito.CrossCheck.rust_lean_lch_ntt_bit_identical
 #print axioms VeilLigerito.CrossCheck.merkle_verifyMulti_accepts_dedup
 #print axioms VeilLigerito.CrossCheck.merkle_openMulti_dedup_exact
+#print axioms VeilLigerito.Blake3AdderR1CS.add32_r1cs_iff
+#print axioms VeilLigerito.VeilCompilerV2.veil_rst_bijection
+#print axioms VeilLigerito.VeilCompilerV2.shifted_zerocheck_identity
+#print axioms VeilLigerito.VeilCompilerV2.four_lane_reconstruction_iff
+#print axioms VeilLigerito.VeilCompilerV2.veil_v2_unbounded_multi_sig_zk
+#print axioms VeilLigerito.ParametersV2.secureUdr128_v2_verified
+#print axioms VeilLigerito.ParametersV2.compactUdr128_v2_verified
+#print axioms VeilLigerito.Blake3FullR1CS.blake3G_r1cs_iff
+#print axioms VeilLigerito.Blake3FullR1CS.blake3Compress64_r1cs_iff
+#print axioms VeilLigerito.Blake3FullR1CS.blake3Compress64_kat

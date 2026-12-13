@@ -78,7 +78,7 @@ theorem walkChain_injective {H : Type u} (stepFn : Nat → H → H)
 -- §2. Fixed-Sum Unforgeability (Why WOTS+C Needs No Checksum Chains)
 -- ===========================================================================
 
-/-- Sum of a list of natural numbers (matches `d_0 + ... + d_15 = 2040`). -/
+/-- Sum of a list of natural numbers (the fixed digit sum `d_0 + ... + d_15 = TARGET_SUM`). -/
 def listSum : List Nat → Nat
   | [] => 0
   | x :: xs => x + listSum xs
@@ -303,7 +303,8 @@ theorem cpfp_pair_advances_two {H Msg Sig : Type u}
 -- §6. Two-Level Per-View Merkle Tree (`ValidatorSubtree` + `EpochTree`) Soundness
 -- ===========================================================================
 
-/-- Global-indexed Merkle authentication path folding (matches `fold_lower_path` + `verify_upper_path`). -/
+/-- Global-indexed Merkle authentication path folding (matches `consensus::fold_path`, which folds
+    the lower subtree path and the upper epoch path as one global-`(level, pos)` path). -/
 def foldMerklePath {H : Type u} (hashParent : Nat → Nat → H → H → H) :
     Nat → Nat → H → List H → H
   | _, _, cur, [] => cur
@@ -339,9 +340,18 @@ theorem two_level_merkle_sound {H : Type u}
 -- §7. Zero-Axiom Concrete `decide` Checks
 -- ===========================================================================
 
-/-- Concrete 16-chain WOTS+C balanced digit vector (`127 × 8 + 128 × 8 = 2,040`). -/
-theorem wotsc_target_sum_2040_balanced :
-    listSum [127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128] = 2040 := by
+/-- Wire format v2 target sum `S = 2,585` is realizable by 16 digits in `[0, 255]`
+    (`161 × 15 + 170 = 2,585`), so the fixed-sum layer is non-empty. The security theorems
+    above (`wotsc_fixed_sum_no_dominance`, `wotsc_forge_yields_unrevealed_preimage`) are generic
+    in the sum, so shifting `S` off the midpoint does not touch them. -/
+theorem wotsc_target_sum_2585_realizable :
+    let d := [161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 170]
+    listSum d = 2585 ∧ d.length = 16 ∧ d.all (· ≤ 255) = true := by
+  decide
+
+/-- Verifier work at `S = 2,585`: walking every chain from its revealed digit to 255 costs
+    `16 × 255 − 2,585 = 1,495` steps (vs `2,040` at the midpoint, −26.7%). -/
+theorem wotsc_verify_hashes_2585 : 16 * 255 - 2585 = 1495 ∧ 16 * 255 - 2040 = 2040 := by
   decide
 
 /-- Concrete 15-chain compact 256-byte WOTS+C balanced digit vector (`127 × 8 + 128 × 7 = 1,912`). -/
@@ -349,11 +359,11 @@ theorem wotsc_compact_target_1912_balanced :
     listSum [127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127] = 1912 := by
   decide
 
-/-- Concrete check: raising chain 0 from 127 to 200 forces another chain below 128 to preserve sum 2040. -/
+/-- Concrete check at `S = 2,585`: raising chain 0 from 161 to 230 forces another chain down. -/
 theorem wotsc_fixed_sum_concrete_pair :
-    let d  := [127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128]
-    let d' := [200,  55, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128, 127, 128]
-    listSum d = 2040 ∧ listSum d' = 2040 ∧ d'[1]! < d[1]! := by
+    let d  := [161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 170]
+    let d' := [230,  92, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 161, 170]
+    listSum d = 2585 ∧ listSum d' = 2585 ∧ d'[1]! < d[1]! := by
   decide
 
 end VeilLigerito.WotsC
