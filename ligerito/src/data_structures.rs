@@ -40,8 +40,8 @@ pub struct ProverConfig<T: BinaryFieldElement, U: BinaryFieldElement> {
 
 #[cfg(feature = "prover")]
 impl<T: BinaryFieldElement, U: BinaryFieldElement> ProverConfig<T, U> {
-    /// Validate configuration parameters
-    pub fn validate(&self) -> crate::Result<()> {
+    /// Validate configuration parameters with optional per-phase Fiat-Shamir grinding.
+    pub fn validate_with_grind(&self, grind_bits: u32) -> crate::Result<()> {
         let m0 = self.initial_dims.0;
         let blk0 = self.initial_reed_solomon.block_length();
         if m0 == 0 || !m0.is_power_of_two() || blk0 == 0 || blk0 % m0 != 0 {
@@ -62,12 +62,29 @@ impl<T: BinaryFieldElement, U: BinaryFieldElement> ProverConfig<T, U> {
             return Err(crate::LigeritoError::InvalidConfig);
         }
         let log_inv_rate = inv_rate.trailing_zeros() as usize;
-        let required = crate::security::queries_for_100_bits(log_inv_rate).unwrap_or(usize::MAX);
+        if grind_bits > crate::security::MAX_GRIND_BITS {
+            #[cfg(feature = "std")]
+            return Err(crate::LigeritoError::InvalidConfig(format!(
+                "grind_bits must be <= {}, got {grind_bits}",
+                crate::security::MAX_GRIND_BITS
+            )));
+            #[cfg(not(feature = "std"))]
+            return Err(crate::LigeritoError::InvalidConfig);
+        }
+        #[cfg(feature = "std")]
+        let required =
+            crate::security::queries_for_bits_udr_grinded(log_inv_rate, 100.0, grind_bits)
+                .unwrap_or(usize::MAX);
+        #[cfg(not(feature = "std"))]
+        let required = if grind_bits == 0 {
+            crate::security::queries_for_100_bits(log_inv_rate).unwrap_or(usize::MAX)
+        } else {
+            1
+        };
         if self.num_queries < required {
             #[cfg(feature = "std")]
             return Err(crate::LigeritoError::InvalidConfig(format!(
-                "num_queries must be >= {required} for 100-bit security at rate 1/{}, got {}",
-                inv_rate,
+                "num_queries must be >= {required} for 100-bit security at rate 1/{inv_rate} with {grind_bits}-bit grind, got {}",
                 self.num_queries
             )));
             #[cfg(not(feature = "std"))]
@@ -91,7 +108,7 @@ impl<T: BinaryFieldElement, U: BinaryFieldElement> ProverConfig<T, U> {
             && self.reed_solomon_codes.len() == self.recursive_steps
             && self.initial_reed_solomon.message_length() == self.initial_dims.0
             && self.initial_reed_solomon.block_length() == self.initial_dims.0 << log_inv_rate
-            && self.verifier_config().is_well_formed()
+            && self.verifier_config().is_well_formed_with_grind(grind_bits)
             && self
                 .dims
                 .iter()
@@ -112,6 +129,11 @@ impl<T: BinaryFieldElement, U: BinaryFieldElement> ProverConfig<T, U> {
             return Err(crate::LigeritoError::InvalidConfig);
         }
         Ok(())
+    }
+
+    /// Validate configuration parameters
+    pub fn validate(&self) -> crate::Result<()> {
+        self.validate_with_grind(0)
     }
 
     /// The verifier configuration matching this prover configuration.
@@ -165,13 +187,13 @@ impl VerifierConfig {
         crate::security::analyze(self)
     }
 
-    /// Dimensions chain correctly (each round's message length equals the
-    /// previous round's folded length) and `num_queries` meets the 100-bit
-    /// row-test bound for the code rate (see [`crate::security`]).
-    pub fn is_well_formed(&self) -> bool {
+    /// Validate structural shape (dimensions chain, valid rate, no usize overflow)
+    /// without enforcing a minimum query count (used by [`crate::security::admit`]).
+    pub fn is_shape_valid(&self) -> bool {
         self.recursive_steps >= 1
-            && crate::security::queries_for_100_bits(self.log_inv_rate)
-                .is_some_and(|q| self.num_queries >= q)
+            && self.log_inv_rate >= 1
+            && self.log_inv_rate <= 8
+            && self.num_queries >= 1
             && self.log_dims.len() == self.recursive_steps
             && self.ks.len() == self.recursive_steps
             && self.poly_log_size() + self.log_inv_rate < usize::BITS as usize
@@ -183,6 +205,34 @@ impl VerifierConfig {
                 };
                 prev == self.log_dims[i] + self.ks[i]
             })
+    }
+
+    /// Check shape AND the 100-bit row-test query bound with `grind_bits` of grinding.
+    pub fn is_well_formed_with_grind(&self, grind_bits: u32) -> bool {
+        if grind_bits > crate::security::MAX_GRIND_BITS || !self.is_shape_valid() {
+            return false;
+        }
+        #[cfg(feature = "std")]
+        {
+            crate::security::queries_for_bits_udr_grinded(self.log_inv_rate, 100.0, grind_bits)
+                .is_some_and(|q| self.num_queries >= q)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            if grind_bits == 0 {
+                crate::security::queries_for_100_bits(self.log_inv_rate)
+                    .is_some_and(|q| self.num_queries >= q)
+            } else {
+                true
+            }
+        }
+    }
+
+    /// Dimensions chain correctly (each round's message length equals the
+    /// previous round's folded length) and `num_queries` meets the 100-bit
+    /// row-test bound for the code rate (see [`crate::security`]).
+    pub fn is_well_formed(&self) -> bool {
+        self.is_well_formed_with_grind(0)
     }
 
     /// Bind the public parameters into the Fiat-Shamir transcript.
@@ -386,6 +436,30 @@ impl<T: BinaryFieldElement, U: BinaryFieldElement> FinalizedLigeritoProof<T, U> 
             + self.final_ligero_proof.size_of()
             + self.sumcheck_transcript.size_of()
             + self.eval_rounds.len() * 3 * core::mem::size_of::<U>()
+    }
+}
+
+/// A finalized Ligerito proof paired with per-phase Fiat-Shamir grinding nonces.
+///
+/// Separate wrapper type so [`FinalizedLigeritoProof`] remains 100% wire-compatible
+/// with existing `penumbra-pq-pool` and Zafu WASM proofs.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    feature = "scale",
+    derive(codec::Encode, codec::Decode, scale_info::TypeInfo)
+)]
+pub struct GrindedLigeritoProof<T: BinaryFieldElement, U: BinaryFieldElement> {
+    pub grind_bits: u32,
+    pub grind_nonces: Vec<u64>,
+    pub proof: FinalizedLigeritoProof<T, U>,
+}
+
+impl<T: BinaryFieldElement, U: BinaryFieldElement> GrindedLigeritoProof<T, U> {
+    pub fn size_of(&self) -> usize {
+        core::mem::size_of::<u32>()
+            + self.grind_nonces.len() * core::mem::size_of::<u64>()
+            + self.proof.size_of()
     }
 }
 

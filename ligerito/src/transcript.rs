@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use std::collections::HashSet;
 
-use binary_fields::BinaryFieldElement;
+use binary_fields::{BinaryElem128, BinaryFieldElement};
 use merkle_tree::MerkleRoot;
 use sha2::{Digest, Sha256};
 
@@ -39,6 +39,20 @@ pub trait Transcript: Send + Sync {
     /// Get multiple distinct queries (0-based)
     /// Returns min(count, max) queries to avoid infinite loops
     fn get_distinct_queries(&mut self, max: usize, count: usize) -> Vec<usize>;
+
+    /// Verify a Fiat-Shamir proof-of-work grinding nonce (`bits` trailing zero bits).
+    /// When `bits == 0`, requires `nonce == 0` and does NOT touch the transcript state.
+    fn verify_grind(&mut self, domain: &[u8], bits: u32, nonce: u64) -> bool {
+        if bits == 0 {
+            return nonce == 0;
+        }
+        if bits > 32 {
+            return false;
+        }
+        self.absorb_bytes(domain, &nonce.to_le_bytes());
+        let c: BinaryElem128 = self.get_challenge();
+        (c.poly().value() & ((1u128 << bits) - 1)) == 0
+    }
 }
 
 /// Trait for Fiat-Shamir transcripts (no_std version)
@@ -65,6 +79,20 @@ pub trait Transcript {
     /// Get multiple distinct queries (0-based)
     /// Returns min(count, max) queries to avoid infinite loops
     fn get_distinct_queries(&mut self, max: usize, count: usize) -> alloc::vec::Vec<usize>;
+
+    /// Verify a Fiat-Shamir proof-of-work grinding nonce (`bits` trailing zero bits).
+    /// When `bits == 0`, requires `nonce == 0` and does NOT touch the transcript state.
+    fn verify_grind(&mut self, domain: &[u8], bits: u32, nonce: u64) -> bool {
+        if bits == 0 {
+            return nonce == 0;
+        }
+        if bits > 32 {
+            return false;
+        }
+        self.absorb_bytes(domain, &nonce.to_le_bytes());
+        let c: BinaryElem128 = self.get_challenge();
+        (c.poly().value() & ((1u128 << bits) - 1)) == 0
+    }
 }
 
 /// A field element from its little-endian bit representation (on the
@@ -450,6 +478,7 @@ impl Transcript for Blake3Transcript {
 
 /// Merlin-based Fiat-Shamir transcript (recommended, requires std and merlin feature)
 #[cfg(feature = "transcript-merlin")]
+#[derive(Clone)]
 pub struct MerlinTranscript {
     transcript: merlin::Transcript,
 }
@@ -526,6 +555,7 @@ impl Transcript for MerlinTranscript {
 ///
 /// Uses deterministic hash-based expansion for all random values.
 /// This ensures identical behavior across native, WASM, and all platforms.
+#[derive(Clone)]
 pub struct Sha256Transcript {
     hasher: Sha256,
     counter: u32,
@@ -674,6 +704,7 @@ impl Transcript for Sha256Transcript {
 /// BLAKE2b-based Fiat-Shamir transcript (optimized for Substrate runtimes)
 /// Uses sp_io::hashing::blake2_256 host function in no_std
 #[cfg(feature = "transcript-blake2b")]
+#[derive(Clone)]
 pub struct Blake2bTranscript {
     state: [u8; 32],
     counter: u32,
@@ -827,7 +858,11 @@ pub enum TranscriptType {
     Blake2b,
 }
 
+/// Domain-separation label for per-phase Fiat-Shamir query grinding.
+pub const QUERY_GRIND_DOMAIN: &[u8] = b"ligerito-query-grind-v1";
+
 /// Wrapper type that can hold any supported transcript implementation
+#[derive(Clone)]
 pub enum FiatShamir {
     Blake3(Blake3Transcript),
     #[cfg(feature = "transcript-merlin")]
@@ -891,6 +926,25 @@ impl FiatShamir {
     #[cfg(feature = "transcript-blake2b")]
     pub fn new_blake2b() -> Self {
         Self::new(TranscriptType::Blake2b)
+    }
+
+    /// Search for a proof-of-work grinding nonce producing `bits` trailing zero bits in the
+    /// next `BinaryElem128` challenge, advancing `self` to the winning transcript state.
+    /// When `bits == 0`, returns `0` without touching the transcript.
+    #[cfg(feature = "prover")]
+    pub fn grind(&mut self, domain: &[u8], bits: u32) -> u64 {
+        if bits == 0 {
+            return 0;
+        }
+        assert!(bits <= 32, "grind bits must be <= 32, got {bits}");
+        for nonce in 0u64.. {
+            let mut trial = self.clone();
+            if trial.verify_grind(domain, bits, nonce) {
+                *self = trial;
+                return nonce;
+            }
+        }
+        unreachable!("64-bit nonce search exhausted for <= 32-bit grind")
     }
 }
 

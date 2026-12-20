@@ -1,0 +1,16 @@
+[package]
+name = "ligerito-vm"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Sound binary-field RV32I zkVM prover over Ligerito with Fast and HVZK modes"
+
+[dependencies]
+ligerito = { workspace = true, features = ["std", "prover", "postcard-serde", "serde"] }
+ligerito-binary-fields = { workspace = true, features = ["std"] }
+rand = { workspace = true }
+serde = { workspace = true, features = ["std", "derive"] }
+sha2 = { workspace = true, features = ["std"] }
+thiserror = { workspace = true }
+hex = { workspace = true }

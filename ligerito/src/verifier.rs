@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use crate::{
     eval_proof::{absorb_claims, absorb_linear_claims, EvalClaim, LinearClaim},
     sumcheck_polys::{eval_round_poly, precompute_alpha_powers, tensorized_dot_product},
-    transcript::{FiatShamir, Transcript},
+    transcript::{FiatShamir, Transcript, QUERY_GRIND_DOMAIN},
     utils::{eval_sk_at_vks, hash_row},
     FinalizedLigeritoProof, VerifierConfig,
 };
@@ -143,11 +143,12 @@ where
     verify_with_transcript(config, proof, fs)
 }
 
-/// Queries for one round, checked for shape and Merkle membership.
+/// Queries for one round, optionally verifying a Fiat-Shamir grinding nonce first,
+/// then checking shape and Merkle membership.
 ///
-/// Returns `None` if the opened rows do not have the expected count and
-/// width or do not open `root` at the transcript-chosen positions.
-fn open_round<F: BinaryFieldElement>(
+/// Returns `None` if the grinding nonce fails, or if the opened rows do not have
+/// the expected count and width or do not open `root` at the transcript-chosen positions.
+fn open_round_grinded<F: BinaryFieldElement>(
     fs: &mut impl Transcript,
     config: &VerifierConfig,
     root: &MerkleRoot,
@@ -155,7 +156,13 @@ fn open_round<F: BinaryFieldElement>(
     opened_rows: &[Vec<F>],
     log_rows: usize,
     row_len: usize,
+    grind: Option<(u32, u64)>,
 ) -> Option<Vec<usize>> {
+    if let Some((bits, nonce)) = grind {
+        if bits > 0 && !fs.verify_grind(QUERY_GRIND_DOMAIN, bits, nonce) {
+            return None;
+        }
+    }
     let rows = 1usize << log_rows;
     let queries = fs.get_distinct_queries(rows, config.num_queries);
     if queries.len() != config.num_queries.min(rows)
@@ -166,6 +173,27 @@ fn open_round<F: BinaryFieldElement>(
     }
     let hashed: Vec<Hash> = opened_rows.iter().map(|row| hash_row(row)).collect();
     ligerito_merkle::verify(root, merkle_proof, log_rows, &hashed, &queries).then_some(queries)
+}
+
+fn open_round<F: BinaryFieldElement>(
+    fs: &mut impl Transcript,
+    config: &VerifierConfig,
+    root: &MerkleRoot,
+    merkle_proof: &BatchedMerkleProof,
+    opened_rows: &[Vec<F>],
+    log_rows: usize,
+    row_len: usize,
+) -> Option<Vec<usize>> {
+    open_round_grinded(
+        fs,
+        config,
+        root,
+        merkle_proof,
+        opened_rows,
+        log_rows,
+        row_len,
+        None,
+    )
 }
 
 /// The Ligerito verifier; mirrors `prover::prove_inner` step for step.
@@ -445,13 +473,16 @@ where
     })
 }
 
-/// Verify a proof from `prove_with_post_commit_linear_claims`: derives post-commit linear
-/// claims `Σ_{(idx, w)} w · P[idx] == value` right after absorbing `proof.initial_ligero_cm.root`,
-/// verifies the glued evaluation sumcheck + full Ligerito opening, and returns `Ok(true)` iff valid.
-pub fn verify_with_post_commit_linear_claims<T, U, F, S>(
+/// Verify a proof from `prove_with_post_commit_linear_claims` (or its grinded counterpart):
+/// derives post-commit linear claims `Σ_{(idx, w)} w · P[idx] == value` right after absorbing
+/// `proof.initial_ligero_cm.root`, verifies optional per-phase grinding nonces, the glued
+/// evaluation sumcheck, and the full Ligerito opening.
+fn verify_linear_claims_inner<T, U, F, S>(
     config: &VerifierConfig,
     proof: &FinalizedLigeritoProof<T, U>,
     mut fs: F,
+    grind: Option<(u32, &[u64])>,
+    use_eval_claim_domain: bool,
     select_claims: S,
 ) -> crate::Result<bool>
 where
@@ -460,7 +491,8 @@ where
     F: Transcript,
     S: FnOnce(&mut F, &[u8; 32]) -> Option<Vec<LinearClaim<U>>>,
 {
-    if !config.is_well_formed() {
+    let grind_bits = grind.map(|(b, _)| b).unwrap_or(0);
+    if !config.is_well_formed_with_grind(grind_bits) {
         return Err(crate::LigeritoError::InvalidProof);
     }
     let steps = config.recursive_steps;
@@ -474,6 +506,24 @@ where
     {
         return Ok(false);
     }
+    let mut nonce_iter = match grind {
+        Some((bits, nonces)) if bits > 0 => {
+            if nonces.len() != steps + 1 {
+                return Ok(false);
+            }
+            Some((bits, nonces.iter().copied()))
+        }
+        Some((_, nonces)) => {
+            if !nonces.is_empty() {
+                return Ok(false);
+            }
+            None
+        }
+        None => None,
+    };
+    let next_grind = |iter: &mut Option<(u32, core::iter::Copied<core::slice::Iter<'_, u64>>)>| {
+        iter.as_mut().and_then(|(b, it)| it.next().map(|n| (*b, n)))
+    };
 
     config.absorb_into(&mut fs);
     fs.absorb_root(&proof.initial_ligero_cm.root);
@@ -489,7 +539,11 @@ where
     {
         return Ok(false);
     }
-    absorb_linear_claims(&mut fs, &claims);
+    if use_eval_claim_domain && claims.is_empty() {
+        absorb_claims::<T>(&mut fs, &[]);
+    } else {
+        absorb_linear_claims(&mut fs, &claims);
+    }
 
     let mut sum = U::zero();
     let mut eval_alphas = Vec::new();
@@ -519,7 +573,8 @@ where
     fs.absorb_root(&proof.recursive_commitments[0].root);
 
     let initial = &proof.initial_ligero_proof;
-    let Some(queries) = open_round(
+    let g0 = next_grind(&mut nonce_iter);
+    let Some(queries) = open_round_grinded(
         &mut fs,
         config,
         &proof.initial_ligero_cm.root,
@@ -527,6 +582,7 @@ where
         &initial.opened_rows,
         config.initial_dim + config.log_inv_rate,
         1 << config.initial_k,
+        g0,
     ) else {
         return Ok(false);
     };
@@ -612,7 +668,8 @@ where
         if i == last {
             let fin = &proof.final_ligero_proof;
             fs.absorb_elems(&fin.yr);
-            let Some(queries) = open_round(
+            let gf = next_grind(&mut nonce_iter);
+            let Some(queries) = open_round_grinded(
                 &mut fs,
                 config,
                 root,
@@ -620,6 +677,7 @@ where
                 &fin.opened_rows,
                 log_rows,
                 1 << config.ks[i],
+                gf,
             ) else {
                 return Ok(false);
             };
@@ -643,7 +701,8 @@ where
 
         fs.absorb_root(&proof.recursive_commitments[i + 1].root);
         let ligero_proof = &proof.recursive_proofs[i];
-        let Some(queries) = open_round(
+        let gi = next_grind(&mut nonce_iter);
+        let Some(queries) = open_round_grinded(
             &mut fs,
             config,
             root,
@@ -651,6 +710,7 @@ where
             &ligero_proof.opened_rows,
             log_rows,
             1 << config.ks[i],
+            gi,
         ) else {
             return Ok(false);
         };
@@ -673,6 +733,107 @@ where
     }
 
     unreachable!("the final round returns")
+}
+
+/// Verify a proof from `prove_with_post_commit_linear_claims`: derives post-commit linear
+/// claims `Σ_{(idx, w)} w · P[idx] == value` right after absorbing `proof.initial_ligero_cm.root`,
+/// verifies the glued evaluation sumcheck + full Ligerito opening, and returns `Ok(true)` iff valid.
+pub fn verify_with_post_commit_linear_claims<T, U, F, S>(
+    config: &VerifierConfig,
+    proof: &FinalizedLigeritoProof<T, U>,
+    fs: F,
+    select_claims: S,
+) -> crate::Result<bool>
+where
+    T: BinaryFieldElement + Send + Sync,
+    U: BinaryFieldElement + Send + Sync + From<T>,
+    F: Transcript,
+    S: FnOnce(&mut F, &[u8; 32]) -> Option<Vec<LinearClaim<U>>>,
+{
+    verify_linear_claims_inner(config, proof, fs, None, false, select_claims)
+}
+
+/// Verify a [`crate::GrindedLigeritoProof`] against an [`crate::security::AdmissionPolicy`].
+#[cfg(feature = "std")]
+pub fn verify_grinded<T, U>(
+    config: &VerifierConfig,
+    proof: &crate::GrindedLigeritoProof<T, U>,
+    policy: crate::security::AdmissionPolicy,
+) -> crate::Result<bool>
+where
+    T: BinaryFieldElement + Send + Sync,
+    U: BinaryFieldElement + Send + Sync + From<T>,
+{
+    crate::security::admit(config, proof.grind_bits, policy).map_err(|_| {
+        crate::LigeritoError::InvalidConfig("config rejected by admission policy".into())
+    })?;
+    verify_linear_claims_inner(
+        config,
+        &proof.proof,
+        FiatShamir::new_blake3(),
+        Some((proof.grind_bits, &proof.grind_nonces)),
+        true,
+        |_, _| Some(Vec::new()),
+    )
+}
+
+/// Verify a [`crate::GrindedLigeritoProof`] with post-commit linear claims against an
+/// [`crate::security::AdmissionPolicy`].
+#[cfg(feature = "std")]
+pub fn verify_grinded_with_post_commit_linear_claims<T, U, F, S>(
+    config: &VerifierConfig,
+    proof: &crate::GrindedLigeritoProof<T, U>,
+    fs: F,
+    policy: crate::security::AdmissionPolicy,
+    select_claims: S,
+) -> crate::Result<bool>
+where
+    T: BinaryFieldElement + Send + Sync,
+    U: BinaryFieldElement + Send + Sync + From<T>,
+    F: Transcript,
+    S: FnOnce(&mut F, &[u8; 32]) -> Option<Vec<LinearClaim<U>>>,
+{
+    crate::security::admit(config, proof.grind_bits, policy)
+        .map_err(|_| crate::LigeritoError::InvalidConfig("config rejected by admission policy".into()))?;
+    verify_linear_claims_inner(
+        config,
+        &proof.proof,
+        fs,
+        Some((proof.grind_bits, &proof.grind_nonces)),
+        false,
+        select_claims,
+    )
+}
+
+/// Deterministic upper bound (in bytes) on a postcard-serialized [`FinalizedLigeritoProof`]
+/// for `config` (used by [`verify_bytes_admitted`] to reject oversized/OOM payloads before decode).
+pub fn max_proof_bytes_for_config<T, U>(config: &VerifierConfig) -> usize {
+    let t_bytes = core::mem::size_of::<T>();
+    let u_bytes = core::mem::size_of::<U>();
+    let q = config.num_queries;
+    let hash_bytes = 32usize;
+
+    let init_log_rows = config.initial_dim + config.log_inv_rate;
+    let init_row_bytes = (1usize << config.initial_k).saturating_mul(t_bytes);
+    let mut total = hash_bytes
+        .saturating_add(q.saturating_mul(init_row_bytes))
+        .saturating_add(q.saturating_mul(init_log_rows).saturating_mul(hash_bytes));
+
+    for i in 0..config.recursive_steps {
+        let log_rows = config.log_dims[i].saturating_add(config.log_inv_rate);
+        let row_bytes = (1usize << config.ks[i]).saturating_mul(u_bytes);
+        total = total
+            .saturating_add(hash_bytes)
+            .saturating_add(q.saturating_mul(row_bytes))
+            .saturating_add(q.saturating_mul(log_rows).saturating_mul(hash_bytes));
+        if i == config.recursive_steps - 1 {
+            total = total.saturating_add((1usize << config.log_dims[i]).saturating_mul(u_bytes));
+        }
+    }
+
+    let sc_rounds: usize = config.ks.iter().sum::<usize>().saturating_add(config.initial_k);
+    total = total.saturating_add(sc_rounds.saturating_mul(3).saturating_mul(u_bytes));
+    total.saturating_add(total / 2).saturating_add(4096)
 }
 
 /// SHA256-based verification for compatibility
@@ -812,6 +973,87 @@ where
     let mut fs = FiatShamir::new_blake3();
     fs.absorb_bytes(b"public_outputs", public_outputs_bytes);
 
+    verify_with_transcript(config, &proof, fs)
+}
+
+/// Hardened byte verifier modeled on Binary Jolt's admission + bounded decoding discipline:
+/// 1. Validates `config` against `policy` BEFORE reading any proof bytes.
+/// 2. Rejects oversized/OOM payloads exceeding [`max_proof_bytes_for_config`] BEFORE deserializing.
+/// 3. Validates exact vector shapes (`opened_rows`, `merkle_proof.siblings`, `yr`, `sumcheck_transcript`)
+///    before running cryptographic checks.
+#[cfg(all(feature = "std", feature = "postcard-serde"))]
+pub fn verify_bytes_admitted<T, U>(
+    config: &VerifierConfig,
+    proof_bytes: &[u8],
+    public_outputs_bytes: &[u8],
+    policy: crate::security::AdmissionPolicy,
+) -> crate::Result<bool>
+where
+    T: BinaryFieldElement + Send + Sync + serde::de::DeserializeOwned,
+    U: BinaryFieldElement + Send + Sync + From<T> + serde::de::DeserializeOwned,
+{
+    crate::security::admit(config, 0, policy).map_err(|_| {
+        crate::LigeritoError::InvalidConfig("config rejected by admission policy".into())
+    })?;
+    if proof_bytes.len() > max_proof_bytes_for_config::<T, U>(config) {
+        return Err(crate::LigeritoError::InvalidProof);
+    }
+    let proof: FinalizedLigeritoProof<T, U> =
+        postcard::from_bytes(proof_bytes).map_err(|_| crate::LigeritoError::InvalidProof)?;
+
+    let steps = config.recursive_steps;
+    if proof.recursive_commitments.len() != steps
+        || proof.recursive_proofs.len() != steps - 1
+        || proof.sumcheck_transcript.transcript.len() != config.ks.iter().sum::<usize>()
+        || proof.final_ligero_proof.yr.len() != 1 << config.log_dims[steps - 1]
+    {
+        return Ok(false);
+    }
+    let init_rows = 1usize << (config.initial_dim + config.log_inv_rate);
+    let init_q = config.num_queries.min(init_rows);
+    let init_max_siblings = init_q.saturating_mul(config.initial_dim + config.log_inv_rate);
+    if proof.initial_ligero_proof.opened_rows.len() != init_q
+        || proof.initial_ligero_proof.merkle_proof.siblings.len() > init_max_siblings
+        || proof
+            .initial_ligero_proof
+            .opened_rows
+            .iter()
+            .any(|r| r.len() != 1 << config.initial_k)
+    {
+        return Ok(false);
+    }
+    for i in 0..steps - 1 {
+        let log_rows = config.log_dims[i] + config.log_inv_rate;
+        let q = config.num_queries.min(1usize << log_rows);
+        let max_sib = q.saturating_mul(log_rows);
+        if proof.recursive_proofs[i].opened_rows.len() != q
+            || proof.recursive_proofs[i].merkle_proof.siblings.len() > max_sib
+            || proof.recursive_proofs[i]
+                .opened_rows
+                .iter()
+                .any(|r| r.len() != 1 << config.ks[i])
+        {
+            return Ok(false);
+        }
+    }
+    let last_log_rows = config.log_dims[steps - 1] + config.log_inv_rate;
+    let last_q = config.num_queries.min(1usize << last_log_rows);
+    let last_max_sib = last_q.saturating_mul(last_log_rows);
+    if proof.final_ligero_proof.opened_rows.len() != last_q
+        || proof.final_ligero_proof.merkle_proof.siblings.len() > last_max_sib
+        || proof
+            .final_ligero_proof
+            .opened_rows
+            .iter()
+            .any(|r| r.len() != 1 << config.ks[steps - 1])
+    {
+        return Ok(false);
+    }
+
+    let mut fs = FiatShamir::new_blake3();
+    if !public_outputs_bytes.is_empty() {
+        fs.absorb_bytes(b"public_outputs", public_outputs_bytes);
+    }
     verify_with_transcript(config, &proof, fs)
 }
 
@@ -1051,5 +1293,139 @@ mod tests {
         let proof = finalize(proof).unwrap();
 
         assert!(!verify_with_transcript(&vc, &proof, FiatShamir::new_sha256(0)).unwrap());
+    }
+
+    #[test]
+    fn test_grind_zero_matches_legacy_proof() {
+        let pcfg = hardcoded_config_12(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
+        let vcfg = hardcoded_config_12_verifier();
+        let poly: Vec<BinaryElem32> = (0..(1 << 12)).map(|i| BinaryElem32::from(i)).collect();
+
+        let legacy = prove(&pcfg, &poly).expect("legacy prove");
+        let grinded = crate::prover::prove_grinded(&pcfg, &poly, 0).expect("grind0 prove");
+
+        assert_eq!(grinded.grind_bits, 0);
+        assert!(grinded.grind_nonces.is_empty());
+        assert_eq!(
+            legacy.initial_ligero_cm.root.root,
+            grinded.proof.initial_ligero_cm.root.root
+        );
+        assert_eq!(legacy.final_ligero_proof.yr, grinded.proof.final_ligero_proof.yr);
+        assert_eq!(
+            legacy.sumcheck_transcript.transcript,
+            grinded.proof.sumcheck_transcript.transcript
+        );
+        assert!(verify_grinded(&vcfg, &grinded, crate::security::AdmissionPolicy::Release100).unwrap());
+    }
+
+    #[test]
+    fn test_grind_12_and_16_release128_and_tamper_rejection() {
+        use crate::autosizer::{prover_config_narrow_r8, verifier_config_narrow_r8};
+        use crate::security::{admit, queries_for_bits_udr, queries_for_bits_udr_grinded, AdmissionPolicy};
+
+        let poly: Vec<BinaryElem32> = (0..(1 << 16)).map(|i| BinaryElem32::from(i * 3 + 1)).collect();
+
+        // Baseline: ungrinded 128-bit UDR at rate 1/8
+        let q0 = queries_for_bits_udr(3, 128.0).unwrap();
+        let pcfg0 = prover_config_narrow_r8::<BinaryElem32, BinaryElem128>(16, q0);
+        let vcfg0 = verifier_config_narrow_r8(16, q0);
+        let rep0 = admit(&vcfg0, 0, AdmissionPolicy::Release128).expect("ungrinded Release128");
+        let g0 = crate::prover::prove_grinded(&pcfg0, &poly, 0).expect("prove0");
+        assert!(verify_grinded(&vcfg0, &g0, AdmissionPolicy::Release128).unwrap());
+        let size0 = g0.size_of();
+
+        // 12-bit grind
+        let q12 = queries_for_bits_udr_grinded(3, 128.0, 12).unwrap();
+        let pcfg12 = prover_config_narrow_r8::<BinaryElem32, BinaryElem128>(16, q12);
+        let vcfg12 = verifier_config_narrow_r8(16, q12);
+        let rep12 = admit(&vcfg12, 12, AdmissionPolicy::Release128).expect("grind12 Release128");
+        let g12 = crate::prover::prove_grinded(&pcfg12, &poly, 12).expect("prove12");
+        assert!(verify_grinded(&vcfg12, &g12, AdmissionPolicy::Release128).unwrap());
+        let size12 = g12.size_of();
+
+        // 16-bit grind
+        let q16 = queries_for_bits_udr_grinded(3, 128.0, 16).unwrap();
+        let pcfg16 = prover_config_narrow_r8::<BinaryElem32, BinaryElem128>(16, q16);
+        let vcfg16 = verifier_config_narrow_r8(16, q16);
+        let rep16 = admit(&vcfg16, 16, AdmissionPolicy::Release128).expect("grind16 Release128");
+        let g16 = crate::prover::prove_grinded(&pcfg16, &poly, 16).expect("prove16");
+        assert!(verify_grinded(&vcfg16, &g16, AdmissionPolicy::Release128).unwrap());
+        let size16 = g16.size_of();
+
+        assert!(q16 < q12 && q12 < q0, "expected q16={q16} < q12={q12} < q0={q0}");
+        assert!(size16 < size12 && size12 < size0);
+
+        std::println!(
+            "Rate 1/8 (log 16) Release128:\n  grind=0  Q={q0}  query={:.2}b total={:.2}b avg={:.3}b  size={size0} B\n  grind=12 Q={q12} query={:.2}b total={:.2}b avg={:.3}b  size={size12} B ({:.1}% saved)\n  grind=16 Q={q16} query={:.2}b total={:.2}b avg={:.3}b  size={size16} B ({:.1}% saved)",
+            rep0.levels[0].query_bits,
+            rep0.total_bits(),
+            rep0.average_case_bits(),
+            rep12.levels[0].query_bits,
+            rep12.total_bits(),
+            rep12.average_case_bits(),
+            100.0 * (1.0 - size12 as f64 / size0 as f64),
+            rep16.levels[0].query_bits,
+            rep16.total_bits(),
+            rep16.average_case_bits(),
+            100.0 * (1.0 - size16 as f64 / size0 as f64),
+        );
+
+        // Tampered nonce MUST fail verification!
+        let mut tampered = g12.clone();
+        tampered.grind_nonces[0] ^= 1;
+        assert!(!verify_grinded(&vcfg12, &tampered, AdmissionPolicy::Release128).unwrap());
+
+        // Missing nonce MUST fail verification!
+        let mut truncated = g12.clone();
+        truncated.grind_nonces.pop();
+        assert!(!verify_grinded(&vcfg12, &truncated, AdmissionPolicy::Release128).unwrap());
+
+        // Ungrinded reduced-query config MUST be rejected by Release128!
+        assert!(admit(&vcfg16, 0, AdmissionPolicy::Release128).is_err());
+    }
+
+    #[cfg(feature = "postcard-serde")]
+    #[test]
+    fn test_verify_bytes_admitted_bounds_and_policy() {
+        use crate::security::AdmissionPolicy;
+        let pcfg = hardcoded_config_12(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
+        let vcfg = hardcoded_config_12_verifier();
+        let poly = vec![BinaryElem32::from(7u32); 1 << 12];
+        let proof = prove(&pcfg, &poly).expect("prove");
+        let bytes = proof_to_bytes(&proof).expect("encode");
+
+        // Valid under Release100
+        assert!(
+            verify_bytes_admitted::<BinaryElem32, BinaryElem128>(
+                &vcfg,
+                &bytes,
+                b"",
+                AdmissionPolicy::Release100
+            )
+            .unwrap()
+        );
+        // 100-bit config MUST be rejected under Release128!
+        assert!(
+            verify_bytes_admitted::<BinaryElem32, BinaryElem128>(
+                &vcfg,
+                &bytes,
+                b"",
+                AdmissionPolicy::Release128
+            )
+            .is_err()
+        );
+        // Oversized payload MUST be rejected before decoding!
+        let cap = max_proof_bytes_for_config::<BinaryElem32, BinaryElem128>(&vcfg);
+        assert!(bytes.len() <= cap);
+        let huge = vec![0u8; cap + 1];
+        assert!(
+            verify_bytes_admitted::<BinaryElem32, BinaryElem128>(
+                &vcfg,
+                &huge,
+                b"",
+                AdmissionPolicy::Release100
+            )
+            .is_err()
+        );
     }
 }

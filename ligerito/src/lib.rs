@@ -146,7 +146,7 @@ pub mod cpu_affinity;
 // To use PolkaVM constraints, add: polkavm-pcvm = { version = "0.1", features = ["polkavm-integration"] }
 
 // Always export data structures (verifier-only)
-pub use data_structures::{FinalizedLigeritoProof, VerifierConfig};
+pub use data_structures::{FinalizedLigeritoProof, GrindedLigeritoProof, VerifierConfig};
 
 // Export ProverConfig only when prover feature is enabled
 #[cfg(feature = "prover")]
@@ -185,27 +185,35 @@ pub use data_structures::*;
 // Prover exports (only with prover feature)
 #[cfg(feature = "prover")]
 pub use prover::{
-    prove, prove_blake3, prove_sha256, prove_with_evaluations, prove_with_post_commit_claims,
+    prove, prove_blake3, prove_grinded, prove_grinded_with_post_commit_linear_claims,
+    prove_sha256, prove_with_evaluations, prove_with_post_commit_claims,
     prove_with_post_commit_linear_claims, prove_with_transcript,
 };
 
 // Verifier exports (always available)
 pub use sumcheck_verifier::SumcheckError;
 pub use transcript::{
-    Blake3Transcript, FiatShamir, Sha256Transcript, Transcript, TranscriptType,
+    Blake3Transcript, FiatShamir, Sha256Transcript, Transcript, TranscriptType, QUERY_GRIND_DOMAIN,
 };
+pub use security::{AdmissionError, AdmissionPolicy, MAX_GRIND_BITS};
+#[cfg(feature = "std")]
+pub use security::{admit, analyze_grinded, queries_for_bits_udr_grinded};
 pub use eval_proof::{EvalClaim, EvalSumcheckRound, LinearClaim};
 pub use verifier::{
-    verify, verify_blake3, verify_complete, verify_complete_blake3, verify_complete_sha256,
-    verify_debug, verify_sha256, verify_with_evaluations, verify_with_post_commit_claims,
-    verify_with_post_commit_linear_claims, verify_with_transcript,
+    max_proof_bytes_for_config, verify, verify_blake3, verify_complete, verify_complete_blake3,
+    verify_complete_sha256, verify_debug, verify_sha256, verify_with_evaluations,
+    verify_with_post_commit_claims, verify_with_post_commit_linear_claims, verify_with_transcript,
 };
+#[cfg(feature = "std")]
+pub use verifier::{verify_grinded, verify_grinded_with_post_commit_linear_claims};
 pub use zk::{verify_zk_with_evaluations, ZkLayout, DEFAULT_ZK_BLINDING_COLS};
 #[cfg(feature = "prover")]
 pub use zk::{pack_zk_poly, prove_zk_with_evaluations, simulate_zk_with_evaluations};
 
 #[cfg(feature = "postcard-serde")]
 pub use verifier::{proof_to_bytes, verify_bytes};
+#[cfg(all(feature = "std", feature = "postcard-serde"))]
+pub use verifier::verify_bytes_admitted;
 
 #[cfg(feature = "transcript-merlin")]
 pub use transcript::MerlinTranscript;

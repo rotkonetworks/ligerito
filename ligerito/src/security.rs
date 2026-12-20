@@ -40,6 +40,9 @@ pub const LOG_INV_RATE: usize = 2;
 /// Bits of the field challenges are drawn from.
 pub const CHALLENGE_FIELD_BITS: u32 = 128;
 
+/// Maximum allowed Fiat-Shamir proof-of-work grinding bits per query phase.
+pub const MAX_GRIND_BITS: u32 = 32;
+
 /// Smallest `Q` with `(1 − δ/2)^Q ≤ 2^-100` for `δ = 1 − ρ` (asymptotic
 /// RS distance; the true distance is slightly larger, so this is
 /// conservative). Indexed by `log2(1/ρ)`.
@@ -72,6 +75,50 @@ pub fn queries_for_bits_johnson(log_inv_rate: usize, target_bits: f64) -> Option
     }
     let per = (log_inv_rate as f64) / 2.0;
     Some((target_bits / per).ceil() as usize)
+}
+
+/// Queries needed for `target_bits` soundness of one Ligero row test at rate
+/// `2^-log_inv_rate` in the unique-decoding regime when combined with `grind_bits`
+/// of per-phase Fiat-Shamir grinding: `2^-grind_bits · (1 - δ/2)^Q ≤ 2^-target_bits`.
+#[cfg(feature = "std")]
+pub fn queries_for_bits_udr_grinded(
+    log_inv_rate: usize,
+    target_bits: f64,
+    grind_bits: u32,
+) -> Option<usize> {
+    if log_inv_rate == 0 || log_inv_rate > 8 || target_bits <= 0.0 || grind_bits > MAX_GRIND_BITS {
+        return None;
+    }
+    let rho = (-(log_inv_rate as f64)).exp2();
+    let per = -(1.0 - (1.0 - rho) / 2.0).log2();
+    let remaining = (target_bits - grind_bits as f64).max(1.0);
+    Some((remaining / per).ceil() as usize)
+}
+
+/// Certified verifier admission policy (modeled on Binary Jolt's `DescriptorPolicy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionPolicy {
+    /// Standard 100-bit security profile (union bound >= 97 bits, every level >= 99 bits).
+    Release100,
+    /// Hardened 128-bit query profile over `GF(2^128)`: enforces full >= 127-bit query
+    /// soundness at every level (ungrinded or with Fiat-Shamir grinding) and honest
+    /// `GF(2^128)` union-bound / average-case floor >= 108 bits (since conservative
+    /// `k·n / 2^128` proximity-gap accounting spans ~108.4–111.6 bits across `log 16..=20`
+    /// in `GF(2^128)`).
+    Release128,
+    /// Relaxed testing profile (union bound >= 80 bits). Never use for production value.
+    Experimental,
+}
+
+/// Reason a configuration or proof profile was rejected by [`admit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdmissionError {
+    MalformedConfig,
+    GrindBitsOutOfRange(u32),
+    InsufficientSecurity {
+        required_bits: u32,
+        actual_milli_bits: u64,
+    },
 }
 
 #[cfg(feature = "std")]
@@ -119,6 +166,18 @@ impl SecurityReport {
         union_bits(&self.levels.iter().map(|l| l.bits()).collect::<Vec<_>>())
     }
 
+    /// Binary-Jolt-style average-case security level (in bits) combining the per-query
+    /// error `η = 2^(-total_bits)` with the 256-bit Merkle collision term `3·Q² / 2^257`:
+    /// solves `η·Q + 3·Q²/2^257 = 1` for `Q > 0` and returns `log2(Q)`.
+    pub fn average_case_bits(&self) -> f64 {
+        let eta = (-self.total_bits()).exp2();
+        let c = 3.0 * (-257.0f64).exp2();
+        let disc = (eta * eta + 4.0 * c).sqrt();
+        // Numerically stable quadratic root for small eta: 2 / (eta + sqrt(eta^2 + 4c))
+        let q = 2.0 / (eta + disc);
+        q.log2()
+    }
+
     /// The single weakest term and where it is.
     pub fn weakest(&self) -> (usize, &'static str, f64) {
         let mut w = (0, "", f64::INFINITY);
@@ -164,6 +223,94 @@ fn over_field(x: f64, field_bits: u32) -> f64 {
 /// Accounting for `config` (assumed well formed).
 pub fn analyze(config: &VerifierConfig) -> SecurityReport {
     analyze_with_challenge_bits(config, CHALLENGE_FIELD_BITS)
+}
+
+/// Accounting for `config` with `grind_bits` of per-phase Fiat-Shamir grinding.
+/// Grinding strengthens only the `query_bits` term at each level — it never hides
+/// algebraic field-size terms (`proximity_gap_bits`, `row_batching_bits`, `sumcheck_bits`, `glue_bits`).
+#[cfg(feature = "std")]
+pub fn analyze_grinded(config: &VerifierConfig, grind_bits: u32) -> SecurityReport {
+    let mut report = analyze_with_challenge_bits(config, CHALLENGE_FIELD_BITS);
+    let g = grind_bits as f64;
+    for lvl in &mut report.levels {
+        lvl.query_bits = (lvl.query_bits + g).min(f64::INFINITY);
+    }
+    report
+}
+
+/// Validate a verifier configuration and grinding level against an [`AdmissionPolicy`].
+#[cfg(feature = "std")]
+pub fn admit(
+    config: &VerifierConfig,
+    grind_bits: u32,
+    policy: AdmissionPolicy,
+) -> core::result::Result<SecurityReport, AdmissionError> {
+    if grind_bits > MAX_GRIND_BITS {
+        return Err(AdmissionError::GrindBitsOutOfRange(grind_bits));
+    }
+    if !config.is_shape_valid() {
+        return Err(AdmissionError::MalformedConfig);
+    }
+    let report = analyze_grinded(config, grind_bits);
+    let total = report.total_bits();
+    let to_milli = |b: f64| -> u64 {
+        if !b.is_finite() || b <= 0.0 {
+            0
+        } else {
+            (b * 1000.0).floor() as u64
+        }
+    };
+    match policy {
+        AdmissionPolicy::Experimental => {
+            if total < 80.0 {
+                return Err(AdmissionError::InsufficientSecurity {
+                    required_bits: 80,
+                    actual_milli_bits: to_milli(total),
+                });
+            }
+        }
+        AdmissionPolicy::Release100 => {
+            for lvl in &report.levels {
+                let lb = lvl.bits();
+                if lb < 99.0 {
+                    return Err(AdmissionError::InsufficientSecurity {
+                        required_bits: 99,
+                        actual_milli_bits: to_milli(lb),
+                    });
+                }
+            }
+            if total < 97.0 {
+                return Err(AdmissionError::InsufficientSecurity {
+                    required_bits: 97,
+                    actual_milli_bits: to_milli(total),
+                });
+            }
+        }
+        AdmissionPolicy::Release128 => {
+            for lvl in &report.levels {
+                if lvl.query_bits < 127.0 {
+                    return Err(AdmissionError::InsufficientSecurity {
+                        required_bits: 127,
+                        actual_milli_bits: to_milli(lvl.query_bits),
+                    });
+                }
+            }
+            let avg = report.average_case_bits();
+            if total < 108.0 {
+                return Err(AdmissionError::InsufficientSecurity {
+                    required_bits: 108,
+                    actual_milli_bits: to_milli(total),
+                });
+            }
+            if avg < 108.0 {
+                return Err(AdmissionError::InsufficientSecurity {
+                    required_bits: 108,
+                    actual_milli_bits: to_milli(avg),
+                });
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// [`analyze`] with challenges drawn from a set of `2^bits` elements — e.g.
