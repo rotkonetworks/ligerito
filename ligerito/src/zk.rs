@@ -71,7 +71,17 @@ impl ZkLayout {
     /// Build a validated HVZK layout for `config` with `public_rows` rows reserved for public
     /// metadata / evaluation claims.
     pub fn for_config(config: &VerifierConfig, public_rows: usize) -> Result<Self> {
-        if !config.is_well_formed() {
+        Self::for_config_with_grind(config, public_rows, 0)
+    }
+
+    /// Build a validated HVZK layout for `config` assuming `grind_bits` of per-phase
+    /// Fiat-Shamir query grinding.
+    pub fn for_config_with_grind(
+        config: &VerifierConfig,
+        public_rows: usize,
+        grind_bits: u32,
+    ) -> Result<Self> {
+        if !config.is_well_formed_with_grind(grind_bits) {
             return Err(LigeritoError::InvalidProof);
         }
         let m0 = 1usize << config.initial_dim;
