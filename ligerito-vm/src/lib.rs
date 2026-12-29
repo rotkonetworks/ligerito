@@ -64,13 +64,13 @@ mod tests {
         }
 
         // First run execute with dummy expected outputs by running a lightweight sim via placeholder stmt.
-        let mut pc: u32 = 0;
+        let mut pc: u32 = program.entry_pc;
         let mut halted = false;
         for _ in 0..num_cycles {
             let ins = if halted {
                 Instr::Halt
             } else {
-                program.instrs[(pc / 4) as usize]
+                program.instrs[((pc - program.base_pc) / 4) as usize]
             };
             let d = ins.decode();
             let rs1 = regs[d.rs1 as usize];
@@ -142,6 +142,46 @@ mod tests {
                 }
                 Instr::Sw { .. } => {
                     ram_map.insert(rs1.wrapping_add(imm), rs2);
+                }
+                Instr::Lb { .. } | Instr::Lbu { .. } => {
+                    let addr = rs1.wrapping_add(imm);
+                    let aligned = addr & !3;
+                    let shift = (addr & 3) * 8;
+                    let byte = ((ram_map[&aligned] >> shift) & 0xff) as u8;
+                    wval = if matches!(ins, Instr::Lb { .. }) {
+                        (byte as i8) as i32 as u32
+                    } else {
+                        byte as u32
+                    };
+                }
+                Instr::Lh { .. } | Instr::Lhu { .. } => {
+                    let addr = rs1.wrapping_add(imm);
+                    assert_eq!(addr & 1, 0);
+                    let aligned = addr & !3;
+                    let shift = (addr & 2) * 8;
+                    let half = ((ram_map[&aligned] >> shift) & 0xffff) as u16;
+                    wval = if matches!(ins, Instr::Lh { .. }) {
+                        (half as i16) as i32 as u32
+                    } else {
+                        half as u32
+                    };
+                }
+                Instr::Sb { .. } => {
+                    let addr = rs1.wrapping_add(imm);
+                    let aligned = addr & !3;
+                    let shift = (addr & 3) * 8;
+                    let mask = 0xffu32 << shift;
+                    let old = ram_map[&aligned];
+                    ram_map.insert(aligned, (old & !mask) | ((rs2 & 0xff) << shift));
+                }
+                Instr::Sh { .. } => {
+                    let addr = rs1.wrapping_add(imm);
+                    assert_eq!(addr & 1, 0);
+                    let aligned = addr & !3;
+                    let shift = (addr & 2) * 8;
+                    let mask = 0xffffu32 << shift;
+                    let old = ram_map[&aligned];
+                    ram_map.insert(aligned, (old & !mask) | ((rs2 & 0xffff) << shift));
                 }
                 Instr::Halt => {
                     halted = true;
@@ -669,7 +709,7 @@ mod tests {
         let prog = fib_program();
         let (stmt, tr) = build_stmt_from_exec(&prog, 32, vec![], 0x2000, &[]);
         let num_prog = prog.instrs.len();
-        // Cycle 0: pc_bits(32) + pc_var(1) + sel_pc(num_prog) + instr_word(1) -> sel_op[0..31].
+        // Cycle 0: pc_bits(32) + pc_var(1) + sel_pc(num_prog) + instr_word(1) -> sel_op[0..37].
         let sel_op_base = 1 + 32 + 1 + num_prog + 1;
         let proof = prove_vm_with_tamper(
             &prog,
@@ -689,5 +729,152 @@ mod tests {
         )
         .unwrap();
         assert!(!verify_vm(&prog, &stmt, &proof, AdmissionPolicy::Release128).unwrap());
+    }
+
+    #[test]
+    fn test_rv32i_subword_loads_stores_and_alignment() {
+        // Initial RAM word at 0x1000 = 0x80_7f_fe_05, word at 0x1004 = 0x11_22_33_44.
+        let prog = Program::new(vec![
+            Instr::Lui { rd: 1, imm: 0x1000 },
+            Instr::Lb { rd: 2, rs1: 1, offset: 0 },   // +5
+            Instr::Lb { rd: 3, rs1: 1, offset: 1 },   // -2 (0xffff_fffe)
+            Instr::Lbu { rd: 4, rs1: 1, offset: 1 },  // 0xfe
+            Instr::Lb { rd: 5, rs1: 1, offset: 3 },   // -128 (0xffff_ff80)
+            Instr::Lbu { rd: 6, rs1: 1, offset: 3 },  // 0x80
+            Instr::Lh { rd: 7, rs1: 1, offset: 0 },   // 0xffff_fe05
+            Instr::Lhu { rd: 8, rs1: 1, offset: 0 },  // 0xfe05
+            Instr::Lh { rd: 9, rs1: 1, offset: 2 },   // 0xffff_807f
+            Instr::Lhu { rd: 10, rs1: 1, offset: 2 }, // 0x807f
+            Instr::Addi { rd: 11, rs1: 0, imm: 0x5a },
+            Instr::Sb { rs1: 1, rs2: 11, offset: 4 }, // 0x1004 -> 0x1122_335a
+            Instr::Sb { rs1: 1, rs2: 11, offset: 7 }, // 0x1004 -> 0x5a22_335a
+            Instr::Addi { rd: 12, rs1: 0, imm: -2 },  // 0xffff_fffe -> low16=0xfffe
+            Instr::Sh { rs1: 1, rs2: 12, offset: 6 }, // 0x1004 -> 0xfffe_335a
+            Instr::Lw { rd: 13, rs1: 1, offset: 4 },  // 0xfffe_335a
+            Instr::Halt,
+        ])
+        .unwrap();
+        let (stmt, tr) = build_stmt_from_exec(
+            &prog,
+            32,
+            vec![(0x1000, 0x807f_fe05), (0x1004, 0x1122_3344)],
+            0x2000,
+            &[],
+        );
+        assert_eq!(stmt.expected_final_regs[2], 5);
+        assert_eq!(stmt.expected_final_regs[3], 0xffff_fffe);
+        assert_eq!(stmt.expected_final_regs[4], 0xfe);
+        assert_eq!(stmt.expected_final_regs[5], 0xffff_ff80);
+        assert_eq!(stmt.expected_final_regs[6], 0x80);
+        assert_eq!(stmt.expected_final_regs[7], 0xffff_fe05);
+        assert_eq!(stmt.expected_final_regs[8], 0xfe05);
+        assert_eq!(stmt.expected_final_regs[9], 0xffff_807f);
+        assert_eq!(stmt.expected_final_regs[10], 0x807f);
+        assert_eq!(stmt.expected_final_regs[13], 0xfffe_335a);
+        assert_eq!(
+            stmt.expected_public_final_ram,
+            vec![(0x1000, 0x807f_fe05), (0x1004, 0xfffe_335a)]
+        );
+
+        let mut cs = Cs::new(true);
+        let io = synthesize_phase1(&mut cs, &prog, &stmt, Some(&tr)).unwrap();
+        synthesize_phase2(&mut cs, &io, &stmt, fe(3), fe(5), fe(7));
+        cs.check_satisfied().expect("subword R1CS must satisfy");
+        assert!(cs.no_unconstrained_witness_variables());
+
+        let proof = prove_vm(
+            &prog,
+            &stmt,
+            &[],
+            ZkMode::Hvzk,
+            AdmissionPolicy::Release128,
+            12,
+        )
+        .expect("subword HVZK prove");
+        assert!(verify_vm(&prog, &stmt, &proof, AdmissionPolicy::Release128).unwrap());
+
+        // Misaligned LH and SH must fail execute().
+        let bad_lh = Program::new(vec![
+            Instr::Lui { rd: 1, imm: 0x1000 },
+            Instr::Lh { rd: 2, rs1: 1, offset: 1 },
+            Instr::Halt,
+        ])
+        .unwrap();
+        let bad_stmt = Statement {
+            program_digest: bad_lh.program_digest(),
+            num_cycles: 4,
+            initial_regs: [0u32; 32],
+            public_initial_ram: vec![(0x1000, 0x1122_3344)],
+            expected_final_regs: [0u32; 32],
+            expected_public_final_ram: vec![(0x1000, 0x1122_3344)],
+            advice_base_addr: 0x2000,
+            advice_words: 0,
+        };
+        assert!(matches!(
+            execute(&bad_lh, &bad_stmt, &[]),
+            Err(VmError::InvalidRamAccess { .. })
+        ));
+    }
+
+    #[test]
+    fn test_compiled_rust_rv32i_guest_elf_hvzk_release128() {
+        let elf_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/guest/target/riscv32i-unknown-none-elf/release/ligerito-vm-guest"
+        );
+        let elf_bytes = std::fs::read(elf_path)
+            .expect("run `cargo build --offline --release -Z build-std=core --target riscv32i-unknown-none-elf` in ligerito-vm/guest first");
+        let (prog, init_ram) = Program::from_elf_with_ram(&elf_bytes)
+            .expect("guest ELF must load cleanly with Program::from_elf_with_ram");
+        assert_eq!(prog.base_pc, 0x0001_0000);
+        assert!(prog.entry_pc >= 0x0001_0000);
+        assert!(
+            !init_ram.is_empty(),
+            "guest ELF should include .rodata/.data RAM segments"
+        );
+
+        // Private advice + stack region: 64 words at [0x0020_0000, 0x0020_0100).
+        // Advice bytes: byte 0 = 0xfb (-5 signed), byte 1 = 0x7a (122 unsigned).
+        let mut advice = vec![0u32; 64];
+        advice[0] = 0x0000_7afb;
+
+        let (stmt, tr) = build_stmt_from_exec(&prog, 128, init_ram, 0x0020_0000, &advice);
+        // Expected checksum:
+        // TAG = b"LVM!" = 76 + 86 + 77 + 33 = 272
+        // b0 (0x44 = 68) + b1 (0x7a = 122) = 190
+        // mix_bytes(76, -5i8, 122u8, 0x8005u16, -2i16) = 76 + 122 - 5 + 32773 - 2 = 32964
+        // total = 272 + 190 + 32964 = 33426
+        assert_eq!(stmt.expected_final_regs[10], 33426);
+
+        let mut cs = Cs::new(true);
+        let io = synthesize_phase1(&mut cs, &prog, &stmt, Some(&tr)).unwrap();
+        synthesize_phase2(&mut cs, &io, &stmt, fe(11), fe(17), fe(19));
+        cs.check_satisfied().expect("guest ELF R1CS must satisfy");
+        assert!(cs.no_unconstrained_witness_variables());
+
+        let t0 = Instant::now();
+        let proof = prove_vm(
+            &prog,
+            &stmt,
+            &advice,
+            ZkMode::Hvzk,
+            AdmissionPolicy::Release128,
+            12,
+        )
+        .expect("guest ELF HVZK prove");
+        let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        let ok = verify_vm(&prog, &stmt, &proof, AdmissionPolicy::Release128).unwrap();
+        let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[rust-guest-elf-128 Hvzk Release128 grind=12] prog_words={} entry={:#x} log=({},{}) Q={} prove={prove_ms:.1}ms verify={verify_ms:.1}ms size={:.1} KiB ok={ok}",
+            prog.instrs.len(),
+            prog.entry_pc,
+            proof.log1,
+            proof.log2,
+            proof.queries,
+            proof.approx_byte_size() as f64 / 1024.0
+        );
+        assert!(ok);
     }
 }

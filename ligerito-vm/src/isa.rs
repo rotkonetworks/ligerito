@@ -46,16 +46,24 @@ pub enum Instr {
     Jal { rd: u8, offset: i32 },
     Jalr { rd: u8, rs1: u8, offset: i32 },
 
-    // Word-aligned 32-bit RAM access
+    // Word/halfword/byte RAM access
     Lw { rd: u8, rs1: u8, offset: i32 },
     Sw { rs1: u8, rs2: u8, offset: i32 },
 
     // Clean halt (padded stall cycles repeat Halt with unchanged state)
     Halt,
+
+    // Sub-word RAM access (byte & halfword loads/stores)
+    Lb { rd: u8, rs1: u8, offset: i32 },
+    Lh { rd: u8, rs1: u8, offset: i32 },
+    Lbu { rd: u8, rs1: u8, offset: i32 },
+    Lhu { rd: u8, rs1: u8, offset: i32 },
+    Sb { rs1: u8, rs2: u8, offset: i32 },
+    Sh { rs1: u8, rs2: u8, offset: i32 },
 }
 
 /// Total number of opcode variants (one-hot selector width).
-pub const NUM_OPCODES: usize = 31;
+pub const NUM_OPCODES: usize = 37;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodedFields {
@@ -100,6 +108,12 @@ impl Instr {
             Instr::Lw { rd, rs1, offset } => (28, rd, rs1, 0, offset),
             Instr::Sw { rs1, rs2, offset } => (29, 0, rs1, rs2, offset),
             Instr::Halt => (30, 0, 0, 0, 0),
+            Instr::Lb { rd, rs1, offset } => (31, rd, rs1, 0, offset),
+            Instr::Lh { rd, rs1, offset } => (32, rd, rs1, 0, offset),
+            Instr::Lbu { rd, rs1, offset } => (33, rd, rs1, 0, offset),
+            Instr::Lhu { rd, rs1, offset } => (34, rd, rs1, 0, offset),
+            Instr::Sb { rs1, rs2, offset } => (35, 0, rs1, rs2, offset),
+            Instr::Sh { rs1, rs2, offset } => (36, 0, rs1, rs2, offset),
         };
         DecodedFields {
             op,
@@ -111,14 +125,14 @@ impl Instr {
     }
 
     /// Injectively encode an instruction's opcode tag, registers, and immediate into `u128`.
-    /// Bit layout: `op[0..5) | rd[5..10) | rs1[10..15) | rs2[15..20) | imm[20..52)`.
+    /// Bit layout: `op[0..6) | rd[6..11) | rs1[11..16) | rs2[16..21) | imm[21..53)`.
     pub fn encode_u128(self) -> u128 {
         let d = self.decode();
         (d.op as u128)
-            | (((d.rd & 0x1f) as u128) << 5)
-            | (((d.rs1 & 0x1f) as u128) << 10)
-            | (((d.rs2 & 0x1f) as u128) << 15)
-            | ((d.imm as u128) << 20)
+            | (((d.rd & 0x1f) as u128) << 6)
+            | (((d.rs1 & 0x1f) as u128) << 11)
+            | (((d.rs2 & 0x1f) as u128) << 16)
+            | ((d.imm as u128) << 21)
     }
 
     /// True if the instruction writes its result to `rd`.
@@ -132,6 +146,8 @@ impl Instr {
                 | Instr::Bltu { .. }
                 | Instr::Bgeu { .. }
                 | Instr::Sw { .. }
+                | Instr::Sb { .. }
+                | Instr::Sh { .. }
                 | Instr::Halt
         )
     }
@@ -148,27 +164,66 @@ impl Instr {
     }
 }
 
-/// An RV32I program stored in read-only instruction memory starting at PC = 0.
+/// An RV32I program stored in read-only instruction memory starting at `base_pc`,
+/// beginning execution at `entry_pc`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Program {
+    pub base_pc: u32,
+    pub entry_pc: u32,
     pub instrs: Vec<Instr>,
 }
 
 impl Program {
     pub fn new(instrs: Vec<Instr>) -> Result<Self, VmError> {
+        Self::with_base_and_entry(0, 0, instrs)
+    }
+
+    pub fn with_base_and_entry(
+        base_pc: u32,
+        entry_pc: u32,
+        instrs: Vec<Instr>,
+    ) -> Result<Self, VmError> {
         if instrs.is_empty() {
             return Err(VmError::InvalidProgram("program cannot be empty".into()));
+        }
+        if (base_pc & 3) != 0 {
+            return Err(VmError::InvalidProgram(format!(
+                "base_pc {base_pc:#x} must be 4-byte aligned"
+            )));
+        }
+        if (entry_pc & 3) != 0 {
+            return Err(VmError::InvalidProgram(format!(
+                "entry_pc {entry_pc:#x} must be 4-byte aligned"
+            )));
+        }
+        let byte_len = u32::try_from(instrs.len())
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| VmError::InvalidProgram("program length overflows u32 bytes".into()))?;
+        let end_pc = base_pc
+            .checked_add(byte_len)
+            .ok_or_else(|| VmError::InvalidProgram("program address range overflows u32".into()))?;
+        if entry_pc < base_pc || entry_pc >= end_pc {
+            return Err(VmError::InvalidProgram(format!(
+                "entry_pc {entry_pc:#x} outside [{base_pc:#x}, {end_pc:#x})"
+            )));
         }
         for ins in &instrs {
             ins.validate()?;
         }
-        Ok(Self { instrs })
+        Ok(Self {
+            base_pc,
+            entry_pc,
+            instrs,
+        })
     }
 
-    /// Deterministic SHA-256 digest committing to the full instruction sequence.
+    /// Deterministic SHA-256 digest committing to `base_pc`, `entry_pc`, and the instruction sequence.
     pub fn program_digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"ligerito-vm-rv32i-prog-v1");
+        h.update(b"ligerito-vm-rv32i-prog-v2");
+        h.update(self.base_pc.to_le_bytes());
+        h.update(self.entry_pc.to_le_bytes());
         h.update((self.instrs.len() as u64).to_le_bytes());
         for ins in &self.instrs {
             h.update(ins.encode_u128().to_le_bytes());
@@ -199,6 +254,25 @@ impl Statement {
     pub fn validate(&self, program: &Program) -> Result<(), VmError> {
         if program.instrs.is_empty() {
             return Err(VmError::InvalidProgram("program cannot be empty".into()));
+        }
+        if (program.base_pc & 3) != 0 || (program.entry_pc & 3) != 0 {
+            return Err(VmError::InvalidProgram(
+                "program base_pc and entry_pc must be 4-byte aligned".into(),
+            ));
+        }
+        let prog_bytes = u32::try_from(program.instrs.len())
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| VmError::InvalidProgram("program length overflows u32 bytes".into()))?;
+        let prog_end = program
+            .base_pc
+            .checked_add(prog_bytes)
+            .ok_or_else(|| VmError::InvalidProgram("program address range overflows u32".into()))?;
+        if program.entry_pc < program.base_pc || program.entry_pc >= prog_end {
+            return Err(VmError::InvalidProgram(format!(
+                "program entry_pc {:#x} outside [{:#x}, {:#x})",
+                program.entry_pc, program.base_pc, prog_end
+            )));
         }
         for ins in &program.instrs {
             ins.validate()?;
@@ -259,7 +333,7 @@ impl Statement {
 
     pub fn transcript_digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"ligerito-vm-rv32i-stmt-v1");
+        h.update(b"ligerito-vm-rv32i-stmt-v2");
         h.update(self.program_digest);
         h.update((self.num_cycles as u64).to_le_bytes());
         for &r in &self.initial_regs {
@@ -371,18 +445,22 @@ pub fn execute(
         ram.insert(addr, (val, 0));
     }
 
-    let mut pc: u32 = 0;
+    let mut pc: u32 = program.entry_pc;
     let mut halted = false;
     let mut cycles = Vec::with_capacity(stmt.num_cycles);
 
     for t in 0..stmt.num_cycles {
-        if pc & 3 != 0 || (pc / 4) as usize >= program.instrs.len() {
+        if pc < program.base_pc || pc & 3 != 0 {
+            return Err(VmError::PcOutOfBounds { cycle: t, pc });
+        }
+        let pc_idx = ((pc - program.base_pc) / 4) as usize;
+        if pc_idx >= program.instrs.len() {
             return Err(VmError::PcOutOfBounds { cycle: t, pc });
         }
         let instr = if halted {
             Instr::Halt
         } else {
-            program.instrs[(pc / 4) as usize]
+            program.instrs[pc_idx]
         };
         let d = instr.decode();
         let rs1_idx = d.rs1 as usize;
@@ -501,6 +579,84 @@ pub fn execute(
                 mem_new_val = rs2_val;
                 mem_prev_ts = prev;
                 ram.insert(addr, (rs2_val, (t + 1) as u32));
+            }
+            Instr::Lb { .. } | Instr::Lbu { .. } => {
+                let addr = rs1_val.wrapping_add(imm_u);
+                let aligned = addr & !3;
+                let shift = (addr & 3) * 8;
+                let &(old, prev) = ram
+                    .get(&aligned)
+                    .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                let byte = ((old >> shift) & 0xff) as u8;
+                rd_write_val = if matches!(instr, Instr::Lb { .. }) {
+                    (byte as i8) as i32 as u32
+                } else {
+                    byte as u32
+                };
+                mem_active = true;
+                mem_addr = aligned;
+                mem_old_val = old;
+                mem_new_val = old;
+                mem_prev_ts = prev;
+                ram.insert(aligned, (old, (t + 1) as u32));
+            }
+            Instr::Lh { .. } | Instr::Lhu { .. } => {
+                let addr = rs1_val.wrapping_add(imm_u);
+                if addr & 1 != 0 {
+                    return Err(VmError::InvalidRamAccess { cycle: t, addr });
+                }
+                let aligned = addr & !3;
+                let shift = (addr & 2) * 8;
+                let &(old, prev) = ram
+                    .get(&aligned)
+                    .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                let half = ((old >> shift) & 0xffff) as u16;
+                rd_write_val = if matches!(instr, Instr::Lh { .. }) {
+                    (half as i16) as i32 as u32
+                } else {
+                    half as u32
+                };
+                mem_active = true;
+                mem_addr = aligned;
+                mem_old_val = old;
+                mem_new_val = old;
+                mem_prev_ts = prev;
+                ram.insert(aligned, (old, (t + 1) as u32));
+            }
+            Instr::Sb { .. } => {
+                let addr = rs1_val.wrapping_add(imm_u);
+                let aligned = addr & !3;
+                let shift = (addr & 3) * 8;
+                let &(old, prev) = ram
+                    .get(&aligned)
+                    .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                let mask = 0xffu32 << shift;
+                let new_val = (old & !mask) | ((rs2_val & 0xff) << shift);
+                mem_active = true;
+                mem_addr = aligned;
+                mem_old_val = old;
+                mem_new_val = new_val;
+                mem_prev_ts = prev;
+                ram.insert(aligned, (new_val, (t + 1) as u32));
+            }
+            Instr::Sh { .. } => {
+                let addr = rs1_val.wrapping_add(imm_u);
+                if addr & 1 != 0 {
+                    return Err(VmError::InvalidRamAccess { cycle: t, addr });
+                }
+                let aligned = addr & !3;
+                let shift = (addr & 2) * 8;
+                let &(old, prev) = ram
+                    .get(&aligned)
+                    .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                let mask = 0xffffu32 << shift;
+                let new_val = (old & !mask) | ((rs2_val & 0xffff) << shift);
+                mem_active = true;
+                mem_addr = aligned;
+                mem_old_val = old;
+                mem_new_val = new_val;
+                mem_prev_ts = prev;
+                ram.insert(aligned, (new_val, (t + 1) as u32));
             }
             Instr::Halt => {
                 halted = true;

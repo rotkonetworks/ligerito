@@ -2,10 +2,11 @@
 //!
 //! Supports standard little-endian RV32I ELF32 binaries (`ET_EXEC` / `EM_RISCV`),
 //! decoding the executable `PT_LOAD` segment directly into [`Program`] instructions.
-//! - `AUIPC` is lowered to `Instr::Lui` using the instruction's VM PC.
+//! - `AUIPC` is lowered to `Instr::Lui` using the instruction's linked VM PC.
+//! - `FENCE` / `FENCE.I` (`MISC-MEM`, opcode `0x0f`) lower to `NOP` (`addi x0, x0, 0`).
 //! - `ECALL` and `EBREAK` lower to `Instr::Halt`.
-//! - Unsupported extensions (compressed `RVC`, `M`, byte/halfword loads & stores, CSRs)
-//!   fail closed with [`VmError::InvalidInstruction`].
+//! - All base RV32I loads/stores (`LB`, `LH`, `LW`, `LBU`, `LHU`, `SB`, `SH`, `SW`) are supported.
+//! - Unsupported extensions (compressed `RVC`, `M`, CSRs) fail closed with [`VmError::InvalidInstruction`].
 
 use crate::isa::{Instr, Program, VmError};
 
@@ -99,26 +100,46 @@ pub fn decode_rv32i_word(word: u32, pc: u32) -> Result<Instr, VmError> {
                 ))),
             }
         }
-        // Loads (LW only)
+        // Loads (LB, LH, LW, LBU, LHU)
         0x03 => {
-            if funct3 != 2 {
-                return Err(VmError::InvalidInstruction(format!(
-                    "unsupported load funct3={funct3} (only LW supported) at pc={pc:#x}"
-                )));
-            }
             let offset = sign_extend(word >> 20, 12);
-            Ok(Instr::Lw { rd, rs1, offset })
-        }
-        // Stores (SW only)
-        0x23 => {
-            if funct3 != 2 {
-                return Err(VmError::InvalidInstruction(format!(
-                    "unsupported store funct3={funct3} (only SW supported) at pc={pc:#x}"
-                )));
+            match funct3 {
+                0 => Ok(Instr::Lb { rd, rs1, offset }),
+                1 => Ok(Instr::Lh { rd, rs1, offset }),
+                2 => Ok(Instr::Lw { rd, rs1, offset }),
+                4 => Ok(Instr::Lbu { rd, rs1, offset }),
+                5 => Ok(Instr::Lhu { rd, rs1, offset }),
+                _ => Err(VmError::InvalidInstruction(format!(
+                    "unsupported load funct3={funct3} at pc={pc:#x}"
+                ))),
             }
+        }
+        // Stores (SB, SH, SW)
+        0x23 => {
             let imm = (((word >> 25) & 0x7f) << 5) | ((word >> 7) & 0x1f);
             let offset = sign_extend(imm, 12);
-            Ok(Instr::Sw { rs1, rs2, offset })
+            match funct3 {
+                0 => Ok(Instr::Sb { rs1, rs2, offset }),
+                1 => Ok(Instr::Sh { rs1, rs2, offset }),
+                2 => Ok(Instr::Sw { rs1, rs2, offset }),
+                _ => Err(VmError::InvalidInstruction(format!(
+                    "unsupported store funct3={funct3} at pc={pc:#x}"
+                ))),
+            }
+        }
+        // MISC-MEM (FENCE / FENCE.I) -> NOP (single-hart deterministic memory)
+        0x0f => {
+            if funct3 == 0 || funct3 == 1 {
+                Ok(Instr::Addi {
+                    rd: 0,
+                    rs1: 0,
+                    imm: 0,
+                })
+            } else {
+                Err(VmError::InvalidInstruction(format!(
+                    "unsupported MISC-MEM funct3={funct3} at pc={pc:#x}"
+                )))
+            }
         }
         // OP-IMM (I-type)
         0x13 => {
@@ -274,7 +295,38 @@ pub fn encode_rv32i_word(instr: Instr) -> Result<u32, VmError> {
                 | 0x6f)
         }
         Instr::Jalr { rd, rs1, offset } => encode_i(0x67, rd, 0, rs1, offset),
+        Instr::Lb { rd, rs1, offset } => encode_i(0x03, rd, 0, rs1, offset),
+        Instr::Lh { rd, rs1, offset } => encode_i(0x03, rd, 1, rs1, offset),
         Instr::Lw { rd, rs1, offset } => encode_i(0x03, rd, 2, rs1, offset),
+        Instr::Lbu { rd, rs1, offset } => encode_i(0x03, rd, 4, rs1, offset),
+        Instr::Lhu { rd, rs1, offset } => encode_i(0x03, rd, 5, rs1, offset),
+        Instr::Sb { rs1, rs2, offset } => {
+            if !(-2048..=2047).contains(&offset) {
+                return Err(VmError::InvalidInstruction(format!(
+                    "SB offset {offset} out of 12-bit signed range"
+                )));
+            }
+            let o = (offset as u32) & 0xfff;
+            Ok((((o >> 5) & 0x7f) << 25)
+                | ((rs2 as u32 & 0x1f) << 20)
+                | ((rs1 as u32 & 0x1f) << 15)
+                | ((o & 0x1f) << 7)
+                | 0x23)
+        }
+        Instr::Sh { rs1, rs2, offset } => {
+            if !(-2048..=2047).contains(&offset) {
+                return Err(VmError::InvalidInstruction(format!(
+                    "SH offset {offset} out of 12-bit signed range"
+                )));
+            }
+            let o = (offset as u32) & 0xfff;
+            Ok((((o >> 5) & 0x7f) << 25)
+                | ((rs2 as u32 & 0x1f) << 20)
+                | ((rs1 as u32 & 0x1f) << 15)
+                | (1 << 12)
+                | ((o & 0x1f) << 7)
+                | 0x23)
+        }
         Instr::Sw { rs1, rs2, offset } => {
             if !(-2048..=2047).contains(&offset) {
                 return Err(VmError::InvalidInstruction(format!(
@@ -464,6 +516,11 @@ impl Program {
                 "executable segment size {p_filesz} must be non-zero and 4-byte aligned"
             )));
         }
+        if (p_vaddr & 3) != 0 {
+            return Err(VmError::InvalidProgram(format!(
+                "executable segment p_vaddr {p_vaddr:#x} is not 4-byte aligned"
+            )));
+        }
         let seg_end = p_offset
             .checked_add(p_filesz)
             .ok_or_else(|| VmError::InvalidProgram("ELF segment bounds overflow".into()))?;
@@ -484,35 +541,11 @@ impl Program {
             )));
         }
 
-        let need_trampoline = e_entry > p_vaddr;
         let word_count = p_filesz / 4;
-        let mut instrs = Vec::with_capacity(word_count + usize::from(need_trampoline));
-        if need_trampoline {
-            let entry_off = e_entry - p_vaddr;
-            instrs.push(Instr::Jal {
-                rd: 0,
-                offset: (entry_off.wrapping_add(4)) as i32,
-            });
-        }
+        let mut instrs = Vec::with_capacity(word_count);
         for (i, chunk) in seg_bytes.chunks_exact(4).enumerate() {
             let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let opcode = word & 0x7f;
-            if opcode == 0x67 && (p_vaddr != 0 || need_trampoline) {
-                return Err(VmError::InvalidProgram(
-                    "JALR in executable segment linked at non-zero p_vaddr or with entry trampoline is unsupported".into(),
-                ));
-            }
-            if opcode == 0x6f && (p_vaddr != 0 || need_trampoline) && ((word >> 7) & 0x1f) != 0 {
-                return Err(VmError::InvalidProgram(
-                    "JAL with rd != x0 is unsupported when linked at non-zero p_vaddr or with an entry trampoline".into(),
-                ));
-            }
             let linked_vaddr = p_vaddr.wrapping_add((i as u32).wrapping_mul(4));
-            if opcode == 0x17 && (p_vaddr != 0 || need_trampoline) {
-                return Err(VmError::InvalidProgram(
-                    "AUIPC is unsupported when linked at non-zero p_vaddr or with an entry trampoline".into(),
-                ));
-            }
             instrs.push(decode_rv32i_word(word, linked_vaddr)?);
         }
 
@@ -561,7 +594,7 @@ impl Program {
             }
         }
         let ram: Vec<(u32, u32)> = ram_map.into_iter().collect();
-        Ok((Self::new(instrs)?, ram))
+        Ok((Self::with_base_and_entry(p_vaddr, e_entry, instrs)?, ram))
     }
 }
 
@@ -605,6 +638,12 @@ mod tests {
             Instr::Jalr { rd: 0, rs1: 1, offset: 0 },
             Instr::Lw { rd: 5, rs1: 2, offset: 12 },
             Instr::Sw { rs1: 2, rs2: 5, offset: -4 },
+            Instr::Lb { rd: 6, rs1: 2, offset: 1 },
+            Instr::Lh { rd: 7, rs1: 2, offset: 2 },
+            Instr::Lbu { rd: 8, rs1: 2, offset: 3 },
+            Instr::Lhu { rd: 9, rs1: 2, offset: -2 },
+            Instr::Sb { rs1: 2, rs2: 6, offset: 5 },
+            Instr::Sh { rs1: 2, rs2: 7, offset: -6 },
             Instr::Halt,
         ];
         for (i, ins) in samples.into_iter().enumerate() {
@@ -617,6 +656,15 @@ mod tests {
         assert_eq!(
             decode_rv32i_word(auipc, 0x20).unwrap(),
             Instr::Lui { rd: 5, imm: 0x1020 }
+        );
+        // FENCE and FENCE.I lower to NOP.
+        assert_eq!(
+            decode_rv32i_word(0x0ff0_000f, 0).unwrap(),
+            Instr::Addi { rd: 0, rs1: 0, imm: 0 }
+        );
+        assert_eq!(
+            decode_rv32i_word(0x0000_100f, 0).unwrap(),
+            Instr::Addi { rd: 0, rs1: 0, imm: 0 }
         );
         // EBREAK also lowers to Halt.
         assert_eq!(decode_rv32i_word(0x0010_0073, 0).unwrap(), Instr::Halt);
@@ -633,10 +681,15 @@ mod tests {
         bad_mach[18..20].copy_from_slice(&62u16.to_le_bytes()); // x86_64
         assert!(Program::from_elf(&bad_mach).is_err());
 
-        // LB (funct3=0, opcode=0x03) must be rejected.
-        let lb_word = (0u32 << 20) | (1 << 15) | (0 << 12) | (2 << 7) | 0x03;
-        let bad_op = build_minimal_rv32i_elf(&[lb_word, 0x0000_0073]);
-        assert!(Program::from_elf(&bad_op).is_err());
+        // Unsupported load funct3=3 (LD) must be rejected.
+        let ld_word = (0u32 << 20) | (1 << 15) | (3 << 12) | (2 << 7) | 0x03;
+        let bad_load = build_minimal_rv32i_elf(&[ld_word, 0x0000_0073]);
+        assert!(Program::from_elf(&bad_load).is_err());
+
+        // M-extension MUL (funct7=0x01, funct3=0, opcode=0x33) must be rejected.
+        let mul_word = (0x01u32 << 25) | (2 << 20) | (1 << 15) | (0 << 12) | (3 << 7) | 0x33;
+        let bad_mul = build_minimal_rv32i_elf(&[mul_word, 0x0000_0073]);
+        assert!(Program::from_elf(&bad_mul).is_err());
 
         // Non-ET_EXEC must be rejected.
         let mut bad_type = build_minimal_rv32i_elf(&[0x0000_0073]);
@@ -705,6 +758,8 @@ mod tests {
         assert!(stmt.validate(&prog).is_err());
         stmt.advice_words = 1;
         let bad_prog = Program {
+            base_pc: 0,
+            entry_pc: 0,
             instrs: vec![Instr::Add { rd: 65, rs1: 0, rs2: 3 }],
         };
         stmt.program_digest = bad_prog.program_digest();
@@ -712,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn elf_rejects_auipc_when_relocated_and_misaligned_entry() {
+    fn elf_supports_relocated_base_entry_auipc_jal_jalr_and_rejects_misaligned() {
         let build_exec_elf = |p_vaddr: u32, e_entry: u32, words: &[u32]| -> Vec<u8> {
             let ehdr_len = 52usize;
             let phdr_len = 32usize;
@@ -746,23 +801,46 @@ mod tests {
             out
         };
 
-        // AUIPC targeting outside the executable segment (data address far above 0x1000) must still be rejected.
-        let auipc_x1_far = 0x5000_0000u32 | (1u32 << 7) | 0x17u32;
+        // Relocated executable segment at 0x0001_0000 with e_entry = 0x0001_0008:
+        // 0x10000: fn: addi x10, x10, 7
+        // 0x10004:     jalr x0, x1, 0
+        // 0x10008: _start: auipc x5, 0x1000  -> 0x10008 + 0x1000 = 0x11008
+        // 0x1000c:         jal x1, -12       -> calls fn at 0x10000, ra=0x10010
+        // 0x10010:         ecall
+        let fn_body = encode_rv32i_word(Instr::Addi { rd: 10, rs1: 10, imm: 7 }).unwrap();
+        let ret = encode_rv32i_word(Instr::Jalr { rd: 0, rs1: 1, offset: 0 }).unwrap();
+        let auipc_x5 = 0x0000_1000u32 | (5u32 << 7) | 0x17u32;
+        let call_fn = encode_rv32i_word(Instr::Jal { rd: 1, offset: -12 }).unwrap();
         let halt = encode_rv32i_word(Instr::Halt).unwrap();
-        let elf_reloc_auipc = build_exec_elf(0x1000, 0x1000, &[auipc_x1_far, halt]);
-        assert!(Program::from_elf(&elf_reloc_auipc).is_err());
+        let elf_reloc = build_exec_elf(0x0001_0000, 0x0001_0008, &[fn_body, ret, auipc_x5, call_fn, halt]);
+        let prog = Program::from_elf(&elf_reloc).unwrap();
+        assert_eq!(prog.base_pc, 0x0001_0000);
+        assert_eq!(prog.entry_pc, 0x0001_0008);
+        assert_eq!(prog.instrs[2], Instr::Lui { rd: 5, imm: 0x0001_1008 });
 
-        // AUIPC with entry trampoline (p_vaddr == 0, e_entry == 4) must also be rejected.
-        let elf_trampoline_auipc = build_exec_elf(0, 4, &[halt, auipc_x1_far, halt]);
-        assert!(Program::from_elf(&elf_trampoline_auipc).is_err());
+        let mut expected = [0u32; 32];
+        expected[1] = 0x0001_0010;
+        expected[5] = 0x0001_1008;
+        expected[10] = 7;
+        let stmt = Statement {
+            program_digest: prog.program_digest(),
+            num_cycles: 8,
+            initial_regs: [0u32; 32],
+            public_initial_ram: vec![],
+            expected_final_regs: expected,
+            expected_public_final_ram: vec![],
+            advice_base_addr: 0x2000,
+            advice_words: 0,
+        };
+        let trace = execute(&prog, &stmt, &[]).unwrap();
+        assert_eq!(trace.final_regs[10], 7);
+        let proof = prove_vm(&prog, &stmt, &[], ZkMode::Fast, AdmissionPolicy::Release128, 12).unwrap();
+        assert!(verify_vm(&prog, &stmt, &proof, AdmissionPolicy::Release128).unwrap());
 
-        // AUIPC at p_vaddr == 0 with no trampoline remains accepted.
-        let elf_ok = build_exec_elf(0, 0, &[auipc_x1_far, halt]);
-        assert!(Program::from_elf(&elf_ok).is_ok());
-
-        // Misaligned e_entry must be rejected.
-        let elf_misaligned = build_exec_elf(0x1000, 0x1002, &[halt, halt]);
-        assert!(Program::from_elf(&elf_misaligned).is_err());
+        // Misaligned p_vaddr, misaligned e_entry, and out-of-range e_entry must still be rejected.
+        assert!(Program::from_elf(&build_exec_elf(0x1002, 0x1002, &[halt, halt])).is_err());
+        assert!(Program::from_elf(&build_exec_elf(0x1000, 0x1002, &[halt, halt])).is_err());
+        assert!(Program::from_elf(&build_exec_elf(0x1000, 0x2000, &[halt, halt])).is_err());
     }
 
     #[test]

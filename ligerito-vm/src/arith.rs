@@ -47,6 +47,12 @@ const OP_JALR: usize = 27;
 const OP_LW: usize = 28;
 const OP_SW: usize = 29;
 const OP_HALT: usize = 30;
+const OP_LB: usize = 31;
+const OP_LH: usize = 32;
+const OP_LBU: usize = 33;
+const OP_LHU: usize = 34;
+const OP_SB: usize = 35;
+const OP_SH: usize = 36;
 
 /// Per-cycle tuples exposed from Phase 1 to Phase 2 offline memory checking.
 #[derive(Clone, Debug)]
@@ -286,25 +292,27 @@ pub fn synthesize_phase1(
     let mut cycles_io = Vec::with_capacity(stmt.num_cycles);
 
     // Precompute encoded program words for ROM lookup.
-    let rom_pcs: Vec<F> = (0..num_prog).map(|i| fe((i as u128) * 4)).collect();
+    let rom_pcs: Vec<F> = (0..num_prog)
+        .map(|i| fe((program.base_pc as u128) + (i as u128) * 4))
+        .collect();
     let rom_words: Vec<F> = program.instrs.iter().map(|ins| fe(ins.encode_u128())).collect();
 
     for t in 0..stmt.num_cycles {
         let rec = trace.map(|tr| &tr.cycles[t]);
 
         // 1. PC and ROM fetch
-        let pc_val = rec.map_or(0, |r| r.pc);
+        let pc_val = rec.map_or(program.entry_pc, |r| r.pc);
         let pc_bits = cs.alloc_u32_bits(pc_val);
         let pc_var = cs.alloc_packed_bits(&pc_bits);
 
         if let Some(p_next) = prev_next_pc_var {
             cs.enforce_eq(Lin::var(pc_var), Lin::var(p_next));
         } else {
-            cs.enforce_zero(Lin::var(pc_var));
+            cs.enforce_eq(Lin::var(pc_var), Lin::constant(fe(program.entry_pc as u128)));
         }
 
         // Exact one-hot ROM selector tied to `pc_bits`.
-        let pc_idx = (pc_val / 4) as usize;
+        let pc_idx = (pc_val.wrapping_sub(program.base_pc) / 4) as usize;
         let mut sel_pc = Vec::with_capacity(num_prog);
         let mut rom_pc_lin = Lin::zero();
         let mut rom_word_lin = Lin::zero();
@@ -343,10 +351,10 @@ pub fn synthesize_phase1(
         let imm_bits_v = cs.alloc_u32_bits(imm_u32);
 
         let decoded_enc = op_enc_lin
-            .add(&pack_bits_shifted(&rd_bits_v, 5))
-            .add(&pack_bits_shifted(&rs1_bits_v, 10))
-            .add(&pack_bits_shifted(&rs2_bits_v, 15))
-            .add(&pack_bits_shifted(&imm_bits_v, 20));
+            .add(&pack_bits_shifted(&rd_bits_v, 6))
+            .add(&pack_bits_shifted(&rs1_bits_v, 11))
+            .add(&pack_bits_shifted(&rs2_bits_v, 16))
+            .add(&pack_bits_shifted(&imm_bits_v, 21));
         cs.enforce_eq(Lin::var(instr_word), decoded_enc);
 
         // Final cycle MUST be Halt.
@@ -397,12 +405,12 @@ pub fn synthesize_phase1(
         let rd_prev_ts = cs.alloc_packed_bits(&rd_pts_bits);
         enforce_lt_const(cs, &rd_pts_bits, rd_pts_u32, (3 * t + 3) as u32);
 
-        // 4. Select operand B (`imm` for I-type / Jalr / Lw / Sw, else `rs2`).
+        // 4. Select operand B (`imm` for I-type / Jalr / loads / stores, else `rs2`).
         let use_imm_lin = op_sum(
             &sel_op,
             &[
                 OP_ADDI, OP_XORI, OP_ORI, OP_ANDI, OP_SLLI, OP_SRLI, OP_SRAI, OP_SLTI, OP_SLTIU,
-                OP_JALR, OP_LW, OP_SW,
+                OP_JALR, OP_LW, OP_LB, OP_LH, OP_LBU, OP_LHU, OP_SW, OP_SB, OP_SH,
             ],
         );
         let use_imm_var = cs.alloc(use_imm_lin.eval(&cs.values));
@@ -421,7 +429,13 @@ pub fn synthesize_phase1(
                     | OP_SLTIU
                     | OP_JALR
                     | OP_LW
+                    | OP_LB
+                    | OP_LH
+                    | OP_LBU
+                    | OP_LHU
                     | OP_SW
+                    | OP_SB
+                    | OP_SH
             );
         let op_b_val = if use_imm_b { imm_u32 } else { rs2_val_u32 };
         let mut op_b_bits = [0usize; 32];
@@ -561,22 +575,37 @@ pub fn synthesize_phase1(
         let next_pc_var = cs.select(sel_op[OP_HALT], Lin::var(pc_var), Lin::var(npc_2));
         prev_next_pc_var = Some(next_pc_var);
 
-        // 9. RAM access (Lw / Sw)
-        let mem_active_lin = Lin::var(sel_op[OP_LW]).add_var(sel_op[OP_SW]);
+        // 9. RAM access (Lw / Lb / Lh / Lbu / Lhu / Sw / Sb / Sh)
+        let mem_active_lin = op_sum(
+            &sel_op,
+            &[
+                OP_LW, OP_LB, OP_LH, OP_LBU, OP_LHU, OP_SW, OP_SB, OP_SH,
+            ],
+        );
         let mem_active = cs.alloc(mem_active_lin.eval(&cs.values));
         cs.enforce_eq(Lin::var(mem_active), mem_active_lin);
         let mem_inactive = Lin::var(mem_active).add_const(F::one());
 
         let mem_addr = cs.alloc(rec.map_or(F::zero(), |r| fe(r.mem_addr as u128)));
-        let mem_old_val = cs.alloc(rec.map_or(F::zero(), |r| fe(r.mem_old_val as u128)));
+        let mem_old_u32 = rec.map_or(0, |r| r.mem_old_val);
+        let mem_old_bits = cs.alloc_u32_bits(mem_old_u32);
+        let mem_old_val = cs.alloc_packed_bits(&mem_old_bits);
         let mem_pts_u32 = rec.map_or(0, |r| r.mem_prev_ts);
         let mem_pts_bits = alloc_bits_n(cs, mem_pts_u32, ts_bits);
         let mem_prev_ts = cs.alloc_packed_bits(&mem_pts_bits);
 
-        // Active: addr == rs1 + imm, 4-byte aligned, prev_ts < t + 1.
-        cs.enforce_eq_if(Lin::var(mem_active), Lin::var(mem_addr), Lin::var(add_sub_val));
-        cs.constrain(Lin::var(mem_active), Lin::var(sum_bits[0]), Lin::zero());
-        cs.constrain(Lin::var(mem_active), Lin::var(sum_bits[1]), Lin::zero());
+        // Alignment checks per access width.
+        let is_word_mem = op_sum(&sel_op, &[OP_LW, OP_SW]);
+        let is_half_mem = op_sum(&sel_op, &[OP_LH, OP_LHU, OP_SH]);
+        cs.constrain(is_word_mem.clone(), Lin::var(sum_bits[0]), Lin::zero());
+        cs.constrain(is_word_mem, Lin::var(sum_bits[1]), Lin::zero());
+        cs.constrain(is_half_mem, Lin::var(sum_bits[0]), Lin::zero());
+
+        // Word-aligned effective address `(rs1 + imm) & !3` in GF(2^128) monomial basis.
+        let aligned_addr_lin = Lin::var(add_sub_val)
+            .add_var(sum_bits[0])
+            .add_scaled(sum_bits[1], fe(2));
+        cs.enforce_eq_if(Lin::var(mem_active), Lin::var(mem_addr), aligned_addr_lin);
         enforce_lt_const(cs, &mem_pts_bits, mem_pts_u32, (t + 1) as u32);
 
         // Inactive: zero canonical fields so no garbage floats in witness.
@@ -584,9 +613,93 @@ pub fn synthesize_phase1(
         cs.constrain(mem_inactive.clone(), Lin::var(mem_old_val), Lin::zero());
         cs.constrain(mem_inactive, Lin::var(mem_prev_ts), Lin::zero());
 
-        let mem_new_val = cs.select(sel_op[OP_SW], Lin::var(rs2_val), Lin::var(mem_old_val));
+        // Sub-word load extraction: byte mux (2-level on sum_bits[0], sum_bits[1]) and half mux (sum_bits[1]).
+        let mut sel_byte = [0usize; 8];
+        for b in 0..8 {
+            let lo_half = cs.select(
+                sum_bits[0],
+                Lin::var(mem_old_bits[8 + b]),
+                Lin::var(mem_old_bits[b]),
+            );
+            let hi_half = cs.select(
+                sum_bits[0],
+                Lin::var(mem_old_bits[24 + b]),
+                Lin::var(mem_old_bits[16 + b]),
+            );
+            sel_byte[b] = cs.select(sum_bits[1], Lin::var(hi_half), Lin::var(lo_half));
+        }
+        let mut sel_half = [0usize; 16];
+        for b in 0..16 {
+            sel_half[b] = cs.select(
+                sum_bits[1],
+                Lin::var(mem_old_bits[16 + b]),
+                Lin::var(mem_old_bits[b]),
+            );
+        }
+        let lbu_lin = cs.pack_bits(&sel_byte);
+        let lb_lin = lbu_lin.clone().add_scaled(sel_byte[7], fe(0xffff_ff00));
+        let lhu_lin = cs.pack_bits(&sel_half);
+        let lh_lin = lhu_lin.clone().add_scaled(sel_half[15], fe(0xffff_0000));
 
-        // 10. Dispatch rd_write_val across the 10 mutually exclusive result classes.
+        // Sub-word store write-merge: exact mutually-exclusive lane deltas over char 2.
+        let lane3 = cs.mul(Lin::var(sum_bits[1]), Lin::var(sum_bits[0]));
+        let lane2 = Lin::var(sum_bits[1]).add_var(lane3);
+        let lane1 = Lin::var(sum_bits[0]).add_var(lane3);
+        let lane0 = Lin::constant(F::one())
+            .add_var(sum_bits[0])
+            .add_var(sum_bits[1])
+            .add_var(lane3);
+
+        let sb_l0 = cs.mul(Lin::var(sel_op[OP_SB]), lane0);
+        let sb_l1 = cs.mul(Lin::var(sel_op[OP_SB]), lane1);
+        let sb_l2 = cs.mul(Lin::var(sel_op[OP_SB]), lane2);
+        let sb_l3 = cs.mul(Lin::var(sel_op[OP_SB]), Lin::var(lane3));
+        let sh_lo = cs.mul(
+            Lin::var(sel_op[OP_SH]),
+            Lin::var(sum_bits[1]).add_const(F::one()),
+        );
+        let sh_hi = cs.mul(Lin::var(sel_op[OP_SH]), Lin::var(sum_bits[1]));
+
+        let d_sw = cs.mul(
+            Lin::var(sel_op[OP_SW]),
+            Lin::var(rs2_val).add_var(mem_old_val),
+        );
+        let d_sb0 = cs.mul(
+            Lin::var(sb_l0),
+            pack_bits_shifted(&rs2_bits[0..8], 0).add(&pack_bits_shifted(&mem_old_bits[0..8], 0)),
+        );
+        let d_sb1 = cs.mul(
+            Lin::var(sb_l1),
+            pack_bits_shifted(&rs2_bits[0..8], 8).add(&pack_bits_shifted(&mem_old_bits[8..16], 8)),
+        );
+        let d_sb2 = cs.mul(
+            Lin::var(sb_l2),
+            pack_bits_shifted(&rs2_bits[0..8], 16).add(&pack_bits_shifted(&mem_old_bits[16..24], 16)),
+        );
+        let d_sb3 = cs.mul(
+            Lin::var(sb_l3),
+            pack_bits_shifted(&rs2_bits[0..8], 24).add(&pack_bits_shifted(&mem_old_bits[24..32], 24)),
+        );
+        let d_sh0 = cs.mul(
+            Lin::var(sh_lo),
+            pack_bits_shifted(&rs2_bits[0..16], 0).add(&pack_bits_shifted(&mem_old_bits[0..16], 0)),
+        );
+        let d_sh1 = cs.mul(
+            Lin::var(sh_hi),
+            pack_bits_shifted(&rs2_bits[0..16], 16).add(&pack_bits_shifted(&mem_old_bits[16..32], 16)),
+        );
+        let mem_new_lin = Lin::var(mem_old_val)
+            .add_var(d_sw)
+            .add_var(d_sb0)
+            .add_var(d_sb1)
+            .add_var(d_sb2)
+            .add_var(d_sb3)
+            .add_var(d_sh0)
+            .add_var(d_sh1);
+        let mem_new_val = cs.alloc(mem_new_lin.eval(&cs.values));
+        cs.enforce_eq(Lin::var(mem_new_val), mem_new_lin);
+
+        // 10. Dispatch rd_write_val across the mutually exclusive result classes.
         let s_add = cs.mul(op_sum(&sel_op, &[OP_ADD, OP_SUB, OP_ADDI]), Lin::var(add_sub_val));
         let s_xor = cs.mul(op_sum(&sel_op, &[OP_XOR, OP_XORI]), Lin::var(xor_val));
         let s_or = cs.mul(op_sum(&sel_op, &[OP_OR, OP_ORI]), Lin::var(or_val));
@@ -603,6 +716,10 @@ pub fn synthesize_phase1(
         let s_lui = cs.mul(Lin::var(sel_op[OP_LUI]), Lin::var(imm_var));
         let s_jmp = cs.mul(op_sum(&sel_op, &[OP_JAL, OP_JALR]), Lin::var(pc_p4_val));
         let s_lw = cs.mul(Lin::var(sel_op[OP_LW]), Lin::var(mem_old_val));
+        let s_lb = cs.mul(Lin::var(sel_op[OP_LB]), lb_lin);
+        let s_lbu = cs.mul(Lin::var(sel_op[OP_LBU]), lbu_lin);
+        let s_lh = cs.mul(Lin::var(sel_op[OP_LH]), lh_lin);
+        let s_lhu = cs.mul(Lin::var(sel_op[OP_LHU]), lhu_lin);
 
         let rd_write_lin = Lin::var(s_add)
             .add_var(s_xor)
@@ -613,14 +730,18 @@ pub fn synthesize_phase1(
             .add_var(s_sltu)
             .add_var(s_lui)
             .add_var(s_jmp)
-            .add_var(s_lw);
+            .add_var(s_lw)
+            .add_var(s_lb)
+            .add_var(s_lbu)
+            .add_var(s_lh)
+            .add_var(s_lhu);
 
         let writes_rd_lin = op_sum(
             &sel_op,
             &[
                 OP_ADD, OP_SUB, OP_XOR, OP_OR, OP_AND, OP_SLL, OP_SRL, OP_SRA, OP_SLT, OP_SLTU,
                 OP_ADDI, OP_XORI, OP_ORI, OP_ANDI, OP_SLLI, OP_SRLI, OP_SRAI, OP_SLTI, OP_SLTIU,
-                OP_LUI, OP_JAL, OP_JALR, OP_LW,
+                OP_LUI, OP_JAL, OP_JALR, OP_LW, OP_LB, OP_LH, OP_LBU, OP_LHU,
             ],
         );
         let do_write = cs.mul(writes_rd_lin, rd_is_nonzero);
