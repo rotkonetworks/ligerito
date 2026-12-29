@@ -509,7 +509,7 @@ impl IntegerR1cs {
     }
 
     /// Prove satisfaction over `Z` by committing `f` via Ligerito **FIRST**, then sampling
-    /// two distinct fingerprinting primes `(q1, q2)` strictly post-commit (~122-bit soundness).
+    /// two distinct fingerprinting primes `(q1, q2)` strictly post-commit (~110-bit joint soundness).
     pub fn prove(
         &self,
         f: &[u64],
@@ -561,6 +561,13 @@ impl IntegerR1cs {
             || proof.pcs_proof.l2 != self.num_lanes
         {
             return Ok(false);
+        }
+        for pb in &self.public_bindings {
+            if pb.var >= self.rows_f || pb.values.len() != self.num_lanes {
+                return Err(BitzError::InvalidParams(
+                    "public_binding out of bounds for instance shape".into(),
+                ));
+            }
         }
         let l1 = (self.rows_f * self.bits_per_elem).next_power_of_two();
         BitzPcs::verify_post_commit_claims(
