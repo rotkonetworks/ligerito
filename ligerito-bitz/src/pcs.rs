@@ -4,15 +4,19 @@
 //! by bit-decomposing every integer into `B` rows over `{0, 1}`, padding rows to `l1 = 2^{r1}`,
 //! packing columns (`l2 = 2^{r2} >= 32`) into `BinaryElem32`, and committing via `ligerito`.
 //!
-//! Proves any tensor-decomposed modular linear claim:
-//!   `<f, v1 ⊗ v2> ≡ mu  (mod q)`
-//! with **free `B`-bit range checks** guaranteed by the bit-width commitment.
+//! Supports BOTH:
+//! - Single tensor-IP opening ([`BitzPcs::prove_tensor_ip`]) with `(v1, v2)` bound into Fiat-Shamir
+//!   and strict `is_prime_u64(q)` enforcement.
+//! - **Post-commit multi-claim openings** ([`BitzPcs::prove_post_commit_claims`]) where the prover
+//!   commits to `Pack32(bits(f))` **FIRST**, absorbs the Merkle `root`, and ONLY THEN samples
+//!   fingerprinting primes `(q1, q2)` or NTT roots `alpha_i` inside the callback — closing all `k`
+//!   claims in **1 single `GrindedLigeritoProof`**!
 
 use ligerito::{
     admit, prove_grinded_with_post_commit_linear_claims, prover_config_narrow_r8,
     queries_for_bits_udr_grinded, verifier_config_narrow_r8,
     verify_grinded_with_post_commit_linear_claims, AdmissionPolicy, FiatShamir,
-    GrindedLigeritoProof, Transcript,
+    GrindedLigeritoProof, LinearClaim, Transcript,
 };
 use ligerito_binary_fields::{BinaryElem128 as F, BinaryElem32 as T};
 use serde::{Deserialize, Serialize};
@@ -22,7 +26,7 @@ use crate::gkr::{
     absorb_f, challenge, generator, pow_u128, prove_batched_grand_product,
     verify_batched_grand_product, GkrGrandProductProof,
 };
-use crate::prime::{mod_add, mod_mul};
+use crate::prime::{is_prime_u64, mod_add, mod_mul};
 use crate::ring_switch::{pack_bits_matrix, ring_switch_claim};
 
 pub const DEFAULT_GRIND_BITS: u32 = 12;
@@ -41,7 +45,52 @@ pub enum BitzError {
     VerifyFailed(String),
 }
 
-/// Complete BitZ-PCS opening proof backed by a single `GrindedLigeritoProof`.
+/// One modular tensor-IP claim `<f, v1 ⊗ v2> ≡ mu (mod q)` generated strictly AFTER commitment.
+#[derive(Clone, Debug)]
+pub struct PostCommitClaim {
+    pub q: u64,
+    pub v1: Vec<u64>,
+    pub v2: Vec<u64>,
+    pub mu: u64,
+}
+
+/// Proof data for one opened tensor-IP claim inside a [`BitzMultiClaimProof`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BitzClaimOpening {
+    /// Per-column integer lifts `mu_j = sum_i u1[i] * bits[i, j]` in `Z`.
+    pub col_mu: Vec<u128>,
+    pub gkr: GkrGrandProductProof,
+}
+
+/// Complete BitZ-PCS multi-claim opening proof backed by **1** `GrindedLigeritoProof`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BitzMultiClaimProof {
+    pub bits_per_elem: usize,
+    pub rows_f: usize,
+    pub l2: usize,
+    pub r1: usize,
+    pub r2: usize,
+    pub log_poly: u32,
+    pub queries: u32,
+    pub grind_bits: u32,
+    pub openings: Vec<BitzClaimOpening>,
+    pub pcs: GrindedLigeritoProof<T, F>,
+}
+
+impl BitzMultiClaimProof {
+    pub fn byte_size(&self) -> usize {
+        let mut s = 64 + self.pcs.size_of();
+        for op in &self.openings {
+            s += op.col_mu.len() * 16 + op.gkr.col_claims.len() * 16;
+            for lp in &op.gkr.layers {
+                s += lp.rounds.len() * 64 + 32;
+            }
+        }
+        s
+    }
+}
+
+/// Complete BitZ-PCS single-claim opening proof backed by 1 `GrindedLigeritoProof`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BitzTensorIpProof {
     pub bits_per_elem: usize,
@@ -51,7 +100,6 @@ pub struct BitzTensorIpProof {
     pub log_poly: u32,
     pub queries: u32,
     pub grind_bits: u32,
-    /// Per-column integer lifts `mu_j = sum_i u1[i] * bits[i, j]` in `Z`.
     pub col_mu: Vec<u128>,
     pub gkr: GkrGrandProductProof,
     pub pcs: GrindedLigeritoProof<T, F>,
@@ -143,8 +191,8 @@ fn select_queries(policy: AdmissionPolicy, grind_bits: u32) -> Result<usize, Bit
 }
 
 fn validate_prime_no_overflow(q: u64, l1: usize) -> Result<(), BitzError> {
-    if q < 2 {
-        return Err(BitzError::InvalidParams("prime q must be >= 2".into()));
+    if !is_prime_u64(q) {
+        return Err(BitzError::InvalidParams(format!("modulus q={q} must be prime")));
     }
     // Need `(q - 1) * l1 < 2^128 - 1` so `g^{mu_j}` is injective on `[0, (q - 1) * l1]`.
     let max_sum = ((q - 1) as u128).checked_mul(l1 as u128);
@@ -156,11 +204,257 @@ fn validate_prime_no_overflow(q: u64, l1: usize) -> Result<(), BitzError> {
     Ok(())
 }
 
+fn absorb_claim_params(fs: &mut FiatShamir, q: u64, mu: u64, v1: &[u64], v2: &[u64]) {
+    let mut buf = Vec::with_capacity(16 + (v1.len() + v2.len()) * 8);
+    buf.extend_from_slice(&q.to_le_bytes());
+    buf.extend_from_slice(&(mu % q).to_le_bytes());
+    for &x in v1 {
+        buf.extend_from_slice(&(x % q).to_le_bytes());
+    }
+    for &x in v2 {
+        buf.extend_from_slice(&(x % q).to_le_bytes());
+    }
+    fs.absorb_bytes(b"bitz-claim-params", &buf);
+}
+
 /// BitZ polynomial commitment prover/verifier backed by Ligerito over `GF(2^128)`.
 pub struct BitzPcs;
 
 impl BitzPcs {
-    /// Prove `<f, v1 ⊗ v2> ≡ mu (mod q)` for `f in [0, 2^bits_per_elem - 1]^{rows_f * l2}`.
+    /// Commit to `f` (`rows_f x l2` `B`-bit integers) via Ligerito **FIRST**, absorb the Merkle
+    /// `root` into Fiat-Shamir, invoke `make_claims(fs, root)` to sample fingerprinting primes
+    /// `(q_1, ..., q_k)` or evaluation points `alpha_i` **strictly post-commit**, and open all `k`
+    /// resulting claims in **1 single `GrindedLigeritoProof`**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_post_commit_claims<S, A>(
+        f: &[u64],
+        rows_f: usize,
+        l2: usize,
+        bits_per_elem: usize,
+        context: &[u8],
+        policy: AdmissionPolicy,
+        grind_bits: u32,
+        make_claims: S,
+    ) -> Result<(BitzMultiClaimProof, A), BitzError>
+    where
+        S: FnOnce(&mut FiatShamir, &[u8; 32]) -> Result<(Vec<PostCommitClaim>, A), BitzError>,
+    {
+        let (r1, log_poly) = select_layout(rows_f, bits_per_elem, l2)?;
+        let l1 = 1usize << r1;
+        let r2 = l2.trailing_zeros() as usize;
+
+        let bits = bitify_matrix(f, rows_f, l2, bits_per_elem, l1)?;
+        let poly = pack_bits_matrix(&bits, l1, l2, 1usize << log_poly);
+
+        let queries = select_queries(policy, grind_bits)?;
+        let pcfg = prover_config_narrow_r8::<T, F>(log_poly, queries);
+
+        let mut fs = FiatShamir::new_sha256(0);
+        fs.absorb_bytes(b"ligerito-bitz-post-commit-v2", context);
+        fs.absorb_bytes(
+            b"bitz-shape",
+            &[
+                bits_per_elem as u8,
+                r1 as u8,
+                r2 as u8,
+                log_poly as u8,
+                (rows_f as u16).to_le_bytes()[0],
+                (rows_f as u16).to_le_bytes()[1],
+            ],
+        );
+
+        let g = generator();
+        let (pcs, (openings, aux)) = prove_grinded_with_post_commit_linear_claims(
+            &pcfg,
+            &poly,
+            fs,
+            grind_bits,
+            |fs, root| {
+                fs.absorb_bytes(b"bitz-root", root);
+                let (claims, aux) = make_claims(fs, root)
+                    .map_err(|_| ligerito::LigeritoError::InvalidProof)?;
+                if claims.is_empty() {
+                    return Err(ligerito::LigeritoError::InvalidProof);
+                }
+
+                let mut lin_claims: Vec<LinearClaim<F>> = Vec::with_capacity(claims.len());
+                let mut openings: Vec<BitzClaimOpening> = Vec::with_capacity(claims.len());
+
+                for cl in &claims {
+                    if cl.v1.len() != rows_f || cl.v2.len() != l2 {
+                        return Err(ligerito::LigeritoError::InvalidProof);
+                    }
+                    if validate_prime_no_overflow(cl.q, l1).is_err() {
+                        return Err(ligerito::LigeritoError::InvalidProof);
+                    }
+                    absorb_claim_params(fs, cl.q, cl.mu, &cl.v1, &cl.v2);
+
+                    let u1 = expand_u1(&cl.v1, bits_per_elem, l1, cl.q);
+                    let y: Vec<F> = u1.iter().map(|&ui| pow_u128(g, ui as u128)).collect();
+
+                    let mut col_mu = Vec::with_capacity(l2);
+                    let mut check_mu = 0u64;
+                    for j in 0..l2 {
+                        let mut s = 0u128;
+                        for i in 0..l1 {
+                            if bits[i * l2 + j] & 1 == 1 {
+                                s += u1[i] as u128;
+                            }
+                        }
+                        col_mu.push(s);
+                        let s_mod = (s % (cl.q as u128)) as u64;
+                        check_mu = mod_add(check_mu, mod_mul(s_mod, cl.v2[j] % cl.q, cl.q), cl.q);
+                    }
+                    if check_mu != cl.mu % cl.q {
+                        return Err(ligerito::LigeritoError::InvalidProof);
+                    }
+                    let g_mu: Vec<F> = col_mu.iter().map(|&m| pow_u128(g, m)).collect();
+
+                    let mut mu_buf = Vec::with_capacity(col_mu.len() * 16);
+                    for &m in &col_mu {
+                        mu_buf.extend_from_slice(&m.to_le_bytes());
+                    }
+                    fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
+
+                    let (gkr_proof, red) =
+                        prove_batched_grand_product(&bits, &y, &g_mu, r1, r2, fs);
+
+                    let alpha = challenge(fs);
+                    let gamma = challenge(fs);
+                    let lin = ring_switch_claim(&red.z, &red.col_claims, l1, l2, alpha, gamma);
+                    absorb_f(fs, b"bitz-rs-val", &[lin.value]);
+                    lin_claims.push(lin);
+                    openings.push(BitzClaimOpening {
+                        col_mu,
+                        gkr: gkr_proof,
+                    });
+                }
+
+                Ok((lin_claims, (openings, aux)))
+            },
+        )
+        .map_err(|e| BitzError::PcsError(format!("{e:?}")))?;
+
+        Ok((
+            BitzMultiClaimProof {
+                bits_per_elem,
+                rows_f,
+                l2,
+                r1,
+                r2,
+                log_poly,
+                queries: queries as u32,
+                grind_bits,
+                openings,
+                pcs,
+            },
+            aux,
+        ))
+    }
+
+    /// Verify a [`BitzMultiClaimProof`] whose claim parameters are derived strictly post-commit.
+    pub fn verify_post_commit_claims<S>(
+        proof: &BitzMultiClaimProof,
+        context: &[u8],
+        policy: AdmissionPolicy,
+        recover_claims: S,
+    ) -> Result<bool, BitzError>
+    where
+        S: FnOnce(&mut FiatShamir, &[u8; 32]) -> Option<Vec<PostCommitClaim>>,
+    {
+        let Ok((expected_r1, expected_log)) =
+            select_layout(proof.rows_f, proof.bits_per_elem, proof.l2)
+        else {
+            return Ok(false);
+        };
+        if proof.r1 != expected_r1
+            || proof.r2 != (proof.l2.trailing_zeros() as usize)
+            || proof.log_poly != expected_log
+            || proof.openings.is_empty()
+            || proof.pcs.grind_bits != proof.grind_bits
+        {
+            return Ok(false);
+        }
+        let l1 = 1usize << proof.r1;
+        let vcfg = verifier_config_narrow_r8(proof.log_poly, proof.queries as usize);
+        if admit(&vcfg, proof.grind_bits, policy).is_err() {
+            return Ok(false);
+        }
+
+        let mut fs = FiatShamir::new_sha256(0);
+        fs.absorb_bytes(b"ligerito-bitz-post-commit-v2", context);
+        fs.absorb_bytes(
+            b"bitz-shape",
+            &[
+                proof.bits_per_elem as u8,
+                proof.r1 as u8,
+                proof.r2 as u8,
+                proof.log_poly as u8,
+                (proof.rows_f as u16).to_le_bytes()[0],
+                (proof.rows_f as u16).to_le_bytes()[1],
+            ],
+        );
+
+        let g = generator();
+        let ok = verify_grinded_with_post_commit_linear_claims(
+            &vcfg,
+            &proof.pcs,
+            fs,
+            policy,
+            |fs, root| {
+                fs.absorb_bytes(b"bitz-root", root);
+                let claims = recover_claims(fs, root)?;
+                if claims.len() != proof.openings.len() {
+                    return None;
+                }
+                let mut lin_claims = Vec::with_capacity(claims.len());
+                for (cl, op) in claims.iter().zip(&proof.openings) {
+                    if cl.v1.len() != proof.rows_f
+                        || cl.v2.len() != proof.l2
+                        || op.col_mu.len() != proof.l2
+                        || validate_prime_no_overflow(cl.q, l1).is_err()
+                    {
+                        return None;
+                    }
+                    let max_col_mu = ((cl.q - 1) as u128) * (l1 as u128);
+                    let mut outer = 0u64;
+                    for (j, &mj) in op.col_mu.iter().enumerate() {
+                        if mj > max_col_mu {
+                            return None;
+                        }
+                        let mj_mod = (mj % (cl.q as u128)) as u64;
+                        outer = mod_add(outer, mod_mul(mj_mod, cl.v2[j] % cl.q, cl.q), cl.q);
+                    }
+                    if outer != cl.mu % cl.q {
+                        return None;
+                    }
+                    absorb_claim_params(fs, cl.q, cl.mu, &cl.v1, &cl.v2);
+
+                    let u1 = expand_u1(&cl.v1, proof.bits_per_elem, l1, cl.q);
+                    let y: Vec<F> = u1.iter().map(|&ui| pow_u128(g, ui as u128)).collect();
+                    let g_mu: Vec<F> = op.col_mu.iter().map(|&m| pow_u128(g, m)).collect();
+
+                    let mut mu_buf = Vec::with_capacity(op.col_mu.len() * 16);
+                    for &m in &op.col_mu {
+                        mu_buf.extend_from_slice(&m.to_le_bytes());
+                    }
+                    fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
+
+                    let red = verify_batched_grand_product(&op.gkr, &y, &g_mu, fs)?;
+                    let alpha = challenge(fs);
+                    let gamma = challenge(fs);
+                    let lin = ring_switch_claim(&red.z, &red.col_claims, l1, proof.l2, alpha, gamma);
+                    absorb_f(fs, b"bitz-rs-val", &[lin.value]);
+                    lin_claims.push(lin);
+                }
+                Some(lin_claims)
+            },
+        );
+        Ok(matches!(ok, Ok(true)))
+    }
+
+    /// Prove a standalone tensor-IP claim `<f, v1 ⊗ v2> ≡ mu (mod q)` with `(v1, v2)` bound into
+    /// Fiat-Shamir and `is_prime_u64(q)` strictly enforced.
     #[allow(clippy::too_many_arguments)]
     pub fn prove_tensor_ip(
         f: &[u64],
@@ -175,103 +469,45 @@ impl BitzPcs {
         policy: AdmissionPolicy,
         grind_bits: u32,
     ) -> Result<BitzTensorIpProof, BitzError> {
-        if v1.len() != rows_f || v2.len() != l2 {
-            return Err(BitzError::InvalidParams("v1/v2 dimension mismatch".into()));
-        }
-        let (r1, log_poly) = select_layout(rows_f, bits_per_elem, l2)?;
+        let (r1, _log_poly) = select_layout(rows_f, bits_per_elem, l2)?;
         let l1 = 1usize << r1;
-        let r2 = l2.trailing_zeros() as usize;
         validate_prime_no_overflow(q, l1)?;
-
-        let bits = bitify_matrix(f, rows_f, l2, bits_per_elem, l1)?;
-        let poly = pack_bits_matrix(&bits, l1, l2, 1usize << log_poly);
-
-        let queries = select_queries(policy, grind_bits)?;
-        let pcfg = prover_config_narrow_r8::<T, F>(log_poly, queries);
-
-        let mut fs = FiatShamir::new_sha256(0);
-        fs.absorb_bytes(b"ligerito-bitz-pcs-v1", context);
-        fs.absorb_bytes(b"bitz-shape", &[
-            bits_per_elem as u8,
-            r1 as u8,
-            r2 as u8,
-            log_poly as u8,
-        ]);
-        fs.absorb_bytes(b"bitz-q-mu", &{
-            let mut buf = Vec::with_capacity(16);
-            buf.extend_from_slice(&q.to_le_bytes());
-            buf.extend_from_slice(&(mu % q).to_le_bytes());
-            buf
-        });
-
-        let u1 = expand_u1(v1, bits_per_elem, l1, q);
-        let g = generator();
-        let y: Vec<F> = u1.iter().map(|&ui| pow_u128(g, ui as u128)).collect();
-
-        // Precompute integer column sums `mu_j = sum_i u1[i] * bits[i, j]`.
-        let mut col_mu = Vec::with_capacity(l2);
-        let mut check_mu = 0u64;
-        for j in 0..l2 {
-            let mut s = 0u128;
-            for i in 0..l1 {
-                if bits[i * l2 + j] & 1 == 1 {
-                    s += u1[i] as u128;
-                }
-            }
-            col_mu.push(s);
-            let s_mod = (s % (q as u128)) as u64;
-            check_mu = mod_add(check_mu, mod_mul(s_mod, v2[j] % q, q), q);
-        }
-        if check_mu != mu % q {
-            return Err(BitzError::InvalidParams(format!(
-                "honest claim mismatch: computed {check_mu} != mu {}",
-                mu % q
-            )));
-        }
-        let g_mu: Vec<F> = col_mu.iter().map(|&m| pow_u128(g, m)).collect();
-
-        let (pcs, (gkr, _red)) = prove_grinded_with_post_commit_linear_claims(
-            &pcfg,
-            &poly,
-            fs,
-            grind_bits,
-            |fs, root| {
-                fs.absorb_bytes(b"bitz-root", root);
-                // Absorb published column lifts `mu_j` before GKR challenges.
-                let mut mu_buf = Vec::with_capacity(col_mu.len() * 16);
-                for &m in &col_mu {
-                    mu_buf.extend_from_slice(&m.to_le_bytes());
-                }
-                fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
-
-                let (gkr_proof, red) =
-                    prove_batched_grand_product(&bits, &y, &g_mu, r1, r2, fs);
-
-                // Ring-switch challenges sampled strictly after `col_claims` are absorbed.
-                let alpha = challenge(fs);
-                let gamma = challenge(fs);
-                let claim = ring_switch_claim(&red.z, &red.col_claims, l1, l2, alpha, gamma);
-                absorb_f(fs, b"bitz-rs-val", &[claim.value]);
-                Ok((vec![claim], (gkr_proof, red)))
-            },
-        )
-        .map_err(|e| BitzError::PcsError(format!("{e:?}")))?;
-
-        Ok(BitzTensorIpProof {
-            bits_per_elem,
+        let (multi, ()) = Self::prove_post_commit_claims(
+            f,
             rows_f,
-            r1,
-            r2,
-            log_poly,
-            queries: queries as u32,
+            l2,
+            bits_per_elem,
+            context,
+            policy,
             grind_bits,
-            col_mu,
-            gkr,
-            pcs,
+            |_fs, _root| {
+                Ok((
+                    vec![PostCommitClaim {
+                        q,
+                        v1: v1.to_vec(),
+                        v2: v2.to_vec(),
+                        mu,
+                    }],
+                    (),
+                ))
+            },
+        )?;
+        let op = multi.openings.into_iter().next().unwrap();
+        Ok(BitzTensorIpProof {
+            bits_per_elem: multi.bits_per_elem,
+            rows_f: multi.rows_f,
+            r1: multi.r1,
+            r2: multi.r2,
+            log_poly: multi.log_poly,
+            queries: multi.queries,
+            grind_bits: multi.grind_bits,
+            col_mu: op.col_mu,
+            gkr: op.gkr,
+            pcs: multi.pcs,
         })
     }
 
-    /// Verify a [`BitzTensorIpProof`] against public `(v1, v2, q, mu)` under `policy`.
+    /// Verify a standalone [`BitzTensorIpProof`] with `(v1, v2)` bound into Fiat-Shamir.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_tensor_ip(
         proof: &BitzTensorIpProof,
@@ -282,88 +518,29 @@ impl BitzPcs {
         context: &[u8],
         policy: AdmissionPolicy,
     ) -> Result<bool, BitzError> {
-        let l2 = v2.len();
-        if v1.len() != proof.rows_f {
-            return Ok(false);
-        }
-        let Ok((expected_r1, expected_log)) = select_layout(proof.rows_f, proof.bits_per_elem, l2)
-        else {
-            return Ok(false);
+        let multi = BitzMultiClaimProof {
+            bits_per_elem: proof.bits_per_elem,
+            rows_f: proof.rows_f,
+            l2: v2.len(),
+            r1: proof.r1,
+            r2: proof.r2,
+            log_poly: proof.log_poly,
+            queries: proof.queries,
+            grind_bits: proof.grind_bits,
+            openings: vec![BitzClaimOpening {
+                col_mu: proof.col_mu.clone(),
+                gkr: proof.gkr.clone(),
+            }],
+            pcs: proof.pcs.clone(),
         };
-        if proof.r1 != expected_r1
-            || proof.r2 != (l2.trailing_zeros() as usize)
-            || proof.log_poly != expected_log
-            || proof.col_mu.len() != l2
-            || proof.pcs.grind_bits != proof.grind_bits
-        {
-            return Ok(false);
-        }
-        let l1 = 1usize << proof.r1;
-        if validate_prime_no_overflow(q, l1).is_err() {
-            return Ok(false);
-        }
-
-        // BitZ Step 4 verifier checks: range bound on every `mu_j` and outer inner product mod `q`.
-        let max_col_mu = ((q - 1) as u128) * (l1 as u128);
-        let mut outer = 0u64;
-        for (j, &mj) in proof.col_mu.iter().enumerate() {
-            if mj > max_col_mu {
-                return Ok(false);
-            }
-            let mj_mod = (mj % (q as u128)) as u64;
-            outer = mod_add(outer, mod_mul(mj_mod, v2[j] % q, q), q);
-        }
-        if outer != mu % q {
-            return Ok(false);
-        }
-
-        let vcfg = verifier_config_narrow_r8(proof.log_poly, proof.queries as usize);
-        if admit(&vcfg, proof.grind_bits, policy).is_err() {
-            return Ok(false);
-        }
-
-        let mut fs = FiatShamir::new_sha256(0);
-        fs.absorb_bytes(b"ligerito-bitz-pcs-v1", context);
-        fs.absorb_bytes(b"bitz-shape", &[
-            proof.bits_per_elem as u8,
-            proof.r1 as u8,
-            proof.r2 as u8,
-            proof.log_poly as u8,
-        ]);
-        fs.absorb_bytes(b"bitz-q-mu", &{
-            let mut buf = Vec::with_capacity(16);
-            buf.extend_from_slice(&q.to_le_bytes());
-            buf.extend_from_slice(&(mu % q).to_le_bytes());
-            buf
-        });
-
-        let u1 = expand_u1(v1, proof.bits_per_elem, l1, q);
-        let g = generator();
-        let y: Vec<F> = u1.iter().map(|&ui| pow_u128(g, ui as u128)).collect();
-        let g_mu: Vec<F> = proof.col_mu.iter().map(|&m| pow_u128(g, m)).collect();
-
-        let ok = verify_grinded_with_post_commit_linear_claims(
-            &vcfg,
-            &proof.pcs,
-            fs,
-            policy,
-            |fs, root| {
-                fs.absorb_bytes(b"bitz-root", root);
-                let mut mu_buf = Vec::with_capacity(proof.col_mu.len() * 16);
-                for &m in &proof.col_mu {
-                    mu_buf.extend_from_slice(&m.to_le_bytes());
-                }
-                fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
-
-                let red = verify_batched_grand_product(&proof.gkr, &y, &g_mu, fs)?;
-                let alpha = challenge(fs);
-                let gamma = challenge(fs);
-                let claim = ring_switch_claim(&red.z, &red.col_claims, l1, l2, alpha, gamma);
-                absorb_f(fs, b"bitz-rs-val", &[claim.value]);
-                Some(vec![claim])
-            },
-        );
-        Ok(matches!(ok, Ok(true)))
+        Self::verify_post_commit_claims(&multi, context, policy, |_fs, _root| {
+            Some(vec![PostCommitClaim {
+                q,
+                v1: v1.to_vec(),
+                v2: v2.to_vec(),
+                mu,
+            }])
+        })
     }
 }
 

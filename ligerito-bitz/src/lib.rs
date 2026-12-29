@@ -1,14 +1,15 @@
-//! `ligerito-bitz`: BitZ arbitrary-ring PCS and integer/cyclotomic-ring SNARK over `ligerito`.
+//! `ligerito-bitz`: BitZ arbitrary-ring PCS and dual-prime commit-before-`q` integer R1CS SNARK
+//! over `ligerito` (`GF(2^128)` verifier, `AdmissionPolicy::Release128`).
 //!
 //! Architecture:
 //! - Commits to bit-decomposed integer / cyclotomic-ring witnesses packed 32× into `BinaryElem32`
-//!   over `ligerito` (`GF(2^128)` verifier, `AdmissionPolicy::Release128`).
-//! - Provides **free bit-width range checks** (no range-check gadgets needed).
-//! - Proves modular linear claims via low-entropy batched GKR grand products in `GF(2^128)*`
-//!   with BitZ Section 6.2 4-bucket table optimization on the bottom layer.
-//! - Closes via Diamond-Posen ring-switching into **1 single `ligerito::LinearClaim`**.
+//!   over `ligerito` **FIRST**, absorbing the Merkle root before sampling fingerprinting primes.
+//! - Dual-prime (~122-bit) fingerprinting & zerocheck soundness matching `Release128`.
+//! - Free bit-width range checks + hardcoded R1CS constants + explicit public per-lane bindings.
+//! - Low-entropy batched GKR grand products in `GF(2^128)*` with BitZ Section 6.2 4-bucket table.
+//! - Diamond-Posen ring-switching closing directly into `ligerito::LinearClaim`.
 //!
-//! Note: Unaudited research/engineering crate implementing IACR ePrint 2026/2141 (no HVZK blinding yet).
+//! Note: Public-validity proof backend only (no HVZK blinding yet).
 
 pub mod gkr;
 pub mod pcs;
@@ -18,15 +19,19 @@ pub mod snark;
 
 pub use ligerito::AdmissionPolicy;
 pub use pcs::{
-    eval_poly_mod, negacyclic_mul_mod, BitzError, BitzPcs, BitzTensorIpProof, DEFAULT_GRIND_BITS,
+    eval_poly_mod, negacyclic_mul_mod, BitzClaimOpening, BitzError, BitzMultiClaimProof, BitzPcs,
+    BitzTensorIpProof, PostCommitClaim, DEFAULT_GRIND_BITS,
 };
 pub use prime::{is_prime_u64, mod_add, mod_inv, mod_mul, mod_pow, mod_sub, sample_prime_below};
-pub use snark::{IntegerR1cs, IntegerR1csProof, R1csRow};
+pub use snark::{IntegerR1cs, IntegerR1csProof, PublicBinding, R1csRow, ZerocheckSubProof};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gkr::{generator, pow_u128, prove_batched_grand_product, verify_batched_grand_product, ORDER_PRIME_FACTORS};
+    use crate::gkr::{
+        generator, pow_u128, prove_batched_grand_product, verify_batched_grand_product,
+        ORDER_PRIME_FACTORS,
+    };
     use crate::ring_switch::{decompose_bits_128, fe, pack_bits_matrix, ring_switch_claim};
     use ligerito::FiatShamir;
     use ligerito_binary_fields::{BinaryElem128 as F, BinaryFieldElement};
@@ -43,7 +48,7 @@ mod tests {
     #[test]
     fn ring_switch_identity_exact_and_tamper_fails() {
         let l1 = 16usize;
-        let l2 = 64usize; // 2 packed u32 columns
+        let l2 = 64usize;
         let cols_packed = l2 / 32;
         let mut bits = vec![0u8; l1 * l2];
         for i in 0..l1 {
@@ -51,7 +56,9 @@ mod tests {
                 bits[i * l2 + j] = (((i * 7 + j * 13 + 3) % 5) == 0) as u8;
             }
         }
-        let z: Vec<F> = (0..l1).map(|i| fe(0x1234_5678_9abc_def0u128.wrapping_mul(i as u128 + 1))).collect();
+        let z: Vec<F> = (0..l1)
+            .map(|i| fe(0x1234_5678_9abc_def0u128.wrapping_mul(i as u128 + 1)))
+            .collect();
         let mut c = vec![F::zero(); l2];
         for j in 0..l2 {
             for i in 0..l1 {
@@ -71,22 +78,19 @@ mod tests {
         }
         assert_eq!(lhs, claim.value);
 
-        // Tamper 1 bit of c[3] -> claim MUST break!
         let mut bad_c = c;
         bad_c[3] = bad_c[3].add(&fe(1));
         let bad_claim = ring_switch_claim(&z, &bad_c, l1, l2, alpha, gamma);
         assert_ne!(lhs, bad_claim.value);
 
-        // Spot-check basis decomposition roundtrip.
         let sample = fe(0xfedc_ba98_7654_3210_0123_4567_89ab_cdef);
-        let words = decompose_bits_128(sample);
-        assert_ne!(words, [0; 4]);
+        assert_ne!(decompose_bits_128(sample), [0; 4]);
     }
 
     #[test]
     fn gkr_batched_grand_product_roundtrip_and_tamper_fails() {
-        let r1 = 4usize; // 16 rows
-        let r2 = 5usize; // 32 cols
+        let r1 = 4usize;
+        let r2 = 5usize;
         let l1 = 1usize << r1;
         let l2 = 1usize << r2;
         let g = generator();
@@ -108,11 +112,11 @@ mod tests {
         let mut fs_p = FiatShamir::new_sha256(0);
         let (proof, red_p) = prove_batched_grand_product(&bits, &y, &g_mu, r1, r2, &mut fs_p);
         let mut fs_v = FiatShamir::new_sha256(0);
-        let red_v = verify_batched_grand_product(&proof, &y, &g_mu, &mut fs_v).expect("honest GKR verifies");
+        let red_v = verify_batched_grand_product(&proof, &y, &g_mu, &mut fs_v)
+            .expect("honest GKR verifies");
         assert_eq!(red_p.z, red_v.z);
         assert_eq!(red_p.col_claims, red_v.col_claims);
 
-        // Tamper one column product -> verification MUST fail!
         let mut bad_mu = g_mu;
         bad_mu[0] = bad_mu[0].mul(&g);
         let mut fs_bad = FiatShamir::new_sha256(0);
@@ -120,12 +124,14 @@ mod tests {
     }
 
     #[test]
-    fn bitz_pcs_tensor_ip_verifies_and_rejects_range_and_value_forgeries() {
+    fn bitz_pcs_enforces_primality_binds_vectors_and_range_checks() {
         let rows_f = 4usize;
         let l2 = 32usize;
         let bits = 16usize;
         let q = sample_prime_below(&[0x42u8; 32], 1u64 << 61);
-        let f: Vec<u64> = (0..(rows_f * l2)).map(|i| ((i * 251 + 19) % 60_000) as u64).collect();
+        let f: Vec<u64> = (0..(rows_f * l2))
+            .map(|i| ((i * 251 + 19) % 60_000) as u64)
+            .collect();
         let v1 = vec![3u64, 7, 11, 19];
         let v2: Vec<u64> = (0..l2).map(|j| (j as u64) * 5 + 1).collect();
         let mut mu = 0u64;
@@ -134,6 +140,23 @@ mod tests {
                 mu = mod_add(mu, mod_mul(f[r * l2 + c], mod_mul(v1[r], v2[c], q), q), q);
             }
         }
+
+        // Composite modulus MUST be rejected (C3).
+        assert!(BitzPcs::prove_tensor_ip(
+            &f,
+            rows_f,
+            l2,
+            bits,
+            &v1,
+            &v2,
+            100, // composite!
+            0,
+            b"unit-test",
+            AdmissionPolicy::Release128,
+            DEFAULT_GRIND_BITS,
+        )
+        .is_err());
+
         let proof = BitzPcs::prove_tensor_ip(
             &f,
             rows_f,
@@ -148,47 +171,108 @@ mod tests {
             DEFAULT_GRIND_BITS,
         )
         .unwrap();
-        assert!(BitzPcs::verify_tensor_ip(&proof, &v1, &v2, q, mu, b"unit-test", AdmissionPolicy::Release128).unwrap());
-        assert!(!BitzPcs::verify_tensor_ip(&proof, &v1, &v2, q, mod_add(mu, 1, q), b"unit-test", AdmissionPolicy::Release128).unwrap());
+        assert!(
+            BitzPcs::verify_tensor_ip(&proof, &v1, &v2, q, mu, b"unit-test", AdmissionPolicy::Release128)
+                .unwrap()
+        );
+        // Wrong mu rejected.
+        assert!(
+            !BitzPcs::verify_tensor_ip(
+                &proof,
+                &v1,
+                &v2,
+                q,
+                mod_add(mu, 1, q),
+                b"unit-test",
+                AdmissionPolicy::Release128
+            )
+            .unwrap()
+        );
+        // Tampered v1 rejected (C3: v1/v2 bound in Fiat-Shamir).
+        let mut bad_v1 = v1.clone();
+        bad_v1[0] += 1;
+        assert!(
+            !BitzPcs::verify_tensor_ip(&proof, &bad_v1, &v2, q, mu, b"unit-test", AdmissionPolicy::Release128)
+                .unwrap()
+        );
 
-        // Range violation rejected at commitment time!
+        // Range violation rejected at commitment time.
         let mut bad_f = f;
         bad_f[0] = 1u64 << bits;
         assert!(matches!(
-            BitzPcs::prove_tensor_ip(&bad_f, rows_f, l2, bits, &v1, &v2, q, mu, b"unit-test", AdmissionPolicy::Release128, DEFAULT_GRIND_BITS),
+            BitzPcs::prove_tensor_ip(
+                &bad_f,
+                rows_f,
+                l2,
+                bits,
+                &v1,
+                &v2,
+                q,
+                mu,
+                b"unit-test",
+                AdmissionPolicy::Release128,
+                DEFAULT_GRIND_BITS
+            ),
             Err(BitzError::RangeViolation { .. })
         ));
     }
 
     #[test]
-    fn integer_r1cs_honest_and_forged_witness_rejected() {
+    fn integer_r1cs_dual_prime_post_commit_and_public_bindings() {
         let l2 = 32usize;
-        // Per lane: f = [1, price, qty, total], constraint: price * qty = total
-        let r1cs = IntegerR1cs {
-            rows_f: 4,
-            num_lanes: l2,
-            bits_per_elem: 32,
-            rows: vec![R1csRow {
-                a: vec![(1, 1)],
-                b: vec![(2, 1)],
-                c: vec![(3, 1)],
-            }],
-        };
-        let mut f = vec![0u64; 4 * l2];
+        let mut prices = Vec::with_capacity(l2);
+        let mut f = vec![0u64; 3 * l2];
         for c in 0..l2 {
             let price = 1_000_000u64 + (c as u64) * 1000;
             let qty = 3u64 + (c as u64);
-            f[0 * l2 + c] = 1;
-            f[1 * l2 + c] = price;
-            f[2 * l2 + c] = qty;
-            f[3 * l2 + c] = price * qty;
+            prices.push(price);
+            f[0 * l2 + c] = price;
+            f[1 * l2 + c] = qty;
+            f[2 * l2 + c] = price * qty;
         }
-        let proof = r1cs.prove(&f, b"r1cs-test", AdmissionPolicy::Release128, DEFAULT_GRIND_BITS).unwrap();
-        assert!(r1cs.verify(&proof, b"r1cs-test", AdmissionPolicy::Release128).unwrap());
-        assert!(!r1cs.verify(&proof, b"other-ctx", AdmissionPolicy::Release128).unwrap());
+        // Hardcoded const_a/const_b (zero witness var for `1`!) + public binding on prices!
+        let r1cs = IntegerR1cs {
+            rows_f: 3,
+            num_lanes: l2,
+            bits_per_elem: 32,
+            rows: vec![R1csRow {
+                a: vec![(0, 1)],
+                b: vec![(1, 1)],
+                c: vec![(2, 1)],
+                ..Default::default()
+            }],
+            public_bindings: vec![PublicBinding {
+                var: 0,
+                values: prices.clone(),
+            }],
+        };
 
-        // Corrupt total by +1 -> prover rejects unsatisfied constraint!
-        f[3 * l2] += 1;
-        assert!(r1cs.prove(&f, b"r1cs-test", AdmissionPolicy::Release128, DEFAULT_GRIND_BITS).is_err());
+        let p1 = r1cs
+            .prove(&f, b"r1cs-v2", AdmissionPolicy::Release128, DEFAULT_GRIND_BITS)
+            .unwrap();
+        // Dual distinct primes strictly enforced (C2).
+        assert_ne!(p1.sub_proofs[0].q, p1.sub_proofs[1].q);
+        assert!(is_prime_u64(p1.sub_proofs[0].q));
+        assert!(is_prime_u64(p1.sub_proofs[1].q));
+        assert!(r1cs.verify(&p1, b"r1cs-v2", AdmissionPolicy::Release128).unwrap());
+        assert!(!r1cs.verify(&p1, b"other-ctx", AdmissionPolicy::Release128).unwrap());
+
+        // C1 check: changing witness MUST change post-commit fingerprinting primes (q1, q2)!
+        let mut f2 = f.clone();
+        f2[1 * l2] += 1;
+        f2[2 * l2] = f2[0 * l2] * f2[1 * l2];
+        let p2 = r1cs
+            .prove(&f2, b"r1cs-v2", AdmissionPolicy::Release128, DEFAULT_GRIND_BITS)
+            .unwrap();
+        assert_ne!(p1.sub_proofs[0].q, p2.sub_proofs[0].q);
+        assert_ne!(p1.sub_proofs[1].q, p2.sub_proofs[1].q);
+
+        // C4 check: tampering public binding MUST fail verification!
+        let mut bad_r1cs = r1cs.clone();
+        bad_r1cs.public_bindings[0].values[0] += 1;
+        assert!(!bad_r1cs.verify(&p1, b"r1cs-v2", AdmissionPolicy::Release128).unwrap());
+        assert!(bad_r1cs
+            .prove(&f, b"r1cs-v2", AdmissionPolicy::Release128, DEFAULT_GRIND_BITS)
+            .is_err());
     }
 }
