@@ -817,3 +817,222 @@ pub fn execute(
         out_of_gas,
     })
 }
+
+/// Run `program` deterministically under `gas_limit`, returning the matching public [`Statement`]
+/// (exact `expected_final_regs`, `expected_public_final_ram`, `expected_gas_used`,
+/// `expected_out_of_gas`) together with its verified [`ExecutionTrace`].
+pub fn simulate(
+    program: &Program,
+    num_cycles: usize,
+    initial_regs: [u32; 32],
+    public_initial_ram: Vec<(u32, u32)>,
+    advice_base_addr: u32,
+    private_advice: &[u32],
+    gas_limit: u32,
+) -> Result<(Statement, ExecutionTrace), VmError> {
+    if num_cycles == 0 || !num_cycles.is_power_of_two() || num_cycles > (1 << 29) {
+        return Err(VmError::InvalidStatement(
+            "num_cycles must be a positive power of two <= 2^29".into(),
+        ));
+    }
+    if initial_regs[0] != 0 {
+        return Err(VmError::InvalidStatement("x0 must be 0".into()));
+    }
+    let mut regs = initial_regs;
+    regs[0] = 0;
+
+    let mut ram: BTreeMap<u32, u32> = BTreeMap::new();
+    for &(addr, val) in &public_initial_ram {
+        ram.insert(addr, val);
+    }
+    for (j, &val) in private_advice.iter().enumerate() {
+        ram.insert(advice_base_addr.wrapping_add((j as u32) * 4), val);
+    }
+
+    let mut pc = program.entry_pc;
+    let mut halted = false;
+    let mut out_of_gas = false;
+    let mut gas_used = 0u32;
+
+    for t in 0..num_cycles {
+        if pc < program.base_pc || (pc & 3) != 0 {
+            return Err(VmError::PcOutOfBounds { cycle: t, pc });
+        }
+        let pc_idx = ((pc - program.base_pc) / 4) as usize;
+        if pc_idx >= program.instrs.len() {
+            return Err(VmError::PcOutOfBounds { cycle: t, pc });
+        }
+        let instr = program.instrs[pc_idx];
+        let live = !halted;
+        let cost = if live { instr.gas_cost() } else { 0 };
+        let (tentative, ovf) = gas_used.overflowing_add(cost);
+        let fits = !ovf && tentative <= gas_limit;
+        let exec_ok = live && fits;
+        let oog_now = live && !fits;
+        if !exec_ok {
+            if oog_now {
+                halted = true;
+                out_of_gas = true;
+            }
+            continue;
+        }
+        gas_used = tentative;
+        let d = instr.decode();
+        let rs1_val = regs[d.rs1 as usize];
+        let rs2_val = regs[d.rs2 as usize];
+        let imm_u = d.imm;
+        let shamt = rs2_val & 31;
+        let imm_shamt = imm_u & 31;
+        let mut next_pc = pc.wrapping_add(4);
+        let mut rd_write_val = 0u32;
+
+        match instr {
+            Instr::Add { .. } => rd_write_val = rs1_val.wrapping_add(rs2_val),
+            Instr::Sub { .. } => rd_write_val = rs1_val.wrapping_sub(rs2_val),
+            Instr::Xor { .. } => rd_write_val = rs1_val ^ rs2_val,
+            Instr::Or { .. } => rd_write_val = rs1_val | rs2_val,
+            Instr::And { .. } => rd_write_val = rs1_val & rs2_val,
+            Instr::Sll { .. } => rd_write_val = rs1_val << shamt,
+            Instr::Srl { .. } => rd_write_val = rs1_val >> shamt,
+            Instr::Sra { .. } => rd_write_val = ((rs1_val as i32) >> shamt) as u32,
+            Instr::Slt { .. } => rd_write_val = ((rs1_val as i32) < (rs2_val as i32)) as u32,
+            Instr::Sltu { .. } => rd_write_val = (rs1_val < rs2_val) as u32,
+            Instr::Addi { .. } => rd_write_val = rs1_val.wrapping_add(imm_u),
+            Instr::Xori { .. } => rd_write_val = rs1_val ^ imm_u,
+            Instr::Ori { .. } => rd_write_val = rs1_val | imm_u,
+            Instr::Andi { .. } => rd_write_val = rs1_val & imm_u,
+            Instr::Slli { .. } => rd_write_val = rs1_val << imm_shamt,
+            Instr::Srli { .. } => rd_write_val = rs1_val >> imm_shamt,
+            Instr::Srai { .. } => rd_write_val = ((rs1_val as i32) >> imm_shamt) as u32,
+            Instr::Slti { .. } => rd_write_val = ((rs1_val as i32) < (imm_u as i32)) as u32,
+            Instr::Sltiu { .. } => rd_write_val = (rs1_val < imm_u) as u32,
+            Instr::Lui { .. } => rd_write_val = imm_u,
+            Instr::Beq { .. } if rs1_val == rs2_val => next_pc = pc.wrapping_add(imm_u),
+            Instr::Bne { .. } if rs1_val != rs2_val => next_pc = pc.wrapping_add(imm_u),
+            Instr::Blt { .. } if (rs1_val as i32) < (rs2_val as i32) => {
+                next_pc = pc.wrapping_add(imm_u)
+            }
+            Instr::Bge { .. } if (rs1_val as i32) >= (rs2_val as i32) => {
+                next_pc = pc.wrapping_add(imm_u)
+            }
+            Instr::Bltu { .. } if rs1_val < rs2_val => next_pc = pc.wrapping_add(imm_u),
+            Instr::Bgeu { .. } if rs1_val >= rs2_val => next_pc = pc.wrapping_add(imm_u),
+            Instr::Beq { .. }
+            | Instr::Bne { .. }
+            | Instr::Blt { .. }
+            | Instr::Bge { .. }
+            | Instr::Bltu { .. }
+            | Instr::Bgeu { .. } => {}
+            Instr::Jal { .. } => {
+                rd_write_val = pc.wrapping_add(4);
+                next_pc = pc.wrapping_add(imm_u);
+            }
+            Instr::Jalr { .. } => {
+                rd_write_val = pc.wrapping_add(4);
+                next_pc = rs1_val.wrapping_add(imm_u) & !1;
+            }
+            Instr::Lw { .. } => {
+                let addr = rs1_val.wrapping_add(imm_u);
+                if addr & 3 != 0 {
+                    return Err(VmError::InvalidRamAccess { cycle: t, addr });
+                }
+                rd_write_val = *ram
+                    .get(&addr)
+                    .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+            }
+            Instr::Sw { .. } => {
+                let addr = rs1_val.wrapping_add(imm_u);
+                if addr & 3 != 0 || !ram.contains_key(&addr) {
+                    return Err(VmError::InvalidRamAccess { cycle: t, addr });
+                }
+                ram.insert(addr, rs2_val);
+            }
+            Instr::Lb { .. } | Instr::Lbu { .. } => {
+                let addr = rs1_val.wrapping_add(imm_u);
+                let aligned = addr & !3;
+                let shift = (addr & 3) * 8;
+                let old = *ram
+                    .get(&aligned)
+                    .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                let byte = ((old >> shift) & 0xff) as u8;
+                rd_write_val = if matches!(instr, Instr::Lb { .. }) {
+                    (byte as i8) as i32 as u32
+                } else {
+                    byte as u32
+                };
+            }
+            Instr::Lh { .. } | Instr::Lhu { .. } => {
+                let addr = rs1_val.wrapping_add(imm_u);
+                if addr & 1 != 0 {
+                    return Err(VmError::InvalidRamAccess { cycle: t, addr });
+                }
+                let aligned = addr & !3;
+                let shift = (addr & 2) * 8;
+                let old = *ram
+                    .get(&aligned)
+                    .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                let half = ((old >> shift) & 0xffff) as u16;
+                rd_write_val = if matches!(instr, Instr::Lh { .. }) {
+                    (half as i16) as i32 as u32
+                } else {
+                    half as u32
+                };
+            }
+            Instr::Sb { .. } => {
+                let addr = rs1_val.wrapping_add(imm_u);
+                let aligned = addr & !3;
+                let shift = (addr & 3) * 8;
+                let old = *ram
+                    .get(&aligned)
+                    .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                let mask = 0xffu32 << shift;
+                ram.insert(aligned, (old & !mask) | ((rs2_val & 0xff) << shift));
+            }
+            Instr::Sh { .. } => {
+                let addr = rs1_val.wrapping_add(imm_u);
+                if addr & 1 != 0 {
+                    return Err(VmError::InvalidRamAccess { cycle: t, addr });
+                }
+                let aligned = addr & !3;
+                let shift = (addr & 2) * 8;
+                let old = *ram
+                    .get(&aligned)
+                    .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                let mask = 0xffffu32 << shift;
+                ram.insert(aligned, (old & !mask) | ((rs2_val & 0xffff) << shift));
+            }
+            Instr::Halt => {
+                halted = true;
+                next_pc = pc;
+            }
+        }
+        if instr.writes_rd() && d.rd != 0 {
+            regs[d.rd as usize] = rd_write_val;
+        }
+        regs[0] = 0;
+        pc = next_pc;
+    }
+
+    if !halted {
+        return Err(VmError::DidNotHalt(num_cycles));
+    }
+    let expected_public_final_ram: Vec<(u32, u32)> = public_initial_ram
+        .iter()
+        .map(|&(addr, _)| (addr, ram[&addr]))
+        .collect();
+    let stmt = Statement {
+        program_digest: program.program_digest(),
+        num_cycles,
+        initial_regs,
+        public_initial_ram,
+        expected_final_regs: regs,
+        expected_public_final_ram,
+        advice_base_addr,
+        advice_words: private_advice.len(),
+        gas_limit,
+        expected_gas_used: gas_used,
+        expected_out_of_gas: out_of_gas,
+    };
+    let trace = execute(program, &stmt, private_advice)?;
+    Ok((stmt, trace))
+}

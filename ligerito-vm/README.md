@@ -1,0 +1,36 @@
+# `ligerito-vm`
+
+Sound binary-field (`GF(2^128)`) RV32I zkVM over `ligerito` with native weighted gas metering, provable `OutOfGas` halting, and `Fast` / `Hvzk` proving modes under `AdmissionPolicy::Release128`.
+
+## Supported ISA & Gas Schedule
+
+- **37 RV32I opcodes** (1 cycle per instruction): full ALU, shifts, comparisons, branches, `LUI`, `JAL`, `JALR`, word/halfword/byte loads & stores (`LW`, `LH`, `LHU`, `LB`, `LBU`, `SW`, `SH`, `SB`), and `Halt`.
+- **ELF32 loader (`Program::from_elf_with_ram`):** supports little-endian `ET_EXEC` / `EM_RISCV` binaries with arbitrary 4-byte-aligned `p_vaddr` / `e_entry`, `.rodata`/`.data`/`.bss` `PT_LOAD` segments, `AUIPC` lowered at the linked PC, `FENCE`/`FENCE.I` lowered to `NOP`, and `ECALL`/`EBREAK` lowered to `Halt`.
+- **In-circuit gas cost schedule** (bound in `Statement`: `gas_limit`, `expected_gas_used`, `expected_out_of_gas`):
+  - `Halt`: **0**
+  - ALU / shifts / compares / `LUI`: **1**
+  - Branches / `JAL` / `JALR`: **2**
+  - RAM loads & stores: **3**
+- If `gas_used + op_cost > gas_limit`, execution traps deterministically with `expected_out_of_gas = true`, freezes `pc`, and suppresses all register/RAM writes.
+
+## Compiling a `#![no_std]` Rust Guest
+
+A minimal guest crate lives in `ligerito-vm/guest/` with `link.ld` (`.text` at `0x0001_0000`, `.rodata`/`.data` at `0x0010_0000`, private advice/stack at `0x0020_0000..0x0020_0100`):
+
+```bash
+cd ligerito-vm/guest
+cargo build --offline --release -Z build-std=core --target riscv32i-unknown-none-elf
+```
+
+## Running the Examples
+
+```bash
+# 1. Compiled #![no_std] Rust RV32I guest ELF (full run + OutOfGas HVZK proof)
+cargo run --offline --release -p ligerito-vm --example rust_guest_hvzk
+
+# 2. Gas-metered rollup transfer, atomic OutOfGas revert, and forgery checks
+cargo run --offline --release -p ligerito-vm --example gas_metered_rollup_tx
+
+# 3. Relocated ELF32 (0x10000) sub-word packet codec (LB/LBU/LH/LHU/SB/SH + AUIPC/JAL/JALR)
+cargo run --offline --release -p ligerito-vm --example subword_byte_codec
+```
