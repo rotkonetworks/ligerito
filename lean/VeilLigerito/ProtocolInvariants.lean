@@ -264,7 +264,8 @@ theorem rollup_force_exit_escrow_isolated
   omega
 
 /-- Model of unconditional `validate_sovereign_governance_rotation` guard from
-    `syndicate_rollup.rs:1079-1087`. -/
+    `syndicate_rollup.rs:1132-1147` (note: `quorumPower` assumes `total > 0`;
+    `replicated.rs` falls back to `self.quorum` when `total == 0`). -/
 def govRotationAllows (slashed pendingUnbonds : List String) (cid : String) : Bool :=
   !slashed.contains cid && !pendingUnbonds.contains cid
 

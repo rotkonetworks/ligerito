@@ -116,6 +116,7 @@ non-standard axioms.
 #print axioms VeilLigerito.LigeritoVmSoundness.gf2Maj_exact
 #print axioms VeilLigerito.LigeritoVmSoundness.reg_timestamps_fit_u32
 #print axioms VeilLigerito.LigeritoVmSoundness.auipc_blocked_when_relocated
+#print axioms VeilLigerito.LigeritoVmSoundness.e_entry_aligned_iff
 #print axioms VeilLigerito.ProtocolInvariants.bft_quorum_intersection
 #print axioms VeilLigerito.ProtocolInvariants.zero_power_quorum_reachable
 #print axioms VeilLigerito.ProtocolInvariants.buggy_max1_halts_1100

@@ -151,4 +151,13 @@ theorem auipc_blocked_when_relocated (pVaddr : Nat) (needTrampoline : Bool)
   | inr ht =>
     simp [ht]
 
+/-- Relative 4-byte entry alignment check matching `ligerito-vm/src/elf.rs`. -/
+def eEntryAligned (eEntry pVaddr : Nat) : Bool :=
+  pVaddr ≤ eEntry && ((eEntry - pVaddr) % 4 == 0)
+
+theorem e_entry_aligned_iff (eEntry pVaddr : Nat) :
+    eEntryAligned eEntry pVaddr = true ↔ pVaddr ≤ eEntry ∧ (eEntry - pVaddr) % 4 = 0 := by
+  unfold eEntryAligned
+  simp
+
 end VeilLigerito.LigeritoVmSoundness
