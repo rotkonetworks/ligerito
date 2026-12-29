@@ -20,6 +20,7 @@ import VeilLigerito.VaultCircuit
 import VeilLigerito.BitZSoundness
 import VeilLigerito.LigeritoVmSoundness
 import VeilLigerito.ProtocolInvariants
+import VeilLigerito.TxCircuit
 
 /-!
 # VEIL-Ligerito Prefix-Reveal Signature Scheme — Top-Level Verified Summary
@@ -122,3 +123,7 @@ non-standard axioms.
 #print axioms VeilLigerito.ProtocolInvariants.rollup_force_exit_escrow_isolated
 #print axioms VeilLigerito.ProtocolInvariants.gov_rotation_blocks_pending_unbond
 #print axioms VeilLigerito.ProtocolInvariants.gov_rotation_blocks_slashed
+#print axioms VeilLigerito.TxCircuit.sum_bits_no_overflow
+#print axioms VeilLigerito.TxCircuit.enforce_digest_lt_iff
+#print axioms VeilLigerito.TxCircuit.imt_non_membership_sound
+#print axioms VeilLigerito.TxCircuit.tx_value_conservation
