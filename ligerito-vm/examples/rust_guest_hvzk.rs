@@ -15,7 +15,7 @@ use std::time::Instant;
 use ligerito_vm::{prove_vm, simulate, verify_vm, AdmissionPolicy, Program, ZkMode};
 
 fn load_or_build_guest_elf() -> Vec<u8> {
-    let guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("guest");
+    let guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/guest");
     let elf_path = guest_dir.join("target/riscv32i-unknown-none-elf/release/ligerito-vm-guest");
     if !elf_path.exists() {
         eprintln!("[rust_guest_hvzk] building guest ELF offline in {}", guest_dir.display());

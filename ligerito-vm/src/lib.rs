@@ -852,14 +852,32 @@ mod tests {
         ));
     }
 
+    fn load_or_build_guest_elf() -> Vec<u8> {
+        let guest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/guest");
+        let elf_path =
+            guest_dir.join("target/riscv32i-unknown-none-elf/release/ligerito-vm-guest");
+        if !elf_path.exists() {
+            let status = std::process::Command::new("cargo")
+                .args([
+                    "build",
+                    "--offline",
+                    "--release",
+                    "-Z",
+                    "build-std=core",
+                    "--target",
+                    "riscv32i-unknown-none-elf",
+                ])
+                .current_dir(&guest_dir)
+                .status()
+                .expect("failed to invoke cargo for RV32I guest build");
+            assert!(status.success(), "RV32I guest ELF build failed");
+        }
+        std::fs::read(&elf_path).expect("failed to read compiled RV32I guest ELF")
+    }
+
     #[test]
     fn test_compiled_rust_rv32i_guest_elf_hvzk_release128() {
-        let elf_path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/guest/target/riscv32i-unknown-none-elf/release/ligerito-vm-guest"
-        );
-        let elf_bytes = std::fs::read(elf_path)
-            .expect("run `cargo build --offline --release -Z build-std=core --target riscv32i-unknown-none-elf` in ligerito-vm/guest first");
+        let elf_bytes = load_or_build_guest_elf();
         let (prog, init_ram) = Program::from_elf_with_ram(&elf_bytes)
             .expect("guest ELF must load cleanly with Program::from_elf_with_ram");
         assert_eq!(prog.base_pc, 0x0001_0000);
@@ -1047,12 +1065,7 @@ mod tests {
 
     #[test]
     fn test_compiled_rust_rv32i_guest_elf_out_of_gas_hvzk() {
-        let elf_path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/guest/target/riscv32i-unknown-none-elf/release/ligerito-vm-guest"
-        );
-        let elf_bytes = std::fs::read(elf_path)
-            .expect("run `cargo build --offline --release -Z build-std=core --target riscv32i-unknown-none-elf` in ligerito-vm/guest first");
+        let elf_bytes = load_or_build_guest_elf();
         let (prog, init_ram) = Program::from_elf_with_ram(&elf_bytes).unwrap();
         let mut advice = vec![0u32; 64];
         advice[0] = 0x0000_7afb;

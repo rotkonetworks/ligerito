@@ -15,10 +15,10 @@ Sound binary-field (`GF(2^128)`) RV32I zkVM over `ligerito` with native weighted
 
 ## Compiling a `#![no_std]` Rust Guest
 
-A minimal guest crate lives in `ligerito-vm/guest/` with `link.ld` (`.text` at `0x0001_0000`, `.rodata`/`.data` at `0x0010_0000`, private advice/stack at `0x0020_0000..0x0020_0100`):
+A minimal guest crate lives in `ligerito-vm/examples/guest/` with `link.ld` (`.text` at `0x0001_0000`, `.rodata`/`.data` at `0x0010_0000`, private advice/stack at `0x0020_0000..0x0020_0100`):
 
 ```bash
-cd ligerito-vm/guest
+cd ligerito-vm/examples/guest
 cargo build --offline --release -Z build-std=core --target riscv32i-unknown-none-elf
 ```
 
