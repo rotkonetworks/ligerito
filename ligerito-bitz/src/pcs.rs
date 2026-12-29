@@ -179,13 +179,21 @@ pub fn expand_u1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64) -> Vec<u64
     u1
 }
 
+fn effective_grind_bits(policy: AdmissionPolicy, grind_bits: u32) -> u32 {
+    match policy {
+        AdmissionPolicy::Release128 => grind_bits / 2,
+        AdmissionPolicy::Release100 | AdmissionPolicy::Experimental => grind_bits,
+    }
+}
+
 fn select_queries(policy: AdmissionPolicy, grind_bits: u32) -> Result<usize, BitzError> {
     let target = match policy {
         AdmissionPolicy::Release128 => 128.0,
         AdmissionPolicy::Release100 => 101.0,
         AdmissionPolicy::Experimental => 80.0,
     };
-    let q = queries_for_bits_udr_grinded(LOG_INV_RATE, target, grind_bits)
+    let eff_grind = effective_grind_bits(policy, grind_bits);
+    let q = queries_for_bits_udr_grinded(LOG_INV_RATE, target, eff_grind)
         .ok_or_else(|| BitzError::InvalidParams("cannot satisfy security target with grind_bits".into()))?;
     Ok(q.max(1))
 }
@@ -382,7 +390,7 @@ impl BitzPcs {
         }
         let l1 = 1usize << proof.r1;
         let vcfg = verifier_config_narrow_r8(proof.log_poly, proof.queries as usize);
-        if admit(&vcfg, proof.grind_bits, policy).is_err() {
+        if admit(&vcfg, effective_grind_bits(policy, proof.grind_bits), policy).is_err() {
             return Ok(false);
         }
 
@@ -591,4 +599,24 @@ pub fn negacyclic_mul_mod(a: &[u64], b: &[u64], q: u64) -> Vec<u64> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release128_halves_grind_bits_for_queries_and_admission() {
+        let q_halved = select_queries(AdmissionPolicy::Release128, 12).expect("q_halved");
+        let q_unhalved =
+            queries_for_bits_udr_grinded(LOG_INV_RATE, 128.0, 12).expect("q_unhalved");
+        assert!(
+            q_halved > q_unhalved,
+            "Release128 must halve grind_bits (got q_halved={q_halved}, q_unhalved={q_unhalved})"
+        );
+        let vcfg_bad = verifier_config_narrow_r8(14, q_unhalved);
+        assert!(admit(&vcfg_bad, effective_grind_bits(AdmissionPolicy::Release128, 12), AdmissionPolicy::Release128).is_err());
+        let vcfg_ok = verifier_config_narrow_r8(14, q_halved);
+        assert!(admit(&vcfg_ok, effective_grind_bits(AdmissionPolicy::Release128, 12), AdmissionPolicy::Release128).is_ok());
+    }
 }

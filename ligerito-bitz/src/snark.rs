@@ -3,10 +3,9 @@
 //! Security fixes from adversarial audit (`C1`, `C2`, `C4`):
 //! 1. **Commit-before-`q` (`C1`):** Commits `Pack32(bits(f))` with Ligerito **FIRST** and absorbs
 //!    the Merkle `root` into Fiat-Shamir **strictly before** sampling fingerprinting primes!
-//! 2. **Dual-prime ~120-bit soundness (`C2`):** Samples **two distinct** ~61-62 bit primes `(q1, q2)`
+//! 2. **Dual-prime ~110-bit soundness (`C2`):** Samples **two distinct** ~61-62 bit primes `(q1, q2)`
 //!    post-commit and executes two independent degree-3 zerochecks + BitZ GKR/ring-switch openings
-//!    inside **1 single `GrindedLigeritoProof`** (~122-bit joint fingerprinting & ~116-122 bit
-//!    zerocheck soundness matching `Release128`).
+//!    inside **1 single `GrindedLigeritoProof`** (~110-bit joint fingerprinting & zerocheck soundness).
 //! 3. **Hardcoded constants & public bindings (`C4`):** Each [`R1csRow`] supports public constants
 //!    `(const_a, const_b, const_c)` (never trusting a witness variable as `1`), and
 //!    [`IntegerR1cs::public_bindings`] binds `(var, per_lane_values)` directly inside the zerocheck!
@@ -252,6 +251,7 @@ impl IntegerR1cs {
             let mut hb = Sha256::new();
             hb.update(b"ligerito-bitz-dual-prime-retry");
             hb.update(root);
+            hb.update(context);
             hb.update(instance_digest);
             hb.update(bump.to_le_bytes());
             q2 = sample_prime_below(&hb.finalize().into(), max_q);
@@ -339,6 +339,14 @@ impl IntegerR1cs {
         let mut cz = vec![0u64; m_c * l2];
 
         for (r, row) in self.rows.iter().enumerate() {
+            for &(var, _) in row.a.iter().chain(row.b.iter()).chain(row.c.iter()) {
+                if var >= self.rows_f {
+                    return Err(BitzError::InvalidParams(format!(
+                        "row {r} variable index {var} out of bounds for rows_f={}",
+                        self.rows_f
+                    )));
+                }
+            }
             for c in 0..l2 {
                 let a = eval_lc(row.const_a, &row.a, |v| f[v * l2 + c] % q, q);
                 let b = eval_lc(row.const_b, &row.b, |v| f[v * l2 + c] % q, q);
@@ -561,6 +569,16 @@ impl IntegerR1cs {
             || proof.pcs_proof.l2 != self.num_lanes
         {
             return Ok(false);
+        }
+        for (r, row) in self.rows.iter().enumerate() {
+            for &(var, _) in row.a.iter().chain(row.b.iter()).chain(row.c.iter()) {
+                if var >= self.rows_f {
+                    return Err(BitzError::InvalidParams(format!(
+                        "row {r} variable index {var} out of bounds for rows_f={}",
+                        self.rows_f
+                    )));
+                }
+            }
         }
         for pb in &self.public_bindings {
             if pb.var >= self.rows_f || pb.values.len() != self.num_lanes {

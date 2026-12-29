@@ -4,7 +4,7 @@
 //! Architecture:
 //! - Commits to bit-decomposed integer / cyclotomic-ring witnesses packed 32× into `BinaryElem32`
 //!   over `ligerito` **FIRST**, absorbing the Merkle root before sampling fingerprinting primes.
-//! - Dual-prime (~122-bit) fingerprinting & zerocheck soundness matching `Release128`.
+//! - Dual-prime (~110-bit) fingerprinting & zerocheck soundness over `Release128` PCS.
 //! - Free bit-width range checks + hardcoded R1CS constants + explicit public per-lane bindings.
 //! - Low-entropy batched GKR grand products in `GF(2^128)*` with BitZ Section 6.2 4-bucket table.
 //! - Diamond-Posen ring-switching closing directly into `ligerito::LinearClaim`.
