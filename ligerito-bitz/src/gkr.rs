@@ -439,8 +439,11 @@ pub fn verify_batched_grand_product(
 ) -> Option<GkrReduction> {
     let r1 = proof.r1;
     let r2 = proof.r2;
-    let l1 = 1usize << r1;
-    let l2 = 1usize << r2;
+    if r1 > 26 || r2 > 26 {
+        return None;
+    }
+    let l1 = 1usize.checked_shl(r1 as u32)?;
+    let l2 = 1usize.checked_shl(r2 as u32)?;
     if y.len() != l1
         || g_mu.len() != l2
         || proof.layers.len() != r1

@@ -169,7 +169,14 @@ fn main() {
     let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let verify_with = |target: &[Vec<u64>]| {
-        BitzPcs::verify_post_commit_claims(&proof, ctx, AdmissionPolicy::Release128, |fs, root| {
+        BitzPcs::verify_post_commit_claims(
+            &proof,
+            L + K,
+            N,
+            B,
+            ctx,
+            AdmissionPolicy::Release128,
+            |fs, root| {
             let mut tb = Vec::with_capacity(K * N * 8);
             for row in target {
                 for &c in row {

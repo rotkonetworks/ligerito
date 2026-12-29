@@ -251,17 +251,10 @@ impl BitzPcs {
 
         let mut fs = FiatShamir::new_sha256(0);
         fs.absorb_bytes(b"ligerito-bitz-post-commit-v2", context);
-        fs.absorb_bytes(
-            b"bitz-shape",
-            &[
-                bits_per_elem as u8,
-                r1 as u8,
-                r2 as u8,
-                log_poly as u8,
-                (rows_f as u16).to_le_bytes()[0],
-                (rows_f as u16).to_le_bytes()[1],
-            ],
-        );
+        let mut shape = Vec::with_capacity(12);
+        shape.extend_from_slice(&[bits_per_elem as u8, r1 as u8, r2 as u8, log_poly as u8]);
+        shape.extend_from_slice(&(rows_f as u64).to_le_bytes());
+        fs.absorb_bytes(b"bitz-shape", &shape);
 
         let g = generator();
         let (pcs, (openings, aux)) = prove_grinded_with_post_commit_linear_claims(
@@ -353,8 +346,14 @@ impl BitzPcs {
     }
 
     /// Verify a [`BitzMultiClaimProof`] whose claim parameters are derived strictly post-commit.
+    /// Callers MUST supply the expected witness shape `(expected_rows_f, expected_l2, expected_bits_per_elem)`
+    /// so committed bit-width range checks cannot be relaxed by an untrusted proof header.
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_post_commit_claims<S>(
         proof: &BitzMultiClaimProof,
+        expected_rows_f: usize,
+        expected_l2: usize,
+        expected_bits_per_elem: usize,
         context: &[u8],
         policy: AdmissionPolicy,
         recover_claims: S,
@@ -362,6 +361,12 @@ impl BitzPcs {
     where
         S: FnOnce(&mut FiatShamir, &[u8; 32]) -> Option<Vec<PostCommitClaim>>,
     {
+        if proof.rows_f != expected_rows_f
+            || proof.l2 != expected_l2
+            || proof.bits_per_elem != expected_bits_per_elem
+        {
+            return Ok(false);
+        }
         let Ok((expected_r1, expected_log)) =
             select_layout(proof.rows_f, proof.bits_per_elem, proof.l2)
         else {
@@ -383,17 +388,15 @@ impl BitzPcs {
 
         let mut fs = FiatShamir::new_sha256(0);
         fs.absorb_bytes(b"ligerito-bitz-post-commit-v2", context);
-        fs.absorb_bytes(
-            b"bitz-shape",
-            &[
-                proof.bits_per_elem as u8,
-                proof.r1 as u8,
-                proof.r2 as u8,
-                proof.log_poly as u8,
-                (proof.rows_f as u16).to_le_bytes()[0],
-                (proof.rows_f as u16).to_le_bytes()[1],
-            ],
-        );
+        let mut shape = Vec::with_capacity(12);
+        shape.extend_from_slice(&[
+            proof.bits_per_elem as u8,
+            proof.r1 as u8,
+            proof.r2 as u8,
+            proof.log_poly as u8,
+        ]);
+        shape.extend_from_slice(&(proof.rows_f as u64).to_le_bytes());
+        fs.absorb_bytes(b"bitz-shape", &shape);
 
         let g = generator();
         let ok = verify_grinded_with_post_commit_linear_claims(
@@ -440,6 +443,9 @@ impl BitzPcs {
                     }
                     fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
 
+                    if op.gkr.r1 != proof.r1 || op.gkr.r2 != proof.r2 {
+                        return None;
+                    }
                     let red = verify_batched_grand_product(&op.gkr, &y, &g_mu, fs)?;
                     let alpha = challenge(fs);
                     let gamma = challenge(fs);
@@ -507,10 +513,11 @@ impl BitzPcs {
         })
     }
 
-    /// Verify a standalone [`BitzTensorIpProof`] with `(v1, v2)` bound into Fiat-Shamir.
+    /// Verify a standalone [`BitzTensorIpProof`] with `(v1, v2)` and expected bit-width bound into Fiat-Shamir.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_tensor_ip(
         proof: &BitzTensorIpProof,
+        expected_bits_per_elem: usize,
         v1: &[u64],
         v2: &[u64],
         q: u64,
@@ -533,14 +540,22 @@ impl BitzPcs {
             }],
             pcs: proof.pcs.clone(),
         };
-        Self::verify_post_commit_claims(&multi, context, policy, |_fs, _root| {
-            Some(vec![PostCommitClaim {
-                q,
-                v1: v1.to_vec(),
-                v2: v2.to_vec(),
-                mu,
-            }])
-        })
+        Self::verify_post_commit_claims(
+            &multi,
+            v1.len(),
+            v2.len(),
+            expected_bits_per_elem,
+            context,
+            policy,
+            |_fs, _root| {
+                Some(vec![PostCommitClaim {
+                    q,
+                    v1: v1.to_vec(),
+                    v2: v2.to_vec(),
+                    mu,
+                }])
+            },
+        )
     }
 }
 

@@ -5,12 +5,16 @@ use sha2::{Digest, Sha256};
 
 #[inline]
 pub fn mod_add(a: u64, b: u64, q: u64) -> u64 {
-    let s = (a as u128) + (b as u128);
+    debug_assert!(q >= 2);
+    let s = ((a % q) as u128) + ((b % q) as u128);
     (if s >= q as u128 { s - q as u128 } else { s }) as u64
 }
 
 #[inline]
 pub fn mod_sub(a: u64, b: u64, q: u64) -> u64 {
+    debug_assert!(q >= 2);
+    let a = a % q;
+    let b = b % q;
     if a >= b {
         a - b
     } else {
@@ -90,11 +94,13 @@ pub fn is_prime_u64(n: u64) -> bool {
     true
 }
 
-/// Deterministically sample a prime `q` from `seed` with `q <= max_q`, preferring `[2^58, min(2^62, max_q)]`.
+/// Deterministically sample a prime `q` from `seed` with `q <= max_q`, preferring `[2^61, min(2^62, max_q)]`.
 /// Guarantees `q * l1 < 2^128 - 1` whenever `max_q < (u128::MAX / l1)` (for `l1 <= 2^65`).
 pub fn sample_prime_below(seed: &[u8; 32], max_q: u64) -> u64 {
     let upper = max_q.min(1u64 << 62);
-    let lower = if upper > (1u64 << 59) {
+    let lower = if upper >= (1u64 << 62) {
+        1u64 << 61
+    } else if upper > (1u64 << 59) {
         1u64 << 58
     } else {
         (upper / 2).max(101)

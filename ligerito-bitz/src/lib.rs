@@ -172,13 +172,23 @@ mod tests {
         )
         .unwrap();
         assert!(
-            BitzPcs::verify_tensor_ip(&proof, &v1, &v2, q, mu, b"unit-test", AdmissionPolicy::Release128)
-                .unwrap()
+            BitzPcs::verify_tensor_ip(
+                &proof,
+                bits,
+                &v1,
+                &v2,
+                q,
+                mu,
+                b"unit-test",
+                AdmissionPolicy::Release128
+            )
+            .unwrap()
         );
         // Wrong mu rejected.
         assert!(
             !BitzPcs::verify_tensor_ip(
                 &proof,
+                bits,
                 &v1,
                 &v2,
                 q,
@@ -188,12 +198,51 @@ mod tests {
             )
             .unwrap()
         );
-        // Tampered v1 rejected (C3: v1/v2 bound in Fiat-Shamir).
+        // Tampered v1 rejected (v1/v2 bound in Fiat-Shamir).
         let mut bad_v1 = v1.clone();
         bad_v1[0] += 1;
         assert!(
-            !BitzPcs::verify_tensor_ip(&proof, &bad_v1, &v2, q, mu, b"unit-test", AdmissionPolicy::Release128)
-                .unwrap()
+            !BitzPcs::verify_tensor_ip(
+                &proof,
+                bits,
+                &bad_v1,
+                &v2,
+                q,
+                mu,
+                b"unit-test",
+                AdmissionPolicy::Release128
+            )
+            .unwrap()
+        );
+        // Expected bit-width mismatch rejected.
+        assert!(
+            !BitzPcs::verify_tensor_ip(
+                &proof,
+                bits - 1,
+                &v1,
+                &v2,
+                q,
+                mu,
+                b"unit-test",
+                AdmissionPolicy::Release128
+            )
+            .unwrap()
+        );
+        // Untrusted GKR dimension shift overflow must fail cleanly, never panic.
+        let mut bad_gkr = proof.clone();
+        bad_gkr.gkr.r1 = 64;
+        assert!(
+            !BitzPcs::verify_tensor_ip(
+                &bad_gkr,
+                bits,
+                &v1,
+                &v2,
+                q,
+                mu,
+                b"unit-test",
+                AdmissionPolicy::Release128
+            )
+            .unwrap()
         );
 
         // Range violation rejected at commitment time.
@@ -267,12 +316,38 @@ mod tests {
         assert_ne!(p1.sub_proofs[0].q, p2.sub_proofs[0].q);
         assert_ne!(p1.sub_proofs[1].q, p2.sub_proofs[1].q);
 
-        // C4 check: tampering public binding MUST fail verification!
+        // Tampering public binding MUST fail verification.
         let mut bad_r1cs = r1cs.clone();
         bad_r1cs.public_bindings[0].values[0] += 1;
         assert!(!bad_r1cs.verify(&p1, b"r1cs-v2", AdmissionPolicy::Release128).unwrap());
         assert!(bad_r1cs
             .prove(&f, b"r1cs-v2", AdmissionPolicy::Release128, DEFAULT_GRIND_BITS)
             .is_err());
+
+        // Range-check bypass with wider bits_per_elem MUST fail verification.
+        let mut wide_f = f.clone();
+        wide_f[1 * l2] = 1u64 << 33;
+        wide_f[2 * l2] = wide_f[0 * l2] * wide_f[1 * l2];
+        let mut wide_r1cs = r1cs.clone();
+        wide_r1cs.bits_per_elem = 63;
+        let wide_proof = wide_r1cs
+            .prove(&wide_f, b"r1cs-v2", AdmissionPolicy::Release128, DEFAULT_GRIND_BITS)
+            .unwrap();
+        assert!(!r1cs.verify(&wide_proof, b"r1cs-v2", AdmissionPolicy::Release128).unwrap());
+
+        // Non-canonical round eval >= q MUST fail verification.
+        let mut bad_eval = p1.clone();
+        let q0 = bad_eval.sub_proofs[0].q;
+        bad_eval.sub_proofs[0].rounds[0][0] = bad_eval.sub_proofs[0].rounds[0][0].wrapping_add(q0);
+        assert!(!r1cs.verify(&bad_eval, b"r1cs-v2", AdmissionPolicy::Release128).unwrap());
+
+        // Non-canonical c_val >= q MUST fail verification.
+        let mut bad_c = p1.clone();
+        bad_c.sub_proofs[0].c_val = bad_c.sub_proofs[0].c_val.wrapping_add(q0);
+        assert!(!r1cs.verify(&bad_c, b"r1cs-v2", AdmissionPolicy::Release128).unwrap());
+
+        // Sampled primes must lie in [2^61, 2^62] when unrestricted.
+        assert!(p1.sub_proofs[0].q >= (1u64 << 61));
+        assert!(p1.sub_proofs[1].q >= (1u64 << 61));
     }
 }

@@ -187,7 +187,7 @@ impl IntegerR1cs {
         self.total_constraints().max(1).next_power_of_two()
     }
 
-    fn absorb_instance(&self, fs: &mut PrimeFs) {
+    fn instance_digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(b"bitz-r1cs-instance-v2");
         h.update((self.rows_f as u64).to_le_bytes());
@@ -222,22 +222,29 @@ impl IntegerR1cs {
                 h.update(val.to_le_bytes());
             }
         }
-        let d: [u8; 32] = h.finalize().into();
-        fs.absorb(b"instance", &d);
+        h.finalize().into()
     }
 
-    fn derive_dual_primes(&self, root: &[u8; 32], context: &[u8], l1: usize) -> (u64, u64) {
+    fn derive_dual_primes(
+        &self,
+        root: &[u8; 32],
+        context: &[u8],
+        instance_digest: &[u8; 32],
+        l1: usize,
+    ) -> (u64, u64) {
         let max_q = (u128::MAX / (l1 as u128)).min(1u128 << 62) as u64;
         let mut h1 = Sha256::new();
-        h1.update(b"ligerito-bitz-dual-prime-q1-v2");
+        h1.update(b"ligerito-bitz-dual-prime-q1-v3");
         h1.update(root);
         h1.update(context);
+        h1.update(instance_digest);
         let q1 = sample_prime_below(&h1.finalize().into(), max_q);
 
         let mut h2 = Sha256::new();
-        h2.update(b"ligerito-bitz-dual-prime-q2-v2");
+        h2.update(b"ligerito-bitz-dual-prime-q2-v3");
         h2.update(root);
         h2.update(context);
+        h2.update(instance_digest);
         h2.update(q1.to_le_bytes());
         let mut q2 = sample_prime_below(&h2.finalize().into(), max_q);
         let mut bump = 1u64;
@@ -245,6 +252,7 @@ impl IntegerR1cs {
             let mut hb = Sha256::new();
             hb.update(b"ligerito-bitz-dual-prime-retry");
             hb.update(root);
+            hb.update(instance_digest);
             hb.update(bump.to_le_bytes());
             q2 = sample_prime_below(&hb.finalize().into(), max_q);
             bump += 1;
@@ -456,11 +464,17 @@ impl IntegerR1cs {
         if sp.q != expected_q || sp.rounds.len() != n_vars {
             return None;
         }
+        if sp.a_val >= expected_q || sp.b_val >= expected_q || sp.c_val >= expected_q {
+            return None;
+        }
         fs.absorb(b"prime-q", &expected_q.to_le_bytes());
         let tau: Vec<u64> = (0..n_vars).map(|_| fs.challenge_u64(expected_q)).collect();
         let mut claim = 0u64;
         let mut r_pts = Vec::with_capacity(n_vars);
         for evals in &sp.rounds {
+            if evals.iter().any(|&ev| ev >= expected_q) {
+                return None;
+            }
             if mod_add(evals[0], evals[1], expected_q) != claim {
                 return None;
             }
@@ -513,10 +527,12 @@ impl IntegerR1cs {
             policy,
             grind_bits,
             |lig_fs, root| {
+                let inst_digest = self.instance_digest();
+                lig_fs.absorb_bytes(b"bitz-r1cs-instance", &inst_digest);
                 let mut fs = PrimeFs::from_seed(*root);
                 fs.absorb(b"ctx", context);
-                self.absorb_instance(&mut fs);
-                let (q1, q2) = self.derive_dual_primes(root, context, l1);
+                fs.absorb(b"instance", &inst_digest);
+                let (q1, q2) = self.derive_dual_primes(root, context, &inst_digest, l1);
                 let (sp1, cl1) = self.prove_one_prime(f, q1, &mut fs)?;
                 let (sp2, cl2) = self.prove_one_prime(f, q2, &mut fs)?;
                 // Bind prime-field transcript state into Ligerito's Fiat-Shamir before ring-switch!
@@ -540,16 +556,32 @@ impl IntegerR1cs {
         if proof.sub_proofs[0].q == proof.sub_proofs[1].q {
             return Ok(false);
         }
+        if proof.pcs_proof.bits_per_elem != self.bits_per_elem
+            || proof.pcs_proof.rows_f != self.rows_f
+            || proof.pcs_proof.l2 != self.num_lanes
+        {
+            return Ok(false);
+        }
         let l1 = (self.rows_f * self.bits_per_elem).next_power_of_two();
-        BitzPcs::verify_post_commit_claims(&proof.pcs_proof, context, policy, |lig_fs, root| {
-            let mut fs = PrimeFs::from_seed(*root);
-            fs.absorb(b"ctx", context);
-            self.absorb_instance(&mut fs);
-            let (q1, q2) = self.derive_dual_primes(root, context, l1);
-            let cl1 = self.verify_one_prime(&proof.sub_proofs[0], q1, &mut fs)?;
-            let cl2 = self.verify_one_prime(&proof.sub_proofs[1], q2, &mut fs)?;
-            lig_fs.absorb_bytes(b"bitz-r1cs-dual-fs", &fs.state);
-            Some(vec![cl1, cl2])
-        })
+        BitzPcs::verify_post_commit_claims(
+            &proof.pcs_proof,
+            self.rows_f,
+            self.num_lanes,
+            self.bits_per_elem,
+            context,
+            policy,
+            |lig_fs, root| {
+                let inst_digest = self.instance_digest();
+                lig_fs.absorb_bytes(b"bitz-r1cs-instance", &inst_digest);
+                let mut fs = PrimeFs::from_seed(*root);
+                fs.absorb(b"ctx", context);
+                fs.absorb(b"instance", &inst_digest);
+                let (q1, q2) = self.derive_dual_primes(root, context, &inst_digest, l1);
+                let cl1 = self.verify_one_prime(&proof.sub_proofs[0], q1, &mut fs)?;
+                let cl2 = self.verify_one_prime(&proof.sub_proofs[1], q2, &mut fs)?;
+                lig_fs.absorb_bytes(b"bitz-r1cs-dual-fs", &fs.state);
+                Some(vec![cl1, cl2])
+            },
+        )
     }
 }
