@@ -122,13 +122,19 @@ pub fn select_layout(rows_f: usize, bits_per_elem: usize, l2: usize) -> Result<(
     let raw_rows = rows_f
         .checked_mul(bits_per_elem)
         .ok_or_else(|| BitzError::InvalidParams("row count overflow".into()))?;
-    let l1 = raw_rows.next_power_of_two();
+    let l1 = raw_rows
+        .checked_next_power_of_two()
+        .ok_or_else(|| BitzError::InvalidParams("row count power-of-two overflow".into()))?;
     let r1 = l1.trailing_zeros() as usize;
     let cols_packed = l2 / 32;
     let used = l1
         .checked_mul(cols_packed)
         .ok_or_else(|| BitzError::InvalidParams("poly len overflow".into()))?;
-    let log_poly = used.next_power_of_two().trailing_zeros().max(MIN_LIGERITO_LOG);
+    let log_poly = used
+        .checked_next_power_of_two()
+        .ok_or_else(|| BitzError::InvalidParams("poly len power-of-two overflow".into()))?
+        .trailing_zeros()
+        .max(MIN_LIGERITO_LOG);
     if log_poly > 26 {
         return Err(BitzError::InvalidParams(format!("log_poly {log_poly} exceeds max 26")));
     }

@@ -525,11 +525,16 @@ impl IntegerR1cs {
         policy: AdmissionPolicy,
         grind_bits: u32,
     ) -> Result<IntegerR1csProof, BitzError> {
+        if self.rows_f == 0 || self.bits_per_elem == 0 || self.bits_per_elem > 63 {
+            return Err(BitzError::InvalidParams(
+                "rows_f must be > 0 and bits_per_elem in 1..=63".into(),
+            ));
+        }
         let l1 = self
             .rows_f
             .checked_mul(self.bits_per_elem)
-            .ok_or_else(|| BitzError::InvalidParams("rows_f * bits_per_elem overflow".into()))?
-            .next_power_of_two();
+            .and_then(|n| n.checked_next_power_of_two())
+            .ok_or_else(|| BitzError::InvalidParams("rows_f * bits_per_elem overflow".into()))?;
         let (pcs_proof, sub_proofs) = BitzPcs::prove_post_commit_claims(
             f,
             self.rows_f,
@@ -591,11 +596,16 @@ impl IntegerR1cs {
                 ));
             }
         }
+        if self.rows_f == 0 || self.bits_per_elem == 0 || self.bits_per_elem > 63 {
+            return Err(BitzError::InvalidParams(
+                "rows_f must be > 0 and bits_per_elem in 1..=63".into(),
+            ));
+        }
         let l1 = self
             .rows_f
             .checked_mul(self.bits_per_elem)
-            .ok_or_else(|| BitzError::InvalidParams("rows_f * bits_per_elem overflow".into()))?
-            .next_power_of_two();
+            .and_then(|n| n.checked_next_power_of_two())
+            .ok_or_else(|| BitzError::InvalidParams("rows_f * bits_per_elem overflow".into()))?;
         BitzPcs::verify_post_commit_claims(
             &proof.pcs_proof,
             self.rows_f,
