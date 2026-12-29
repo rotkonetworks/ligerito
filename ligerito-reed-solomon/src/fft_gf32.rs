@@ -13,19 +13,64 @@ fn fft_mul_simd(v: &mut [BinaryElem32], lambda: BinaryElem32) {
     ligerito_binary_fields::simd::fft_butterfly_gf32_fast(u, w, lambda);
 }
 
-/// Monomorphic recursive FFT for GF(2^32) with SIMD
+#[cfg(feature = "hardware-accel")]
+struct FftSubtreeGf32<'a> {
+    v: &'a mut [BinaryElem32],
+    twiddles: &'a [BinaryElem32],
+    idx: usize,
+}
+
+#[cfg(feature = "hardware-accel")]
+impl<S: ligerito_binary_fields::simd::BinarySimd> ligerito_binary_fields::simd::Operation<S>
+    for FftSubtreeGf32<'_>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        #[inline(always)]
+        fn go<S: ligerito_binary_fields::simd::BinarySimd>(
+            simd: S,
+            v: &mut [BinaryElem32],
+            twiddles: &[BinaryElem32],
+            idx: usize,
+        ) {
+            if v.len() == 1 {
+                return;
+            }
+            let mid = v.len() / 2;
+            let (u, w) = v.split_at_mut(mid);
+            simd.fft_butterfly_gf32(u, w, twiddles[idx - 1]);
+            go(simd, u, twiddles, 2 * idx);
+            go(simd, w, twiddles, 2 * idx + 1);
+        }
+        go(simd, self.v, self.twiddles, self.idx);
+    }
+}
+
+/// Monomorphic recursive FFT for GF(2^32) with SIMD.
+/// Enters the active SIMD target-feature scope ONCE for the entire sequential subtree.
 fn fft_twiddles_gf32(v: &mut [BinaryElem32], twiddles: &[BinaryElem32], idx: usize) {
     if v.len() == 1 {
         return;
     }
 
-    fft_mul_simd(v, twiddles[idx - 1]);
+    #[cfg(feature = "hardware-accel")]
+    {
+        ligerito_binary_fields::simd::dispatch(FftSubtreeGf32 { v, twiddles, idx });
+        return;
+    }
 
-    let mid = v.len() / 2;
-    let (u, w) = v.split_at_mut(mid);
+    #[cfg(not(feature = "hardware-accel"))]
+    {
+        fft_mul_simd(v, twiddles[idx - 1]);
 
-    fft_twiddles_gf32(u, twiddles, 2 * idx);
-    fft_twiddles_gf32(w, twiddles, 2 * idx + 1);
+        let mid = v.len() / 2;
+        let (u, w) = v.split_at_mut(mid);
+
+        fft_twiddles_gf32(u, twiddles, 2 * idx);
+        fft_twiddles_gf32(w, twiddles, 2 * idx + 1);
+    }
 }
 
 /// Parallel monomorphic FFT for GF(2^32) with SIMD

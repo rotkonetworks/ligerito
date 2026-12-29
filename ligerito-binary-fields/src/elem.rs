@@ -137,6 +137,31 @@ macro_rules! impl_binary_elem {
 
                 result
             }
+
+            const BIT_WIDTH: usize = $bitsize;
+
+            #[inline]
+            fn from_uniform_u128(bits: u128) -> Self {
+                Self::from_value(bits as $value_type)
+            }
+
+            #[inline]
+            fn from_bits(bits: u64) -> Self {
+                if (bits >> $bitsize) == 0 {
+                    return Self::from_value(bits as $value_type);
+                }
+                let mut p = bits;
+                let irr = $irreducible as u64;
+                let n = $bitsize;
+                while p != 0 {
+                    let high_bit = 63 - p.leading_zeros() as usize;
+                    if high_bit < n {
+                        break;
+                    }
+                    p ^= irr << (high_bit - n);
+                }
+                Self($poly_type::new(p as $value_type))
+            }
         }
 
         impl From<$value_type> for $name {
@@ -231,6 +256,18 @@ impl BinaryFieldElement for BinaryElem128 {
         // Reduces from ~127 multiplications to ~9
         let result = crate::fast_inverse::invert_gf128(self.0.value());
         Self(BinaryPoly128::new(result))
+    }
+
+    const BIT_WIDTH: usize = 128;
+
+    #[inline]
+    fn from_uniform_u128(bits: u128) -> Self {
+        Self::from_value(bits)
+    }
+
+    #[inline]
+    fn from_bits(bits: u64) -> Self {
+        Self::from_value(bits as u128)
     }
 
     fn pow(&self, mut exp: u64) -> Self {
@@ -341,6 +378,18 @@ impl BinaryFieldElement for BinaryElem64 {
         assert_ne!(self.0.value(), 0, "Cannot invert zero");
         // Fermat's little theorem: a^(2^64 - 2) = a^(-1)
         self.pow(0xFFFFFFFFFFFFFFFE)
+    }
+
+    const BIT_WIDTH: usize = 64;
+
+    #[inline]
+    fn from_uniform_u128(bits: u128) -> Self {
+        Self::from_value(bits as u64)
+    }
+
+    #[inline]
+    fn from_bits(bits: u64) -> Self {
+        Self::from_value(bits)
     }
 
     fn pow(&self, mut exp: u64) -> Self {

@@ -50,7 +50,7 @@ use binary_fields::BinaryFieldElement;
 #[cfg(feature = "prover")]
 use crate::{prover::prove_with_evaluations, ProverConfig};
 #[cfg(feature = "prover")]
-use rand::RngCore;
+use rand::{RngCore, SeedableRng};
 
 /// Default number of blinding columns per row for `GF(2^32) → GF(2^128)` (2 × ext_degree = 8).
 /// 4 columns surjectively blind `v_1 ∈ GF(2^128)` (`P[rank < 4] ≤ 2^{-128}`), and 4 columns in
@@ -172,16 +172,22 @@ impl ZkLayout {
 #[cfg(feature = "prover")]
 #[inline]
 fn random_field_elem<T: BinaryFieldElement>(rng: &mut impl RngCore) -> T {
-    let lo = rng.next_u64();
-    // BinaryElem32 uses low 32 bits; BinaryElem128 uses up to 64+ bits.
-    // For T = BinaryElem32, from_bits(lo) takes low 32 uniform bits.
-    T::from_bits(lo)
+    if T::BIT_WIDTH <= 32 {
+        T::from_uniform_u128(rng.next_u32() as u128)
+    } else if T::BIT_WIDTH <= 64 {
+        T::from_uniform_u128(rng.next_u64() as u128)
+    } else {
+        let lo = rng.next_u64() as u128;
+        let hi = rng.next_u64() as u128;
+        T::from_uniform_u128(lo | (hi << 64))
+    }
 }
 
 /// Pack `public_data` + `private_witness` into a full `m0 * n0` HVZK-blinded polynomial.
 ///
 /// Every blinding column (`col >= data_cols`) across ALL rows and every blinding row
-/// (`row >= m0 - blinding_rows`) across ALL columns is filled with uniform randomness from `rng`.
+/// (`row < blinding_rows`) across ALL columns is filled with uniform randomness derived from
+/// a single 32-byte seed drawn from `rng` (expanded via ChaCha20).
 #[cfg(feature = "prover")]
 pub fn pack_zk_poly<T: BinaryFieldElement>(
     layout: &ZkLayout,
@@ -193,6 +199,14 @@ pub fn pack_zk_poly<T: BinaryFieldElement>(
         return Err(LigeritoError::InvalidProof);
     }
 
+    let mut seed = [0u8; 32];
+    rng.fill_bytes(&mut seed);
+    let mut prng = rand_chacha::ChaCha20Rng::from_seed(seed);
+    for b in &mut seed {
+        // SAFETY: zeroize temporary seed bytes on the stack without compiler elision.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+
     let mut poly = vec![T::zero(); layout.poly_len()];
     let data_cols = layout.data_cols();
     let n0 = layout.n0;
@@ -201,7 +215,7 @@ pub fn pack_zk_poly<T: BinaryFieldElement>(
     for row in 0..layout.blinding_rows {
         let base = row * n0;
         for c in 0..n0 {
-            poly[base + c] = random_field_elem::<T>(rng);
+            poly[base + c] = random_field_elem::<T>(&mut prng);
         }
     }
 
@@ -219,7 +233,7 @@ pub fn pack_zk_poly<T: BinaryFieldElement>(
     for row in layout.blinding_rows..layout.m0 {
         let base = row * n0 + data_cols;
         for c in 0..layout.blinding_cols {
-            poly[base + c] = random_field_elem::<T>(rng);
+            poly[base + c] = random_field_elem::<T>(&mut prng);
         }
     }
 

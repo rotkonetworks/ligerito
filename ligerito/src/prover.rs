@@ -5,7 +5,7 @@ use crate::{
         LinearClaim,
     },
     ligero::ligero_commit,
-    sumcheck_polys::{fold_lsb, product_round_coeffs},
+    sumcheck_polys::{fold_lsb_in_place, product_round_coeffs},
     transcript::{FiatShamir, Transcript, QUERY_GRIND_DOMAIN},
     utils::{eval_sk_at_vks, partial_eval_lift},
     FinalLigeroProof, FinalizedLigeritoProof, GrindedLigeritoProof, LigeritoProof, ProverConfig,
@@ -14,7 +14,7 @@ use crate::{
 use binary_fields::BinaryFieldElement;
 
 #[cfg(feature = "parallel")]
-use crate::sumcheck_polys::induce_sumcheck_poly_parallel as induce_sumcheck_poly_auto;
+use crate::sumcheck_polys::induce_sumcheck_poly_parallel_fast as induce_sumcheck_poly_auto;
 #[cfg(not(feature = "parallel"))]
 use crate::sumcheck_polys::induce_sumcheck_poly as induce_sumcheck_poly_auto;
 
@@ -30,8 +30,8 @@ fn product_sumcheck_round<U: BinaryFieldElement>(
     fs.absorb_elem(coeffs.1);
     fs.absorb_elem(coeffs.2);
     let r = fs.get_challenge::<U>();
-    *f = fold_lsb(f, r);
-    *g = fold_lsb(g, r);
+    fold_lsb_in_place(f, r);
+    fold_lsb_in_place(g, r);
     (coeffs, r)
 }
 
@@ -139,8 +139,8 @@ where
             eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
             rho.push(r);
             for (_, v_row, q_row) in &mut active_rows {
-                *v_row = fold_lsb(v_row, r);
-                *q_row = fold_lsb(q_row, r);
+                fold_lsb_in_place(v_row, r);
+                fold_lsb_in_place(q_row, r);
             }
         }
 
@@ -414,8 +414,8 @@ where
             eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
             rho.push(r);
             for (_, v_row, q_row) in &mut active_rows {
-                *v_row = fold_lsb(v_row, r);
-                *q_row = fold_lsb(q_row, r);
+                fold_lsb_in_place(v_row, r);
+                fold_lsb_in_place(q_row, r);
             }
         }
 
@@ -641,8 +641,8 @@ where
             eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
             rho.push(r);
             for (_, v_row, q_row) in &mut active_rows {
-                *v_row = fold_lsb(v_row, r);
-                *q_row = fold_lsb(q_row, r);
+                fold_lsb_in_place(v_row, r);
+                fold_lsb_in_place(q_row, r);
             }
         }
 

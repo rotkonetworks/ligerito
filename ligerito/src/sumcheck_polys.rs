@@ -55,6 +55,17 @@ pub fn fold_lsb<F: BinaryFieldElement>(poly: &[F], r: F) -> Vec<F> {
         .collect()
 }
 
+/// Bind the lsb variable of a multilinear table to `r` in place, avoiding allocation.
+pub fn fold_lsb_in_place<F: BinaryFieldElement>(poly: &mut Vec<F>, r: F) {
+    let half = poly.len() / 2;
+    for i in 0..half {
+        let p0 = poly[2 * i];
+        let p1 = poly[2 * i + 1];
+        poly[i] = p0.add(&r.mul(&p1.add(&p0)));
+    }
+    poly.truncate(half);
+}
+
 /// `Σ_i a[i]·b[i]`
 pub fn inner_product<F: BinaryFieldElement>(a: &[F], b: &[F]) -> F {
     a.iter()
@@ -188,6 +199,126 @@ where
         .unzip();
 
     let mut basis_poly = vec![U::zero(); basis_size];
+    basis_poly
+        .par_chunks_mut(1 << split)
+        .enumerate()
+        .for_each(|(hi, block)| {
+            for (pre, suf) in prefixes.iter().zip(&suffixes) {
+                let s = suf[hi];
+                for (b, &p) in block.iter_mut().zip(pre) {
+                    *b = b.add(&p.mul(&s));
+                }
+            }
+        });
+
+    (basis_poly, enforced_sum)
+}
+
+/// Internal fast path for `induce_sumcheck_poly_parallel` with `U: 'static` so
+/// GF(2^128) accumulation runs all `Q` `axpy_gf128` calls inside a single SIMD
+/// target-feature dispatch per output block.
+#[cfg(feature = "parallel")]
+pub(crate) fn induce_sumcheck_poly_parallel_fast<T, U>(
+    n: usize,
+    sks_vks: &[T],
+    opened_rows: &[Vec<T>],
+    v_challenges: &[U],
+    sorted_queries: &[usize],
+    alpha: U,
+) -> (Vec<U>, U)
+where
+    T: BinaryFieldElement + Send + Sync,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
+{
+    use rayon::prelude::*;
+
+    assert_eq!(opened_rows.len(), sorted_queries.len());
+    let basis_size = 1usize << n;
+    let alpha_pows = precompute_alpha_powers(alpha, opened_rows.len());
+
+    let enforced_sum = opened_rows
+        .par_iter()
+        .zip(alpha_pows.par_iter())
+        .map(|(row, &a)| tensorized_dot_product(row, v_challenges).mul(&a))
+        .reduce(U::zero, |x, y| x.add(&y));
+
+    let par_bits = (4 * rayon::current_num_threads()).next_power_of_two().trailing_zeros() as usize;
+    let split = n.saturating_sub(par_bits).min(12);
+    let tensor = |a: &[U], scale: U| {
+        let mut t = vec![U::zero(); 1 << a.len()];
+        t[0] = scale;
+        for (j, &aj) in a.iter().enumerate() {
+            let half = 1 << j;
+            for i in 0..half {
+                t[half + i] = t[i].mul(&aj);
+            }
+        }
+        t
+    };
+    let (prefixes, suffixes): (Vec<Vec<U>>, Vec<Vec<U>>) = sorted_queries
+        .par_iter()
+        .zip(alpha_pows.par_iter())
+        .map(|(&q, &a)| {
+            let mut sks_x = vec![T::zero(); n.max(1)];
+            if n > 0 {
+                sks_x[0] = T::from_bits(q as u64);
+                for j in 1..n {
+                    let p = sks_x[j - 1];
+                    sks_x[j] = p.mul(&p).add(&sks_vks[j - 1].mul(&p));
+                }
+            }
+            let sks: Vec<U> = sks_x[..n].iter().map(|&x| U::from(x)).collect();
+            (tensor(&sks[..split], a), tensor(&sks[split..], U::one()))
+        })
+        .unzip();
+
+    let mut basis_poly = vec![U::zero(); basis_size];
+    #[cfg(feature = "hardware-accel")]
+    {
+        use binary_fields::{
+            simd::{dispatch, BinarySimd, Operation},
+            BinaryElem128,
+        };
+        use core::any::TypeId;
+
+        if TypeId::of::<U>() == TypeId::of::<BinaryElem128>() {
+            struct AxpyBlock<'a> {
+                block: &'a mut [BinaryElem128],
+                prefixes: &'a [Vec<BinaryElem128>],
+                suffixes: &'a [Vec<BinaryElem128>],
+                hi: usize,
+            }
+            impl<S: BinarySimd> Operation<S> for AxpyBlock<'_> {
+                type Output = ();
+                #[inline(always)]
+                fn portable(self, simd: S) {
+                    for (pre, suf) in self.prefixes.iter().zip(self.suffixes) {
+                        simd.axpy_gf128(self.block, pre, suf[self.hi]);
+                    }
+                }
+            }
+
+            let basis_128: &mut [BinaryElem128] =
+                unsafe { core::mem::transmute(basis_poly.as_mut_slice()) };
+            let pre_128: &[Vec<BinaryElem128>] =
+                unsafe { core::mem::transmute(prefixes.as_slice()) };
+            let suf_128: &[Vec<BinaryElem128>] =
+                unsafe { core::mem::transmute(suffixes.as_slice()) };
+            basis_128
+                .par_chunks_mut(1 << split)
+                .enumerate()
+                .for_each(|(hi, block)| {
+                    dispatch(AxpyBlock {
+                        block,
+                        prefixes: pre_128,
+                        suffixes: suf_128,
+                        hi,
+                    });
+                });
+            return (basis_poly, enforced_sum);
+        }
+    }
+
     basis_poly
         .par_chunks_mut(1 << split)
         .enumerate()

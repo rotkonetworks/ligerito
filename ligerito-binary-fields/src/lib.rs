@@ -36,6 +36,13 @@ pub trait BinaryFieldElement:
     fn inv(&self) -> Self;
     fn pow(&self, exp: u64) -> Self;
 
+    const BIT_WIDTH: usize = 64;
+
+    #[inline]
+    fn from_uniform_u128(bits: u128) -> Self {
+        Self::from_bits(bits as u64)
+    }
+
     fn from_bits(bits: u64) -> Self {
         let mut result = Self::zero();
         let mut power = Self::one();
@@ -67,6 +74,13 @@ pub trait BinaryFieldElement:
     fn mul(&self, other: &Self) -> Self;
     fn inv(&self) -> Self;
     fn pow(&self, exp: u64) -> Self;
+
+    const BIT_WIDTH: usize = 64;
+
+    #[inline]
+    fn from_uniform_u128(bits: u128) -> Self {
+        Self::from_bits(bits as u64)
+    }
 
     fn from_bits(bits: u64) -> Self {
         let mut result = Self::zero();
@@ -194,6 +208,60 @@ mod tests {
         let x = BinaryElem16::from_value(2);
         let expected = x.pow(4).add(&x.pow(2)).add(&BinaryElem16::one());
         assert_eq!(elem, expected);
+    }
+
+    #[test]
+    fn test_from_bits_matches_reference_loop() {
+        fn ref_from_bits<F: BinaryFieldElement>(bits: u64) -> F {
+            let mut result = F::zero();
+            let mut power = F::one();
+            let generator = F::from_poly(F::Poly::from_value(2));
+            for i in 0..64 {
+                if (bits >> i) & 1 == 1 {
+                    result = result.add(&power);
+                }
+                if i < 63 {
+                    power = power.mul(&generator);
+                }
+            }
+            result
+        }
+
+        let mut cases = vec![
+            0u64,
+            1,
+            2,
+            0xFFFF,
+            0x10000,
+            u32::MAX as u64,
+            1u64 << 32,
+            u64::MAX,
+        ];
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..1000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            cases.push(s);
+        }
+
+        for bits in cases {
+            assert_eq!(BinaryElem16::from_bits(bits), ref_from_bits(bits), "GF16 bits={bits:#x}");
+            assert_eq!(BinaryElem32::from_bits(bits), ref_from_bits(bits), "GF32 bits={bits:#x}");
+            assert_eq!(BinaryElem64::from_bits(bits), ref_from_bits(bits), "GF64 bits={bits:#x}");
+            assert_eq!(BinaryElem128::from_bits(bits), ref_from_bits(bits), "GF128 bits={bits:#x}");
+        }
+
+        // Verify full-width uniform construction is exact and branchless
+        assert_eq!(BinaryElem16::BIT_WIDTH, 16);
+        assert_eq!(BinaryElem32::BIT_WIDTH, 32);
+        assert_eq!(BinaryElem64::BIT_WIDTH, 64);
+        assert_eq!(BinaryElem128::BIT_WIDTH, 128);
+        let wide = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128;
+        assert_eq!(BinaryElem16::from_uniform_u128(wide).poly().value(), wide as u16);
+        assert_eq!(BinaryElem32::from_uniform_u128(wide).poly().value(), wide as u32);
+        assert_eq!(BinaryElem64::from_uniform_u128(wide).poly().value(), wide as u64);
+        assert_eq!(BinaryElem128::from_uniform_u128(wide).poly().value(), wide);
     }
 }
 
