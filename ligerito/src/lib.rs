@@ -170,14 +170,16 @@ pub use configs::{
 #[cfg(feature = "std")]
 pub use autosizer::{
     config_info, config_info_for_log_size, verifier_config_for_log_size,
-    verifier_config_for_log_size_with_rate, verifier_config_for_size, verifier_config_narrow_r8,
+    verifier_config_for_log_size_with_rate, verifier_config_for_size, verifier_config_narrow_r16,
+    verifier_config_narrow_r8, verifier_config_narrow_with_rate, verifier_config_terminal_r32,
     ConfigInfo, MAX_LOG_SIZE, MIN_LOG_SIZE,
 };
 
 #[cfg(all(feature = "std", feature = "prover"))]
 pub use autosizer::{
     prover_config_custom, prover_config_for_log_size, prover_config_for_log_size_with_rate,
-    prover_config_for_size, prover_config_narrow_r8,
+    prover_config_for_size, prover_config_narrow_r16, prover_config_narrow_r8,
+    prover_config_narrow_with_rate, prover_config_terminal_r32,
 };
 
 pub use data_structures::*;

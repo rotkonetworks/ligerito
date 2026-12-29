@@ -294,6 +294,88 @@ where
 
 /// Matching verifier configuration for [`prover_config_narrow_r8`].
 pub fn verifier_config_narrow_r8(log_size: u32, num_queries: usize) -> VerifierConfig {
+    verifier_config_narrow_with_rate(log_size, 3, num_queries)
+}
+
+/// Build a narrow-row prover configuration for `log_size ∈ 16..=26` at rate `1/16` (`log_inv_rate = 4`).
+/// Intended for compact client proofs and two-shape inner/terminal folding.
+#[cfg(feature = "prover")]
+pub fn prover_config_narrow_r16<T, U>(log_size: u32, num_queries: usize) -> ProverConfig<T, U>
+where
+    T: BinaryFieldElement,
+    U: BinaryFieldElement,
+{
+    prover_config_narrow_with_rate(log_size, 4, num_queries)
+}
+
+/// Matching verifier configuration for [`prover_config_narrow_r16`].
+pub fn verifier_config_narrow_r16(log_size: u32, num_queries: usize) -> VerifierConfig {
+    verifier_config_narrow_with_rate(log_size, 4, num_queries)
+}
+
+/// Build a high-blowup Shape-B terminal prover configuration for `log_size ∈ 16..=22` at rate
+/// `1/32` (`log_inv_rate = 5`). Use for terminal recursive/batch wraps where smallest proof size
+/// justifies extra Reed-Solomon FFT work.
+///
+/// Note on `Release128` proximity-gap envelope: at `log_size = 16`, rate `1/32` gives
+/// `k0 * n0 / 2^128 = 5 * 2^16 / 2^128 = 2^-109.7` (`> 108` bits). Above `log_size = 17`
+/// (`k0 * n0 / 2^128`), check [`crate::admit`] explicitly.
+#[cfg(feature = "prover")]
+pub fn prover_config_terminal_r32<T, U>(log_size: u32, num_queries: usize) -> ProverConfig<T, U>
+where
+    T: BinaryFieldElement,
+    U: BinaryFieldElement,
+{
+    prover_config_narrow_with_rate(log_size.clamp(16, 22), 5, num_queries)
+}
+
+/// Matching verifier configuration for [`prover_config_terminal_r32`].
+pub fn verifier_config_terminal_r32(log_size: u32, num_queries: usize) -> VerifierConfig {
+    verifier_config_narrow_with_rate(log_size.clamp(16, 22), 5, num_queries)
+}
+
+/// Build a narrow-row prover configuration for `log_size ∈ 16..=26` and `log_inv_rate ∈ 1..=5`.
+#[cfg(feature = "prover")]
+pub fn prover_config_narrow_with_rate<T, U>(
+    log_size: u32,
+    log_inv_rate: usize,
+    num_queries: usize,
+) -> ProverConfig<T, U>
+where
+    T: BinaryFieldElement,
+    U: BinaryFieldElement,
+{
+    let clamped = log_size.clamp(16, 26);
+    let (_, recursive_steps, initial_dim_log, initial_k, dims_ks) =
+        NARROW_R8_CONFIGS[(clamped - 16) as usize];
+    let inv = 1usize << log_inv_rate;
+    let m0 = 1usize << initial_dim_log;
+    let initial_dims = (m0, 1usize << initial_k);
+    let dims: Vec<(usize, usize)> = dims_ks.iter().map(|&(d, k)| (1 << d, 1 << k)).collect();
+    let ks: Vec<usize> = dims_ks.iter().map(|&(_, k)| k).collect();
+    let initial_reed_solomon = reed_solomon::<T>(m0, m0 * inv);
+    let reed_solomon_codes = dims
+        .iter()
+        .map(|&(m, _)| reed_solomon::<U>(m, m * inv))
+        .collect();
+    ProverConfig {
+        recursive_steps,
+        initial_dims,
+        dims,
+        initial_k,
+        ks,
+        initial_reed_solomon,
+        reed_solomon_codes,
+        num_queries,
+    }
+}
+
+/// Matching verifier configuration for [`prover_config_narrow_with_rate`].
+pub fn verifier_config_narrow_with_rate(
+    log_size: u32,
+    log_inv_rate: usize,
+    num_queries: usize,
+) -> VerifierConfig {
     let clamped = log_size.clamp(16, 26);
     let (_, recursive_steps, initial_dim_log, initial_k, dims_ks) =
         NARROW_R8_CONFIGS[(clamped - 16) as usize];
@@ -304,7 +386,7 @@ pub fn verifier_config_narrow_r8(log_size: u32, num_queries: usize) -> VerifierC
         initial_k,
         ks: dims_ks.iter().map(|&(_, k)| k).collect(),
         num_queries,
-        log_inv_rate: 3,
+        log_inv_rate,
     }
 }
 

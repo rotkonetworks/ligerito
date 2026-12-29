@@ -1384,6 +1384,70 @@ mod tests {
         assert!(admit(&vcfg16, 0, AdmissionPolicy::Release128).is_err());
     }
 
+    #[test]
+    fn test_narrow_r16_and_terminal_r32_release128_sizes() {
+        use crate::autosizer::{
+            prover_config_narrow_r16, prover_config_narrow_r8, prover_config_terminal_r32,
+            verifier_config_narrow_r16, verifier_config_narrow_r8, verifier_config_terminal_r32,
+        };
+        use crate::security::{admit, queries_for_bits_udr_grinded, AdmissionPolicy};
+
+        let poly: Vec<BinaryElem32> = (0..(1 << 16)).map(|i| BinaryElem32::from(i * 7 + 11)).collect();
+
+        let q8_12 = queries_for_bits_udr_grinded(3, 128.0, 12).unwrap();
+        let g8_12 = crate::prover::prove_grinded(
+            &prover_config_narrow_r8::<BinaryElem32, BinaryElem128>(16, q8_12),
+            &poly,
+            12,
+        )
+        .expect("prove r8 g12");
+        let v8_12 = verifier_config_narrow_r8(16, q8_12);
+        assert!(verify_grinded(&v8_12, &g8_12, AdmissionPolicy::Release128).unwrap());
+
+        let q16_12 = queries_for_bits_udr_grinded(4, 128.0, 12).unwrap();
+        let g16_12 = crate::prover::prove_grinded(
+            &prover_config_narrow_r16::<BinaryElem32, BinaryElem128>(16, q16_12),
+            &poly,
+            12,
+        )
+        .expect("prove r16 g12");
+        let v16_12 = verifier_config_narrow_r16(16, q16_12);
+        assert!(verify_grinded(&v16_12, &g16_12, AdmissionPolicy::Release128).unwrap());
+
+        let q16_16 = queries_for_bits_udr_grinded(4, 128.0, 16).unwrap();
+        let g16_16 = crate::prover::prove_grinded(
+            &prover_config_narrow_r16::<BinaryElem32, BinaryElem128>(16, q16_16),
+            &poly,
+            16,
+        )
+        .expect("prove r16 g16");
+        let v16_16 = verifier_config_narrow_r16(16, q16_16);
+        assert!(verify_grinded(&v16_16, &g16_16, AdmissionPolicy::Release128).unwrap());
+
+        let q32_16 = queries_for_bits_udr_grinded(5, 128.0, 16).unwrap();
+        let g32_16 = crate::prover::prove_grinded(
+            &prover_config_terminal_r32::<BinaryElem32, BinaryElem128>(16, q32_16),
+            &poly,
+            16,
+        )
+        .expect("prove r32 g16");
+        let v32_16 = verifier_config_terminal_r32(16, q32_16);
+        assert!(verify_grinded(&v32_16, &g32_16, AdmissionPolicy::Release128).unwrap());
+
+        // Cross-rate verifier mismatch must reject.
+        assert!(!verify_grinded(&v8_12, &g16_12, AdmissionPolicy::Release128).unwrap());
+        // Reduced query config without grinding must fail admission.
+        assert!(admit(&v32_16, 0, AdmissionPolicy::Release128).is_err());
+
+        std::println!(
+            "log 16 Release128:\n  narrow_r8    grind=12 Q={q8_12}  size={} B\n  narrow_r16   grind=12 Q={q16_12} size={} B\n  narrow_r16   grind=16 Q={q16_16} size={} B\n  terminal_r32 grind=16 Q={q32_16} size={} B",
+            g8_12.size_of(),
+            g16_12.size_of(),
+            g16_16.size_of(),
+            g32_16.size_of(),
+        );
+    }
+
     #[cfg(feature = "postcard-serde")]
     #[test]
     fn test_verify_bytes_admitted_bounds_and_policy() {

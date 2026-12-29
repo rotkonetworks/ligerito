@@ -15,6 +15,7 @@ import VeilLigerito.Blake3AdderR1CS
 import VeilLigerito.Blake3FullR1CS
 import VeilLigerito.VeilCompilerV2
 import VeilLigerito.ParametersV2
+import VeilLigerito.AdmissionLedger
 
 /-!
 # VEIL-Ligerito Prefix-Reveal Signature Scheme — Top-Level Verified Summary
@@ -77,3 +78,19 @@ non-standard axioms.
 #print axioms VeilLigerito.Blake3FullR1CS.blake3G_r1cs_iff
 #print axioms VeilLigerito.Blake3FullR1CS.blake3Compress64_r1cs_iff
 #print axioms VeilLigerito.Blake3FullR1CS.blake3Compress64_kat
+#print axioms VeilLigerito.AdmissionLedger.narrowR8_g0_release128_verified
+#print axioms VeilLigerito.AdmissionLedger.narrowR8_g12_release128_verified
+#print axioms VeilLigerito.AdmissionLedger.narrowR8_g16_release128_verified
+#print axioms VeilLigerito.AdmissionLedger.narrowR8_g0_release100_verified
+#print axioms VeilLigerito.AdmissionLedger.narrowR8_g12_release100_verified
+#print axioms VeilLigerito.AdmissionLedger.narrowR8_g16_release100_verified
+#print axioms VeilLigerito.AdmissionLedger.narrowR16_g0_release128_verified
+#print axioms VeilLigerito.AdmissionLedger.narrowR16_g12_release128_verified
+#print axioms VeilLigerito.AdmissionLedger.narrowR16_g16_release128_verified
+#print axioms VeilLigerito.AdmissionLedger.narrowR16_g0_release100_verified
+#print axioms VeilLigerito.AdmissionLedger.narrowR16_g12_release100_verified
+#print axioms VeilLigerito.AdmissionLedger.narrowR16_g16_release100_verified
+#print axioms VeilLigerito.AdmissionLedger.terminalR32_g0_release128_verified
+#print axioms VeilLigerito.AdmissionLedger.terminalR32_g16_release128_verified
+#print axioms VeilLigerito.AdmissionLedger.terminalR32_g20_release128_verified
+#print axioms VeilLigerito.AdmissionLedger.cap_reconstructs_root

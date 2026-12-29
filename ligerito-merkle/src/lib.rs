@@ -16,7 +16,10 @@ use alloc::vec::Vec;
 extern crate alloc as alloc_crate;
 
 pub mod batch;
-pub use batch::{prove_batch, verify_batch, BatchedMerkleProof};
+pub use batch::{
+    optimal_cap_depth, prove_batch, prove_batch_with_cap, verify_batch, verify_batch_with_cap,
+    BatchedMerkleProof, CappedBatchedMerkleProof,
+};
 
 use blake3::Hasher;
 use bytemuck::Pod;
