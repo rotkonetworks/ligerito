@@ -100,6 +100,7 @@ extern crate ligerito_reed_solomon as reed_solomon;
 // Autosizer requires std for floating point math
 #[cfg(feature = "std")]
 pub mod autosizer;
+pub mod beep;
 pub mod configs;
 pub mod data_structures;
 pub mod eval_proof;
@@ -182,6 +183,18 @@ pub use autosizer::{
     prover_config_narrow_with_rate, prover_config_terminal_r32,
 };
 
+#[cfg(feature = "std")]
+pub use beep::{
+    analyze_beep, beep_config_16_verifier, beep_config_20_verifier, beep_config_24_verifier,
+    beep_verifier_config_with_rates, BeepLevelSecurity, BeepSecurityReport,
+};
+#[cfg(all(feature = "std", feature = "prover"))]
+pub use beep::{beep_config_16, beep_config_20, beep_config_24, BeepProverConfig};
+pub use beep::{
+    verify_beep, verify_beep_with_transcript, BeepLevelOpening, BeepProof, BeepVerifierConfig,
+};
+#[cfg(feature = "prover")]
+pub use beep::{prove_beep, prove_beep_with_transcript};
 pub use data_structures::*;
 
 // Prover exports (only with prover feature)

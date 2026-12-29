@@ -83,7 +83,7 @@ impl BitzMultiClaimProof {
         for op in &self.openings {
             s += op.col_mu.len() * 16 + op.gkr.col_claims.len() * 16;
             for lp in &op.gkr.layers {
-                s += lp.rounds.len() * 64 + 32;
+                s += lp.rounds.len() * 32 + 32;
             }
         }
         s
