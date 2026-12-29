@@ -33,4 +33,7 @@ cargo run --offline --release -p ligerito-vm --example gas_metered_rollup_tx
 
 # 3. Relocated ELF32 (0x10000) sub-word packet codec (LB/LBU/LH/LHU/SB/SH + AUIPC/JAL/JALR)
 cargo run --offline --release -p ligerito-vm --example subword_byte_codec
+
+# 4. SectorLambda 8-bit BLC Krivine VM running reverse.Blc & John Tromp's 112-byte bf.Blc Brainfuck interpreter
+cargo run --offline --release -p ligerito-vm --example blc_brainfuck_vm
 ```

@@ -10,7 +10,7 @@ members = [
     "ligerito-vm",
     "ligerito-wots",
 ]
-exclude = ["ligerito-vm/guest"]
+exclude = ["ligerito-vm/guest", "ligerito-vm/examples/blc-guest"]
 
 [workspace.package]
 authors = ["rotko networks"]
