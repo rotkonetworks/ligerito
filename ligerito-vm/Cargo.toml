@@ -4,7 +4,12 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "Sound binary-field RV32I zkVM prover over Ligerito with Fast and HVZK modes"
+keywords = ["cryptography", "zero-knowledge", "zkvm", "riscv", "rv32i"]
+categories = ["cryptography"]
+readme = "README.md"
+exclude = ["examples/guest/target", "examples/blc-guest/target"]
 
 [dependencies]
 ligerito = { workspace = true, features = ["std", "prover", "postcard-serde", "serde"] }

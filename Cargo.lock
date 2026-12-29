@@ -1618,7 +1618,7 @@ dependencies = [
 
 [[package]]
 name = "ligerito-binary-fields"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "ligerito-merkle"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -1658,7 +1658,7 @@ dependencies = [
 
 [[package]]
 name = "ligerito-reed-solomon"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "criterion",
  "ligerito-binary-fields",
@@ -1668,7 +1668,7 @@ dependencies = [
 
 [[package]]
 name = "ligerito-veil"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ligerito-binary-fields",
 ]

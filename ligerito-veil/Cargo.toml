@@ -1,6 +1,6 @@
 [package]
 name = "ligerito-veil"
-version = "0.10.0"
+version = "0.11.0"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ keywords = ["cryptography", "zero-knowledge", "post-quantum", "signatures", "lig
 categories = ["cryptography", "no-std"]
 
 [dependencies]
-ligerito-binary-fields = { version = "0.10.0", path = "../ligerito-binary-fields", default-features = false }
+ligerito-binary-fields = { version = "0.11.0", path = "../ligerito-binary-fields", default-features = false }
 
 [features]
 default = ["std", "hardware-accel"]

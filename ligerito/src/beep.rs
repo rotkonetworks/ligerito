@@ -764,7 +764,7 @@ where
     let leaf_hashes_0: Vec<_> = op0
         .opened_rows
         .iter()
-        .map(|r| crate::ligero::hash_row(r))
+        .map(|r| crate::utils::hash_row(r))
         .collect();
     let merkle_depth_0 = n0.trailing_zeros() as usize;
     if !merkle_tree::verify(
@@ -855,7 +855,7 @@ where
             let leaf_hashes: Vec<_> = ro
                 .opened_rows
                 .iter()
-                .map(|r| crate::ligero::hash_row(r))
+                .map(|r| crate::utils::hash_row(r))
                 .collect();
             if !merkle_tree::verify(
                 &ro.commitment.root,
@@ -1005,7 +1005,7 @@ where
         let leaf_hashes: Vec<_> = ro
             .opened_rows
             .iter()
-            .map(|r| crate::ligero::hash_row(r))
+            .map(|r| crate::utils::hash_row(r))
             .collect();
         if !merkle_tree::verify(
             &ro.commitment.root,

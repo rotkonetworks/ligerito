@@ -19,10 +19,10 @@ license = "MIT"
 repository = "https://github.com/rotkonetworks/ligerito"
 
 [workspace.dependencies]
-ligerito = { path = "ligerito" }
-ligerito-binary-fields = { path = "ligerito-binary-fields" }
-ligerito-merkle = { path = "ligerito-merkle" }
-ligerito-reed-solomon = { path = "ligerito-reed-solomon" }
+ligerito = { version = "0.11.0", path = "ligerito" }
+ligerito-binary-fields = { version = "0.11.0", path = "ligerito-binary-fields" }
+ligerito-merkle = { version = "0.11.0", path = "ligerito-merkle" }
+ligerito-reed-solomon = { version = "0.11.0", path = "ligerito-reed-solomon" }
 
 bytemuck = { version = "1", default-features = false, features = ["extern_crate_alloc"] }
 criterion = "0.5"

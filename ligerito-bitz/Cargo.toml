@@ -4,7 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "BitZ arbitrary-ring PCS and integer/hybrid R1CS SNARK over Ligerito (GF(2^128))"
+keywords = ["cryptography", "zero-knowledge", "snark", "pcs", "binary-fields"]
+categories = ["cryptography"]
+readme = "README.md"
 
 [dependencies]
 hex = { workspace = true }
