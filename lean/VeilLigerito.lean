@@ -16,6 +16,10 @@ import VeilLigerito.Blake3FullR1CS
 import VeilLigerito.VeilCompilerV2
 import VeilLigerito.ParametersV2
 import VeilLigerito.AdmissionLedger
+import VeilLigerito.VaultCircuit
+import VeilLigerito.BitZSoundness
+import VeilLigerito.LigeritoVmSoundness
+import VeilLigerito.ProtocolInvariants
 
 /-!
 # VEIL-Ligerito Prefix-Reveal Signature Scheme — Top-Level Verified Summary
@@ -94,3 +98,27 @@ non-standard axioms.
 #print axioms VeilLigerito.AdmissionLedger.terminalR32_g16_release128_verified
 #print axioms VeilLigerito.AdmissionLedger.terminalR32_g20_release128_verified
 #print axioms VeilLigerito.AdmissionLedger.cap_reconstructs_root
+#print axioms VeilLigerito.VaultCircuit.addBitsNoOverflow_exact
+#print axioms VeilLigerito.VaultCircuit.interest_ge_ceil
+#print axioms VeilLigerito.VaultCircuit.vault_solvency_sound
+#print axioms VeilLigerito.VaultCircuit.mark_bps_no_u128_overflow
+#print axioms VeilLigerito.VaultCircuit.num_int_fits_128
+#print axioms VeilLigerito.VaultCircuit.ceil_rem_fits_64
+#print axioms VeilLigerito.BitZSoundness.exp_eq_implies_nat_eq
+#print axioms VeilLigerito.BitZSoundness.bitz_limit_fits_u64
+#print axioms VeilLigerito.BitZSoundness.bitify_injective
+#print axioms VeilLigerito.BitZSoundness.sample_prime_no_overflow
+#print axioms VeilLigerito.BitZSoundness.dual_prime_product_gt_122
+#print axioms VeilLigerito.LigeritoVmSoundness.enforce_one_hot_exact
+#print axioms VeilLigerito.LigeritoVmSoundness.naive_parity_unsound_len3
+#print axioms VeilLigerito.LigeritoVmSoundness.enforce_lt_const_iff
+#print axioms VeilLigerito.LigeritoVmSoundness.gf2Maj_exact
+#print axioms VeilLigerito.LigeritoVmSoundness.reg_timestamps_fit_u32
+#print axioms VeilLigerito.LigeritoVmSoundness.auipc_blocked_when_relocated
+#print axioms VeilLigerito.ProtocolInvariants.bft_quorum_intersection
+#print axioms VeilLigerito.ProtocolInvariants.zero_power_quorum_reachable
+#print axioms VeilLigerito.ProtocolInvariants.buggy_max1_halts_1100
+#print axioms VeilLigerito.ProtocolInvariants.auction_exact_conservation
+#print axioms VeilLigerito.ProtocolInvariants.rollup_force_exit_escrow_isolated
+#print axioms VeilLigerito.ProtocolInvariants.gov_rotation_blocks_pending_unbond
+#print axioms VeilLigerito.ProtocolInvariants.gov_rotation_blocks_slashed
