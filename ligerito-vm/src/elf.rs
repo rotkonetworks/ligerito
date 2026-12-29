@@ -754,6 +754,9 @@ mod tests {
             expected_public_final_ram: vec![],
             advice_base_addr: 0x2000,
             advice_words: 1usize << 32,
+            gas_limit: 100,
+            expected_gas_used: 0,
+            expected_out_of_gas: false,
         };
         assert!(stmt.validate(&prog).is_err());
         stmt.advice_words = 1;
@@ -831,6 +834,9 @@ mod tests {
             expected_public_final_ram: vec![],
             advice_base_addr: 0x2000,
             advice_words: 0,
+            gas_limit: 100,
+            expected_gas_used: 6,
+            expected_out_of_gas: false,
         };
         let trace = execute(&prog, &stmt, &[]).unwrap();
         assert_eq!(trace.final_regs[10], 7);
@@ -881,6 +887,9 @@ mod tests {
             expected_public_final_ram: vec![(0x1000, 17), (0x1004, 42)],
             advice_base_addr: 0x2000,
             advice_words: 1,
+            gas_limit: 100,
+            expected_gas_used: 12,
+            expected_out_of_gas: false,
         };
         let trace = execute(&prog, &stmt, &[25]).unwrap();
         assert_eq!(trace.cycles.len(), 16);

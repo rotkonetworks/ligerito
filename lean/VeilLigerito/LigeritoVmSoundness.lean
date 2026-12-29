@@ -160,4 +160,24 @@ theorem e_entry_aligned_iff (eEntry pVaddr : Nat) :
   unfold eEntryAligned
   simp
 
+/-- **Gas Limit `<=` Theorem** (`alloc_le_const` in `arith.rs`):
+    starting with `borrow = true`, the `GF(2)` ripple-borrow chain accepts iff `bv as ≤ bv bs`,
+    with zero overflow even when `bv bs = 2^32 - 1`. -/
+theorem enforce_le_const_iff (as bs : List Bool) (h : as.length = bs.length) :
+    ltChain as bs true = true ↔ bv as ≤ bv bs := by
+  have hx := ltChain_iff as bs true h
+  simp only [↓reduceIte] at hx
+  rw [hx]
+  omega
+
+/-- **Gas Latch Mutual Exclusivity**:
+    since `Halt` has gas cost `0` (`isHalt = true → fits = true`), the three per-cycle flags
+    `oog_now = live ∧ ¬fits`, `isHalt`, and `exec_ok = live ∧ fits` cannot overlap, so char-2
+    XOR latching (`halted + live * (isHalt + oog_now)`) is exact. -/
+theorem gas_latch_mutually_exclusive (live fits isHalt : Bool)
+    (hHaltFits : isHalt = true → fits = true) :
+    ¬((live && !fits) = true ∧ isHalt = true) ∧
+    ¬((live && fits) = true ∧ (live && !fits) = true) := by
+  cases live <;> cases fits <;> cases isHalt <;> simp_all
+
 end VeilLigerito.LigeritoVmSoundness

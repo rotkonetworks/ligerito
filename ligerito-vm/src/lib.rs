@@ -55,6 +55,24 @@ mod tests {
         advice_base_addr: u32,
         advice: &[u32],
     ) -> (Statement, ExecutionTrace) {
+        build_stmt_with_gas_limit(
+            program,
+            num_cycles,
+            public_initial_ram,
+            advice_base_addr,
+            advice,
+            u32::MAX,
+        )
+    }
+
+    fn build_stmt_with_gas_limit(
+        program: &Program,
+        num_cycles: usize,
+        public_initial_ram: Vec<(u32, u32)>,
+        advice_base_addr: u32,
+        advice: &[u32],
+        gas_limit: u32,
+    ) -> (Statement, ExecutionTrace) {
         let mut init_regs = [0u32; 32];
         let mut regs = init_regs;
         let mut ram_map: std::collections::BTreeMap<u32, u32> =
@@ -66,12 +84,24 @@ mod tests {
         // First run execute with dummy expected outputs by running a lightweight sim via placeholder stmt.
         let mut pc: u32 = program.entry_pc;
         let mut halted = false;
+        let mut out_of_gas = false;
+        let mut gas_used: u32 = 0;
         for _ in 0..num_cycles {
-            let ins = if halted {
-                Instr::Halt
-            } else {
-                program.instrs[((pc - program.base_pc) / 4) as usize]
-            };
+            let ins = program.instrs[((pc - program.base_pc) / 4) as usize];
+            let live = !halted;
+            let cost = if live { ins.gas_cost() } else { 0 };
+            let (tent, ovf) = gas_used.overflowing_add(cost);
+            let fits = !ovf && tent <= gas_limit;
+            let exec_ok = live && fits;
+            let oog_now = live && !fits;
+            if !exec_ok {
+                if oog_now {
+                    halted = true;
+                    out_of_gas = true;
+                }
+                continue;
+            }
+            gas_used = tent;
             let d = ins.decode();
             let rs1 = regs[d.rs1 as usize];
             let rs2 = regs[d.rs2 as usize];
@@ -209,6 +239,9 @@ mod tests {
             expected_public_final_ram: expected_pub_final,
             advice_base_addr,
             advice_words: advice.len(),
+            gas_limit,
+            expected_gas_used: gas_used,
+            expected_out_of_gas: out_of_gas,
         };
         let trace = execute(program, &stmt, advice).unwrap();
         (stmt, trace)
@@ -809,6 +842,9 @@ mod tests {
             expected_public_final_ram: vec![(0x1000, 0x1122_3344)],
             advice_base_addr: 0x2000,
             advice_words: 0,
+            gas_limit: 100,
+            expected_gas_used: 0,
+            expected_out_of_gas: false,
         };
         assert!(matches!(
             execute(&bad_lh, &bad_stmt, &[]),
@@ -867,12 +903,190 @@ mod tests {
         let ok = verify_vm(&prog, &stmt, &proof, AdmissionPolicy::Release128).unwrap();
         let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "[rust-guest-elf-128 Hvzk Release128 grind=12] prog_words={} entry={:#x} log=({},{}) Q={} prove={prove_ms:.1}ms verify={verify_ms:.1}ms size={:.1} KiB ok={ok}",
+            "[rust-guest-elf-128 Hvzk Release128 grind=12] prog_words={} entry={:#x} gas={} log=({},{}) Q={} prove={prove_ms:.1}ms verify={verify_ms:.1}ms size={:.1} KiB ok={ok}",
             prog.instrs.len(),
             prog.entry_pc,
+            stmt.expected_gas_used,
             proof.log1,
             proof.log2,
             proof.queries,
+            proof.approx_byte_size() as f64 / 1024.0
+        );
+        assert!(ok);
+    }
+
+    #[test]
+    fn test_gas_metering_exact_and_out_of_gas_hvzk() {
+        // Weighted costs: Lui(1) + Addi(1) + Sw(3) + Jal(2) + Addi(1) + Halt(0)
+        let prog = Program::new(vec![
+            Instr::Lui { rd: 1, imm: 0x1000 },        // cost 1 -> total 1
+            Instr::Addi { rd: 2, rs1: 0, imm: 77 },   // cost 1 -> total 2
+            Instr::Sw { rs1: 1, rs2: 2, offset: 0 },  // cost 3 -> total 5
+            Instr::Addi { rd: 3, rs1: 0, imm: 99 },   // cost 1 -> total 6
+            Instr::Jal { rd: 4, offset: 4 },          // cost 2 -> total 8
+            Instr::Halt,                              // cost 0 -> total 8
+        ])
+        .unwrap();
+
+        // 1. Exact gas usage with u32::MAX limit (zero overflow).
+        let (stmt_full, tr_full) =
+            build_stmt_with_gas_limit(&prog, 16, vec![(0x1000, 0)], 0x2000, &[], u32::MAX);
+        assert_eq!(stmt_full.expected_gas_used, 8);
+        assert!(!stmt_full.expected_out_of_gas);
+        assert_eq!(stmt_full.expected_public_final_ram, vec![(0x1000, 77)]);
+        let mut cs_full = Cs::new(true);
+        let io_full = synthesize_phase1(&mut cs_full, &prog, &stmt_full, Some(&tr_full)).unwrap();
+        synthesize_phase2(&mut cs_full, &io_full, &stmt_full, fe(3), fe(5), fe(7));
+        cs_full.check_satisfied().expect("full gas R1CS must satisfy");
+        assert!(cs_full.no_unconstrained_witness_variables());
+
+        // 2. Tight gas_limit = 4: Lui(1) + Addi(1) execute; Sw(3) traps OOG before writing RAM or x3!
+        let (stmt_oog, tr_oog) =
+            build_stmt_with_gas_limit(&prog, 16, vec![(0x1000, 0)], 0x2000, &[], 4);
+        assert_eq!(stmt_oog.expected_gas_used, 2);
+        assert!(stmt_oog.expected_out_of_gas);
+        assert_eq!(stmt_oog.expected_final_regs[1], 0x1000);
+        assert_eq!(stmt_oog.expected_final_regs[2], 77);
+        assert_eq!(stmt_oog.expected_final_regs[3], 0); // never executed!
+        assert_eq!(stmt_oog.expected_public_final_ram, vec![(0x1000, 0)]); // Sw suppressed!
+
+        let mut cs_oog = Cs::new(true);
+        let io_oog = synthesize_phase1(&mut cs_oog, &prog, &stmt_oog, Some(&tr_oog)).unwrap();
+        synthesize_phase2(&mut cs_oog, &io_oog, &stmt_oog, fe(11), fe(13), fe(17));
+        cs_oog.check_satisfied().expect("OOG R1CS must satisfy");
+        assert!(cs_oog.no_unconstrained_witness_variables());
+
+        let proof_oog = prove_vm(
+            &prog,
+            &stmt_oog,
+            &[],
+            ZkMode::Hvzk,
+            AdmissionPolicy::Release128,
+            12,
+        )
+        .expect("OOG HVZK prove");
+        assert!(verify_vm(&prog, &stmt_oog, &proof_oog, AdmissionPolicy::Release128).unwrap());
+
+        // 3. gas_limit = 0 traps OOG on cycle 0 with 0 gas used and zero writes.
+        let (stmt_zero, tr_zero) =
+            build_stmt_with_gas_limit(&prog, 8, vec![(0x1000, 0)], 0x2000, &[], 0);
+        assert_eq!(stmt_zero.expected_gas_used, 0);
+        assert!(stmt_zero.expected_out_of_gas);
+        assert_eq!(stmt_zero.expected_final_regs, [0u32; 32]);
+        assert_eq!(stmt_zero.expected_public_final_ram, vec![(0x1000, 0)]);
+        let mut cs_zero = Cs::new(true);
+        let io_zero = synthesize_phase1(&mut cs_zero, &prog, &stmt_zero, Some(&tr_zero)).unwrap();
+        synthesize_phase2(&mut cs_zero, &io_zero, &stmt_zero, fe(19), fe(23), fe(29));
+        cs_zero.check_satisfied().expect("zero-gas OOG R1CS must satisfy");
+        assert!(cs_zero.no_unconstrained_witness_variables());
+    }
+
+    #[test]
+    fn attack_forged_gas_used_or_fake_oog() {
+        let prog = Program::new(vec![
+            Instr::Lui { rd: 1, imm: 0x1000 },
+            Instr::Addi { rd: 2, rs1: 0, imm: 42 },
+            Instr::Sw { rs1: 1, rs2: 2, offset: 0 },
+            Instr::Halt,
+        ])
+        .unwrap();
+
+        let (stmt_ok, tr_ok) =
+            build_stmt_with_gas_limit(&prog, 8, vec![(0x1000, 0)], 0x2000, &[], 10);
+        assert_eq!(stmt_ok.expected_gas_used, 5);
+        assert!(!stmt_ok.expected_out_of_gas);
+
+        // Attack 1: under-report gas_used (claim 4 instead of 5).
+        let mut stmt_low_gas = stmt_ok.clone();
+        stmt_low_gas.expected_gas_used = 4;
+        let p_low = prove_vm_from_trace(
+            &prog,
+            &stmt_low_gas,
+            &tr_ok,
+            ZkMode::Fast,
+            AdmissionPolicy::Release128,
+            12,
+            false,
+        )
+        .unwrap();
+        assert!(!verify_vm(&prog, &stmt_low_gas, &p_low, AdmissionPolicy::Release128).unwrap());
+
+        // Attack 2: falsely claim OOG on a valid within-limit execution.
+        let mut stmt_fake_oog = stmt_ok.clone();
+        stmt_fake_oog.expected_out_of_gas = true;
+        let p_fake = prove_vm_from_trace(
+            &prog,
+            &stmt_fake_oog,
+            &tr_ok,
+            ZkMode::Fast,
+            AdmissionPolicy::Release128,
+            12,
+            false,
+        )
+        .unwrap();
+        assert!(!verify_vm(&prog, &stmt_fake_oog, &p_fake, AdmissionPolicy::Release128).unwrap());
+
+        // Attack 3: suppress OOG flag when gas_limit was actually exceeded.
+        let (stmt_oog, tr_oog) =
+            build_stmt_with_gas_limit(&prog, 8, vec![(0x1000, 0)], 0x2000, &[], 3);
+        assert!(stmt_oog.expected_out_of_gas);
+        let mut stmt_hide_oog = stmt_oog.clone();
+        stmt_hide_oog.expected_out_of_gas = false;
+        let p_hide = prove_vm_from_trace(
+            &prog,
+            &stmt_hide_oog,
+            &tr_oog,
+            ZkMode::Fast,
+            AdmissionPolicy::Release128,
+            12,
+            false,
+        )
+        .unwrap();
+        assert!(!verify_vm(&prog, &stmt_hide_oog, &p_hide, AdmissionPolicy::Release128).unwrap());
+    }
+
+    #[test]
+    fn test_compiled_rust_rv32i_guest_elf_out_of_gas_hvzk() {
+        let elf_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/guest/target/riscv32i-unknown-none-elf/release/ligerito-vm-guest"
+        );
+        let elf_bytes = std::fs::read(elf_path)
+            .expect("run `cargo build --offline --release -Z build-std=core --target riscv32i-unknown-none-elf` in ligerito-vm/guest first");
+        let (prog, init_ram) = Program::from_elf_with_ram(&elf_bytes).unwrap();
+        let mut advice = vec![0u32; 64];
+        advice[0] = 0x0000_7afb;
+
+        let (full_stmt, _) =
+            build_stmt_with_gas_limit(&prog, 128, init_ram.clone(), 0x0020_0000, &advice, u32::MAX);
+        let tight_limit = full_stmt.expected_gas_used / 2;
+        let (oog_stmt, oog_tr) =
+            build_stmt_with_gas_limit(&prog, 128, init_ram, 0x0020_0000, &advice, tight_limit);
+        assert!(oog_stmt.expected_out_of_gas);
+        assert!(oog_stmt.expected_gas_used <= tight_limit);
+
+        let mut cs = Cs::new(true);
+        let io = synthesize_phase1(&mut cs, &prog, &oog_stmt, Some(&oog_tr)).unwrap();
+        synthesize_phase2(&mut cs, &io, &oog_stmt, fe(31), fe(37), fe(41));
+        cs.check_satisfied().expect("guest OOG R1CS must satisfy");
+        assert!(cs.no_unconstrained_witness_variables());
+
+        let t0 = Instant::now();
+        let proof = prove_vm(
+            &prog,
+            &oog_stmt,
+            &advice,
+            ZkMode::Hvzk,
+            AdmissionPolicy::Release128,
+            12,
+        )
+        .expect("guest OOG HVZK prove");
+        let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ok = verify_vm(&prog, &oog_stmt, &proof, AdmissionPolicy::Release128).unwrap();
+        println!(
+            "[rust-guest-elf-OOG Hvzk Release128 grind=12] limit={tight_limit} used={} full={} prove={prove_ms:.1}ms size={:.1} KiB ok={ok}",
+            oog_stmt.expected_gas_used,
+            full_stmt.expected_gas_used,
             proof.approx_byte_size() as f64 / 1024.0
         );
         assert!(ok);

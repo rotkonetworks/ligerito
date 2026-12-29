@@ -143,6 +143,87 @@ fn enforce_lt_const(cs: &mut Cs, bits: &[Var], value: u32, bound: u32) {
     cs.enforce_eq(borrow_lin, Lin::constant(F::one()));
 }
 
+/// Compute boolean variable `le == 1` iff unsigned `bits <= bound` for ANY `bound in 0..=u32::MAX`.
+/// Uses the same ripple-borrow transition initialized with `borrow_in = 1` (zero overflow even at `u32::MAX`).
+fn alloc_le_const(cs: &mut Cs, bits: &[Var], value: u32, bound: u32) -> Var {
+    let mut borrow_val = true;
+    let mut borrow_lin = Lin::constant(F::one());
+    for (i, &a) in bits.iter().enumerate() {
+        let b = bit_of(bound, i);
+        let av = bit_of(value, i);
+        let next_b = (!av && b) || ((!av || b) && borrow_val);
+        let next_var = cs.alloc(if next_b { F::one() } else { F::zero() });
+        if !b {
+            cs.constrain(
+                Lin::var(a).add_const(F::one()),
+                borrow_lin.clone(),
+                Lin::var(next_var),
+            );
+        } else {
+            cs.constrain(
+                Lin::var(a),
+                borrow_lin.clone(),
+                Lin::var(next_var).add_var(a).add_const(F::one()),
+            );
+        }
+        borrow_val = next_b;
+        borrow_lin = Lin::var(next_var);
+    }
+    match borrow_lin.0.as_slice() {
+        &[(v, _)] => v,
+        _ => unreachable!(),
+    }
+}
+
+/// Add a 2-bit unsigned value `(b0, b1)` to a 32-bit unsigned integer `a_bits`, returning `(sum_bits, carry_out)`.
+fn ripple_add_2bit(
+    cs: &mut Cs,
+    a_bits: &[Var; 32],
+    a_val: u32,
+    b0: Var,
+    b0_val: bool,
+    b1: Var,
+    b1_val: bool,
+) -> ([Var; 32], Var) {
+    let mut sum_bits = [0usize; 32];
+    // Bit 0: half-adder (a0 + b0)
+    let a0 = bit_of(a_val, 0);
+    let s0 = cs.alloc(if a0 ^ b0_val { F::one() } else { F::zero() });
+    cs.enforce_eq(Lin::var(s0), Lin::var(a_bits[0]).add_var(b0));
+    sum_bits[0] = s0;
+    let c1_val = a0 && b0_val;
+    let c1 = cs.mul(Lin::var(a_bits[0]), Lin::var(b0));
+
+    // Bit 1: full-adder (a1 + b1 + c1)
+    let a1 = bit_of(a_val, 1);
+    let s1 = cs.alloc(if a1 ^ b1_val ^ c1_val { F::one() } else { F::zero() });
+    cs.enforce_eq(
+        Lin::var(s1),
+        Lin::var(a_bits[1]).add_var(b1).add_var(c1),
+    );
+    sum_bits[1] = s1;
+    let mut c_val = (a1 && b1_val) || (c1_val && (a1 ^ b1_val));
+    let mut c_var = cs.alloc(if c_val { F::one() } else { F::zero() });
+    cs.constrain(
+        Lin::var(a_bits[1]).add_var(c1),
+        Lin::var(b1).add_var(c1),
+        Lin::var(c_var).add_var(c1),
+    );
+
+    // Bits 2..32: half-adders (a_i + c_i)
+    for i in 2..32 {
+        let ai = bit_of(a_val, i);
+        let si = cs.alloc(if ai ^ c_val { F::one() } else { F::zero() });
+        cs.enforce_eq(Lin::var(si), Lin::var(a_bits[i]).add_var(c_var));
+        sum_bits[i] = si;
+        let next_c = ai && c_val;
+        let next_var = cs.mul(Lin::var(a_bits[i]), Lin::var(c_var));
+        c_val = next_c;
+        c_var = next_var;
+    }
+    (sum_bits, c_var)
+}
+
 /// 32-bit ripple-carry adder/subtractor using 1 constraint per bit.
 /// Returns `(sum_bits, carry_out_var)` representing `a + b_eff + c_in`.
 fn ripple_add_sub(
@@ -289,6 +370,9 @@ pub fn synthesize_phase1(
     let ts_bits = ts_bit_width(stmt.num_cycles);
     let num_prog = program.instrs.len();
     let mut prev_next_pc_var: Option<Var> = None;
+    let mut prev_gas_bits: Option<[Var; 32]> = None;
+    let mut prev_halted_var: Option<Var> = None;
+    let mut prev_oog_var: Option<Var> = None;
     let mut cycles_io = Vec::with_capacity(stmt.num_cycles);
 
     // Precompute encoded program words for ROM lookup.
@@ -357,9 +441,117 @@ pub fn synthesize_phase1(
             .add(&pack_bits_shifted(&imm_bits_v, 21));
         cs.enforce_eq(Lin::var(instr_word), decoded_enc);
 
-        // Final cycle MUST be Halt.
+        // Native weighted gas metering (allocated AFTER sel_pc / sel_op to preserve cycle-0 slot indices).
+        let (gas_bits, gas_before_u32) = match prev_gas_bits {
+            Some(bits) => (bits, rec.map_or(0, |r| r.gas_before)),
+            None => {
+                let mut zero_bits = [0usize; 32];
+                for b in &mut zero_bits {
+                    let v = cs.alloc_bit(false);
+                    cs.enforce_zero(Lin::var(v));
+                    *b = v;
+                }
+                (zero_bits, 0u32)
+            }
+        };
+        let halted_var = match prev_halted_var {
+            Some(v) => v,
+            None => {
+                let v = cs.alloc_bit(false);
+                cs.enforce_zero(Lin::var(v));
+                v
+            }
+        };
+        let oog_var = match prev_oog_var {
+            Some(v) => v,
+            None => {
+                let v = cs.alloc_bit(false);
+                cs.enforce_zero(Lin::var(v));
+                v
+            }
+        };
+        let halted_before = rec.is_some_and(|r| r.halted_before);
+        let live_b = rec.is_some() && !halted_before;
+        let live_lin = Lin::var(halted_var).add_const(F::one());
+        // 2-bit opcode cost schedule: ALU/shifts/cmp/Lui=1, branches/jumps=2, RAM=3, Halt=0.
+        let cost_b0_lin = op_sum(
+            &sel_op,
+            &[
+                OP_ADD, OP_SUB, OP_XOR, OP_OR, OP_AND, OP_SLL, OP_SRL, OP_SRA, OP_SLT, OP_SLTU,
+                OP_ADDI, OP_XORI, OP_ORI, OP_ANDI, OP_SLLI, OP_SRLI, OP_SRAI, OP_SLTI, OP_SLTIU,
+                OP_LUI, OP_LW, OP_LB, OP_LH, OP_LBU, OP_LHU, OP_SW, OP_SB, OP_SH,
+            ],
+        );
+        let cost_b1_lin = op_sum(
+            &sel_op,
+            &[
+                OP_BEQ, OP_BNE, OP_BLT, OP_BGE, OP_BLTU, OP_BGEU, OP_JAL, OP_JALR,
+                OP_LW, OP_LB, OP_LH, OP_LBU, OP_LHU, OP_SW, OP_SB, OP_SH,
+            ],
+        );
+        let eff_b0 = cs.mul(live_lin.clone(), cost_b0_lin);
+        let eff_b1 = cs.mul(live_lin.clone(), cost_b1_lin);
+        let eff_cost = if live_b {
+            rec.map_or(0, |r| r.instr.gas_cost())
+        } else {
+            0
+        };
+        let eff_b0_val = (eff_cost & 1) == 1;
+        let eff_b1_val = (eff_cost & 2) == 2;
+        let (tent_gas_bits, gas_ovf) = ripple_add_2bit(
+            cs,
+            &gas_bits,
+            gas_before_u32,
+            eff_b0,
+            eff_b0_val,
+            eff_b1,
+            eff_b1_val,
+        );
+        let tent_gas_val = gas_before_u32.wrapping_add(eff_cost);
+        let le_limit = alloc_le_const(cs, &tent_gas_bits, tent_gas_val, stmt.gas_limit);
+        let fits = cs.mul(Lin::var(le_limit), Lin::var(gas_ovf).add_const(F::one()));
+        let exec_ok = cs.mul(live_lin.clone(), Lin::var(fits));
+        let oog_now = cs.mul(live_lin.clone(), Lin::var(fits).add_const(F::one()));
+
+        let mut next_gas_bits = [0usize; 32];
+        for i in 0..32 {
+            next_gas_bits[i] = cs.select(
+                exec_ok,
+                Lin::var(tent_gas_bits[i]),
+                Lin::var(gas_bits[i]),
+            );
+        }
+        let halt_now = cs.mul(live_lin, Lin::var(sel_op[OP_HALT]).add_var(oog_now));
+        let next_halted = cs.alloc(
+            Lin::var(halted_var)
+                .add_var(halt_now)
+                .eval(&cs.values),
+        );
+        cs.enforce_eq(Lin::var(next_halted), Lin::var(halted_var).add_var(halt_now));
+        let next_oog = cs.alloc(
+            Lin::var(oog_var).add_var(oog_now).eval(&cs.values),
+        );
+        cs.enforce_eq(Lin::var(next_oog), Lin::var(oog_var).add_var(oog_now));
+
+        prev_gas_bits = Some(next_gas_bits);
+        prev_halted_var = Some(next_halted);
+        prev_oog_var = Some(next_oog);
+
+        // Final cycle MUST be halted (clean Halt or OOG), matching expected gas & OOG flag.
         if t + 1 == stmt.num_cycles {
-            cs.enforce_eq(Lin::var(sel_op[OP_HALT]), Lin::constant(F::one()));
+            cs.enforce_eq(Lin::var(next_halted), Lin::constant(F::one()));
+            cs.enforce_eq(
+                Lin::var(next_oog),
+                Lin::constant(if stmt.expected_out_of_gas {
+                    F::one()
+                } else {
+                    F::zero()
+                }),
+            );
+            cs.enforce_eq(
+                cs.pack_bits(&next_gas_bits),
+                Lin::constant(fe(stmt.expected_gas_used as u128)),
+            );
         }
 
         let rd_idx_var = cs.alloc_packed_bits(&rd_bits_v);
@@ -572,18 +764,18 @@ pub fn synthesize_phase1(
 
         let npc_1 = cs.select(take_rel_var, Lin::var(pc_pimm_val), Lin::var(pc_p4_val));
         let npc_2 = cs.select(sel_op[OP_JALR], jalr_target, Lin::var(npc_1));
-        let next_pc_var = cs.select(sel_op[OP_HALT], Lin::var(pc_var), Lin::var(npc_2));
+        let npc_exec = cs.select(sel_op[OP_HALT], Lin::var(pc_var), Lin::var(npc_2));
+        let next_pc_var = cs.select(exec_ok, Lin::var(npc_exec), Lin::var(pc_var));
         prev_next_pc_var = Some(next_pc_var);
 
-        // 9. RAM access (Lw / Lb / Lh / Lbu / Lhu / Sw / Sb / Sh)
-        let mem_active_lin = op_sum(
+        // 9. RAM access (Lw / Lb / Lh / Lbu / Lhu / Sw / Sb / Sh), gated by `exec_ok`.
+        let is_mem_op = op_sum(
             &sel_op,
             &[
                 OP_LW, OP_LB, OP_LH, OP_LBU, OP_LHU, OP_SW, OP_SB, OP_SH,
             ],
         );
-        let mem_active = cs.alloc(mem_active_lin.eval(&cs.values));
-        cs.enforce_eq(Lin::var(mem_active), mem_active_lin);
+        let mem_active = cs.mul(Lin::var(exec_ok), is_mem_op);
         let mem_inactive = Lin::var(mem_active).add_const(F::one());
 
         let mem_addr = cs.alloc(rec.map_or(F::zero(), |r| fe(r.mem_addr as u128)));
@@ -594,12 +786,15 @@ pub fn synthesize_phase1(
         let mem_pts_bits = alloc_bits_n(cs, mem_pts_u32, ts_bits);
         let mem_prev_ts = cs.alloc_packed_bits(&mem_pts_bits);
 
-        // Alignment checks per access width.
-        let is_word_mem = op_sum(&sel_op, &[OP_LW, OP_SW]);
-        let is_half_mem = op_sum(&sel_op, &[OP_LH, OP_LHU, OP_SH]);
-        cs.constrain(is_word_mem.clone(), Lin::var(sum_bits[0]), Lin::zero());
-        cs.constrain(is_word_mem, Lin::var(sum_bits[1]), Lin::zero());
-        cs.constrain(is_half_mem, Lin::var(sum_bits[0]), Lin::zero());
+        // Alignment checks per access width, gated by `exec_ok`.
+        let exec_word_mem = cs.mul(Lin::var(exec_ok), op_sum(&sel_op, &[OP_LW, OP_SW]));
+        let exec_half_mem = cs.mul(
+            Lin::var(exec_ok),
+            op_sum(&sel_op, &[OP_LH, OP_LHU, OP_SH]),
+        );
+        cs.constrain(Lin::var(exec_word_mem), Lin::var(sum_bits[0]), Lin::zero());
+        cs.constrain(Lin::var(exec_word_mem), Lin::var(sum_bits[1]), Lin::zero());
+        cs.constrain(Lin::var(exec_half_mem), Lin::var(sum_bits[0]), Lin::zero());
 
         // Word-aligned effective address `(rs1 + imm) & !3` in GF(2^128) monomial basis.
         let aligned_addr_lin = Lin::var(add_sub_val)
@@ -696,8 +891,7 @@ pub fn synthesize_phase1(
             .add_var(d_sb3)
             .add_var(d_sh0)
             .add_var(d_sh1);
-        let mem_new_val = cs.alloc(mem_new_lin.eval(&cs.values));
-        cs.enforce_eq(Lin::var(mem_new_val), mem_new_lin);
+        let mem_new_val = cs.mul(Lin::var(mem_active), mem_new_lin);
 
         // 10. Dispatch rd_write_val across the mutually exclusive result classes.
         let s_add = cs.mul(op_sum(&sel_op, &[OP_ADD, OP_SUB, OP_ADDI]), Lin::var(add_sub_val));
@@ -744,7 +938,8 @@ pub fn synthesize_phase1(
                 OP_LUI, OP_JAL, OP_JALR, OP_LW, OP_LB, OP_LH, OP_LBU, OP_LHU,
             ],
         );
-        let do_write = cs.mul(writes_rd_lin, rd_is_nonzero);
+        let writes_rd_active = cs.mul(Lin::var(exec_ok), writes_rd_lin);
+        let do_write = cs.mul(Lin::var(writes_rd_active), rd_is_nonzero);
         let rd_new_val = cs.select(do_write, rd_write_lin, Lin::var(rd_old_val));
 
         cycles_io.push(CycleMemIo {
