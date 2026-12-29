@@ -1,0 +1,16 @@
+[package]
+name = "ligerito-bitz"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "BitZ arbitrary-ring PCS and integer/hybrid R1CS SNARK over Ligerito (GF(2^128))"
+
+[dependencies]
+hex = { workspace = true }
+ligerito = { workspace = true, features = ["std", "prover", "postcard-serde", "serde"] }
+ligerito-binary-fields = { workspace = true, features = ["std"] }
+rand = { workspace = true }
+serde = { workspace = true, features = ["std", "derive"] }
+sha2 = { workspace = true, features = ["std"] }
+thiserror = { workspace = true }

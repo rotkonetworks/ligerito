@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "ligerito",
     "ligerito-binary-fields",
+    "ligerito-bitz",
     "ligerito-merkle",
     "ligerito-reed-solomon",
     "ligerito-veil",
