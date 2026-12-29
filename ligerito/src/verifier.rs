@@ -1334,8 +1334,8 @@ mod tests {
         assert!(verify_grinded(&vcfg0, &g0, AdmissionPolicy::Release128).unwrap());
         let size0 = g0.size_of();
 
-        // 12-bit grind
-        let q12 = queries_for_bits_udr_grinded(3, 128.0, 12).unwrap();
+        // 12-bit grind (Grover-halved to 6 bits credit under Release128)
+        let q12 = queries_for_bits_udr_grinded(3, 128.0, 6).unwrap();
         let pcfg12 = prover_config_narrow_r8::<BinaryElem32, BinaryElem128>(16, q12);
         let vcfg12 = verifier_config_narrow_r8(16, q12);
         let rep12 = admit(&vcfg12, 12, AdmissionPolicy::Release128).expect("grind12 Release128");
@@ -1343,14 +1343,19 @@ mod tests {
         assert!(verify_grinded(&vcfg12, &g12, AdmissionPolicy::Release128).unwrap());
         let size12 = g12.size_of();
 
-        // 16-bit grind
-        let q16 = queries_for_bits_udr_grinded(3, 128.0, 16).unwrap();
+        // 16-bit grind (Grover-halved to 8 bits credit under Release128)
+        let q16 = queries_for_bits_udr_grinded(3, 128.0, 8).unwrap();
         let pcfg16 = prover_config_narrow_r8::<BinaryElem32, BinaryElem128>(16, q16);
         let vcfg16 = verifier_config_narrow_r8(16, q16);
         let rep16 = admit(&vcfg16, 16, AdmissionPolicy::Release128).expect("grind16 Release128");
         let g16 = crate::prover::prove_grinded(&pcfg16, &poly, 16).expect("prove16");
         assert!(verify_grinded(&vcfg16, &g16, AdmissionPolicy::Release128).unwrap());
         let size16 = g16.size_of();
+
+        // Unhalved 12-bit query count MUST be rejected under Release128 due to Grover halving!
+        let q12_unhalved = queries_for_bits_udr_grinded(3, 128.0, 12).unwrap();
+        let vcfg12_unhalved = verifier_config_narrow_r8(16, q12_unhalved);
+        assert!(admit(&vcfg12_unhalved, 12, AdmissionPolicy::Release128).is_err());
 
         assert!(q16 < q12 && q12 < q0, "expected q16={q16} < q12={q12} < q0={q0}");
         assert!(size16 < size12 && size12 < size0);
@@ -1394,7 +1399,7 @@ mod tests {
 
         let poly: Vec<BinaryElem32> = (0..(1 << 16)).map(|i| BinaryElem32::from(i * 7 + 11)).collect();
 
-        let q8_12 = queries_for_bits_udr_grinded(3, 128.0, 12).unwrap();
+        let q8_12 = queries_for_bits_udr_grinded(3, 128.0, 6).unwrap();
         let g8_12 = crate::prover::prove_grinded(
             &prover_config_narrow_r8::<BinaryElem32, BinaryElem128>(16, q8_12),
             &poly,
@@ -1404,7 +1409,7 @@ mod tests {
         let v8_12 = verifier_config_narrow_r8(16, q8_12);
         assert!(verify_grinded(&v8_12, &g8_12, AdmissionPolicy::Release128).unwrap());
 
-        let q16_12 = queries_for_bits_udr_grinded(4, 128.0, 12).unwrap();
+        let q16_12 = queries_for_bits_udr_grinded(4, 128.0, 6).unwrap();
         let g16_12 = crate::prover::prove_grinded(
             &prover_config_narrow_r16::<BinaryElem32, BinaryElem128>(16, q16_12),
             &poly,
@@ -1414,7 +1419,7 @@ mod tests {
         let v16_12 = verifier_config_narrow_r16(16, q16_12);
         assert!(verify_grinded(&v16_12, &g16_12, AdmissionPolicy::Release128).unwrap());
 
-        let q16_16 = queries_for_bits_udr_grinded(4, 128.0, 16).unwrap();
+        let q16_16 = queries_for_bits_udr_grinded(4, 128.0, 8).unwrap();
         let g16_16 = crate::prover::prove_grinded(
             &prover_config_narrow_r16::<BinaryElem32, BinaryElem128>(16, q16_16),
             &poly,
@@ -1424,7 +1429,7 @@ mod tests {
         let v16_16 = verifier_config_narrow_r16(16, q16_16);
         assert!(verify_grinded(&v16_16, &g16_16, AdmissionPolicy::Release128).unwrap());
 
-        let q32_16 = queries_for_bits_udr_grinded(5, 128.0, 16).unwrap();
+        let q32_16 = queries_for_bits_udr_grinded(5, 128.0, 8).unwrap();
         let g32_16 = crate::prover::prove_grinded(
             &prover_config_terminal_r32::<BinaryElem32, BinaryElem128>(16, q32_16),
             &poly,

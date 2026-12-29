@@ -251,7 +251,11 @@ pub fn admit(
     if !config.is_shape_valid() {
         return Err(AdmissionError::MalformedConfig);
     }
-    let report = analyze_grinded(config, grind_bits);
+    let effective_grind = match policy {
+        AdmissionPolicy::Release128 => grind_bits / 2,
+        AdmissionPolicy::Release100 | AdmissionPolicy::Experimental => grind_bits,
+    };
+    let report = analyze_grinded(config, effective_grind);
     let total = report.total_bits();
     let to_milli = |b: f64| -> u64 {
         if !b.is_finite() || b <= 0.0 {

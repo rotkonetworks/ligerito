@@ -390,7 +390,7 @@ impl BitzPcs {
         }
         let l1 = 1usize << proof.r1;
         let vcfg = verifier_config_narrow_r8(proof.log_poly, proof.queries as usize);
-        if admit(&vcfg, effective_grind_bits(policy, proof.grind_bits), policy).is_err() {
+        if admit(&vcfg, proof.grind_bits, policy).is_err() {
             return Ok(false);
         }
 
@@ -615,8 +615,8 @@ mod tests {
             "Release128 must halve grind_bits (got q_halved={q_halved}, q_unhalved={q_unhalved})"
         );
         let vcfg_bad = verifier_config_narrow_r8(14, q_unhalved);
-        assert!(admit(&vcfg_bad, effective_grind_bits(AdmissionPolicy::Release128, 12), AdmissionPolicy::Release128).is_err());
+        assert!(admit(&vcfg_bad, 12, AdmissionPolicy::Release128).is_err());
         let vcfg_ok = verifier_config_narrow_r8(14, q_halved);
-        assert!(admit(&vcfg_ok, effective_grind_bits(AdmissionPolicy::Release128, 12), AdmissionPolicy::Release128).is_ok());
+        assert!(admit(&vcfg_ok, 12, AdmissionPolicy::Release128).is_ok());
     }
 }

@@ -267,7 +267,7 @@ fn select_queries(policy: AdmissionPolicy, grind_bits: u32) -> Result<usize, VmE
     // Ensure admission holds at MIN_LOG (and bump by 1 if boundary rounding misses).
     for _ in 0..8 {
         let vcfg = vm_verifier_config(MIN_LOG, q);
-        if admit(&vcfg, eff_grind, policy).is_ok() {
+        if admit(&vcfg, grind_bits, policy).is_ok() {
             return Ok(q);
         }
         q += 1;
@@ -691,9 +691,9 @@ where
     let eff_grind = effective_grind_bits(policy, grind_bits);
     let cm1 = select_cm_layout(n1_shape, mask_polys, queries, mode, eff_grind)?;
     let cm2 = select_cm_layout(n2_shape, 0, queries, mode, eff_grind)?;
-    admit(&cm1.vcfg, eff_grind, policy)
+    admit(&cm1.vcfg, grind_bits, policy)
         .map_err(|e| VmError::PcsError(format!("cm1 rejected by admission policy: {e:?}")))?;
-    admit(&cm2.vcfg, eff_grind, policy)
+    admit(&cm2.vcfg, grind_bits, policy)
         .map_err(|e| VmError::PcsError(format!("cm2 rejected by admission policy: {e:?}")))?;
     let hvzk = mode == ZkMode::Hvzk;
 
@@ -996,8 +996,8 @@ pub fn verify_vm(
     if cm1.log != proof.log1 || cm2.log != proof.log2 {
         return Ok(false);
     }
-    if admit(&cm1.vcfg, eff_grind, policy).is_err()
-        || admit(&cm2.vcfg, eff_grind, policy).is_err()
+    if admit(&cm1.vcfg, proof.grind_bits, policy).is_err()
+        || admit(&cm2.vcfg, proof.grind_bits, policy).is_err()
     {
         return Ok(false);
     }
@@ -1151,7 +1151,7 @@ mod tests {
             let vcfg = vm_verifier_config(log, q);
             assert!(vcfg.is_shape_valid(), "shape invalid for log={log}");
             assert!(
-                admit(&vcfg, eff_grind, AdmissionPolicy::Release128).is_ok(),
+                admit(&vcfg, 12, AdmissionPolicy::Release128).is_ok(),
                 "Release128 Grover-halved admission failed for log={log}"
             );
             assert!(

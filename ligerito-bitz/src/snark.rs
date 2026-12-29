@@ -525,7 +525,11 @@ impl IntegerR1cs {
         policy: AdmissionPolicy,
         grind_bits: u32,
     ) -> Result<IntegerR1csProof, BitzError> {
-        let l1 = (self.rows_f * self.bits_per_elem).next_power_of_two();
+        let l1 = self
+            .rows_f
+            .checked_mul(self.bits_per_elem)
+            .ok_or_else(|| BitzError::InvalidParams("rows_f * bits_per_elem overflow".into()))?
+            .next_power_of_two();
         let (pcs_proof, sub_proofs) = BitzPcs::prove_post_commit_claims(
             f,
             self.rows_f,
@@ -587,7 +591,11 @@ impl IntegerR1cs {
                 ));
             }
         }
-        let l1 = (self.rows_f * self.bits_per_elem).next_power_of_two();
+        let l1 = self
+            .rows_f
+            .checked_mul(self.bits_per_elem)
+            .ok_or_else(|| BitzError::InvalidParams("rows_f * bits_per_elem overflow".into()))?
+            .next_power_of_two();
         BitzPcs::verify_post_commit_claims(
             &proof.pcs_proof,
             self.rows_f,
