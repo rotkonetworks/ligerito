@@ -630,6 +630,68 @@ impl IntegerR1cs {
         })
     }
 
+    /// Async WebGPU equivalent of [`Self::prove`] using a shared [`crate::WebGpuBitzPcs`].
+    #[cfg(feature = "webgpu")]
+    pub async fn prove_webgpu_async(
+        &self,
+        pcs: &crate::WebGpuBitzPcs,
+        f: &[u64],
+        context: &[u8],
+        policy: AdmissionPolicy,
+        grind_bits: u32,
+    ) -> Result<IntegerR1csProof, BitzError> {
+        if self.rows_f == 0 || self.bits_per_elem == 0 || self.bits_per_elem > 63 {
+            return Err(BitzError::InvalidParams(
+                "rows_f must be > 0 and bits_per_elem in 1..=63".into(),
+            ));
+        }
+        let l1 = self
+            .rows_f
+            .checked_mul(self.bits_per_elem)
+            .and_then(|n| n.checked_next_power_of_two())
+            .ok_or_else(|| BitzError::InvalidParams("rows_f * bits_per_elem overflow".into()))?;
+        let (pcs_proof, sub_proofs) = pcs
+            .prove_post_commit_claims_async(
+                f,
+                self.rows_f,
+                self.num_lanes,
+                self.bits_per_elem,
+                context,
+                policy,
+                grind_bits,
+                |lig_fs, root| {
+                    let inst_digest = self.instance_digest();
+                    lig_fs.absorb_bytes(b"bitz-r1cs-instance", &inst_digest);
+                    let mut fs = PrimeFs::from_seed(*root);
+                    fs.absorb(b"ctx", context);
+                    fs.absorb(b"instance", &inst_digest);
+                    let (q1, q2) = self.derive_dual_primes(root, context, &inst_digest, l1);
+                    let (sp1, cl1) = self.prove_one_prime(f, q1, &mut fs)?;
+                    let (sp2, cl2) = self.prove_one_prime(f, q2, &mut fs)?;
+                    lig_fs.absorb_bytes(b"bitz-r1cs-dual-fs", &fs.state);
+                    Ok((vec![cl1, cl2], [sp1, sp2]))
+                },
+            )
+            .await?;
+        Ok(IntegerR1csProof {
+            sub_proofs,
+            pcs_proof,
+        })
+    }
+
+    /// Synchronous native wrapper around [`Self::prove_webgpu_async`].
+    #[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
+    pub fn prove_webgpu(
+        &self,
+        pcs: &crate::WebGpuBitzPcs,
+        f: &[u64],
+        context: &[u8],
+        policy: AdmissionPolicy,
+        grind_bits: u32,
+    ) -> Result<IntegerR1csProof, BitzError> {
+        pollster::block_on(self.prove_webgpu_async(pcs, f, context, policy, grind_bits))
+    }
+
     /// Verify a dual-prime commit-before-`q` [`IntegerR1csProof`] under `policy`.
     pub fn verify(
         &self,

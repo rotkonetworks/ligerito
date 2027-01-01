@@ -3661,6 +3661,309 @@ pub fn prove_vm_bitz_with_rate(
     })
 }
 
+/// Async WebGPU equivalent of [`prove_vm_bitz`] running both `cm_1` (BitZ PCS + bucketed GKR)
+/// and `cm_2` (Phase-2 offline memory checking) on a single shared [`ligerito_bitz::WebGpuBitzPcs`].
+#[cfg(feature = "webgpu")]
+pub async fn prove_vm_bitz_webgpu_async(
+    gpu_pcs: &ligerito_bitz::WebGpuBitzPcs,
+    program: &Program,
+    stmt: &Statement,
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+) -> Result<BitzVmProof, VmError> {
+    prove_vm_bitz_with_rate_webgpu_async(gpu_pcs, program, stmt, policy, grind_bits, LOG_INV_RATE)
+        .await
+}
+
+/// Synchronous native wrapper around [`prove_vm_bitz_webgpu_async`].
+#[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
+pub fn prove_vm_bitz_webgpu(
+    gpu_pcs: &ligerito_bitz::WebGpuBitzPcs,
+    program: &Program,
+    stmt: &Statement,
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+) -> Result<BitzVmProof, VmError> {
+    pollster::block_on(prove_vm_bitz_webgpu_async(
+        gpu_pcs, program, stmt, policy, grind_bits,
+    ))
+}
+
+/// Synchronous native wrapper around [`prove_vm_bitz_with_rate_webgpu_async`].
+#[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
+pub fn prove_vm_bitz_with_rate_webgpu(
+    gpu_pcs: &ligerito_bitz::WebGpuBitzPcs,
+    program: &Program,
+    stmt: &Statement,
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+    log_inv_rate: usize,
+) -> Result<BitzVmProof, VmError> {
+    pollster::block_on(prove_vm_bitz_with_rate_webgpu_async(
+        gpu_pcs,
+        program,
+        stmt,
+        policy,
+        grind_bits,
+        log_inv_rate,
+    ))
+}
+
+/// Async WebGPU equivalent of [`prove_vm_bitz_with_rate`], executing `cm_1`, bucketed GKR,
+/// and `cm_2` on one shared [`ligerito_bitz::WebGpuBitzPcs`] (`wgpu::Device`).
+#[cfg(feature = "webgpu")]
+pub async fn prove_vm_bitz_with_rate_webgpu_async(
+    gpu_pcs: &ligerito_bitz::WebGpuBitzPcs,
+    program: &Program,
+    stmt: &Statement,
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+    log_inv_rate: usize,
+) -> Result<BitzVmProof, VmError> {
+    if !stmt.num_cycles.is_power_of_two() || stmt.num_cycles < 32 {
+        return Err(VmError::InvalidStatement(
+            "num_cycles must be a power of two >= 32".into(),
+        ));
+    }
+    if !(1..=4).contains(&log_inv_rate) {
+        return Err(VmError::PcsError(format!(
+            "log_inv_rate {log_inv_rate} must be in 1..=4"
+        )));
+    }
+    let l2 = stmt.num_cycles;
+    let r2 = l2.trailing_zeros() as usize;
+    let (r1, log1) = select_layout(ROWS_F, 32, l2).map_err(|e| VmError::PcsError(e.to_string()))?;
+    let l1 = 1usize << r1;
+    let queries = select_queries(policy, grind_bits, log_inv_rate)?;
+    let lay = Phase2Layout::try_new(l2, program.instrs.len(), stmt.public_initial_ram.len())
+        .ok_or_else(|| {
+            VmError::InvalidStatement(format!("cm2 layout overflows for num_cycles={l2}"))
+        })?;
+    if lay.log2 > MAX_LOG_CM2 {
+        return Err(VmError::PcsError(format!(
+            "cm2 log {} exceeds MAX_LOG_CM2 ({MAX_LOG_CM2})",
+            lay.log2
+        )));
+    }
+    let vcfg2 = verifier_config_narrow_with_rate(lay.log2, log_inv_rate, queries);
+    admit(&vcfg2, grind_bits, policy)
+        .map_err(|e| VmError::PcsError(format!("cm2 rejected by policy: {e:?}")))?;
+    let pcfg2 = prover_config_narrow_with_rate::<T, F>(lay.log2, log_inv_rate, queries);
+
+    let (f_int, final_pc, final_reg_ts, final_rom_ts, pub_final_ram_ts) =
+        fill_witness(program, stmt, l2)?;
+    let ctx = bitz_context(stmt, final_pc, &final_reg_ts, &final_rom_ts, &pub_final_ram_ts);
+    let r1cs = build_rv32im_r1cs(l2, stmt);
+    let inst_digest = r1cs.instance_digest();
+    let b_basis = beta();
+
+    let lig_prover = gpu_pcs.ligerito_prover();
+    let f_int_ref = &f_int;
+    let ctx_ref = &ctx;
+    let r1cs_ref = &r1cs;
+    let final_reg_ts_ref = &final_reg_ts;
+    let final_rom_ts_ref = &final_rom_ts;
+    let pub_final_ram_ts_ref = &pub_final_ram_ts;
+    let pcfg2_ref = &pcfg2;
+    let lay_ref = &lay;
+    let log2 = lay.log2;
+
+    let (cm1_proof, (sub_proofs, bitwise_zc, if_col_claims, gp_proof, cm2_proof)) = gpu_pcs
+        .prove_post_commit_hybrid_claims_with_rate_async_cb(
+            &f_int,
+            ROWS_F,
+            l2,
+            32,
+            &ctx,
+            policy,
+            grind_bits,
+            log_inv_rate,
+            |bits, mut lig_fs, root1| async move {
+                // 1. Dual-prime BitZ integer R1CS zerocheck over Z (strictly post-commit).
+                lig_fs.absorb_bytes(b"bitz-r1cs-instance", &inst_digest);
+                let mut pfs = PrimeFs::from_seed(root1);
+                pfs.absorb(b"ctx", ctx_ref);
+                pfs.absorb(b"instance", &inst_digest);
+                let (q1, q2) = r1cs_ref.derive_dual_primes(&root1, ctx_ref, &inst_digest, l1);
+                let (sp1, cl1) = r1cs_ref
+                    .prove_one_prime(f_int_ref, q1, &mut pfs)
+                    .map_err(|e| ligerito_bitz::BitzError::InvalidParams(e.to_string()))?;
+                let (sp2, cl2) = r1cs_ref
+                    .prove_one_prime(f_int_ref, q2, &mut pfs)
+                    .map_err(|e| ligerito_bitz::BitzError::InvalidParams(e.to_string()))?;
+                lig_fs.absorb_bytes(b"bitz-r1cs-dual-fs", &pfs.state);
+
+                // 2. GF(2) bitwise zerocheck (XOR/AND/OR) directly on cm_1's packed bits.
+                let (bw_proof, bw_lin) = prove_bitwise_zerocheck(&bits, l1, l2, r2, &mut lig_fs);
+
+                // 3. Draw Phase-2 offline memory checking challenges (strictly post-cm_1).
+                let alpha = chal(&mut lig_fs);
+                let beta_c = chal(&mut lig_fs);
+                let gamma = chal(&mut lig_fs);
+
+                // 4. Commit cm_2 on the exact same shared WebGPU device.
+                let e = build_cm2_elems(
+                    lay_ref,
+                    f_int_ref,
+                    program,
+                    stmt,
+                    final_pc,
+                    final_reg_ts_ref,
+                    final_rom_ts_ref,
+                    pub_final_ram_ts_ref,
+                    alpha,
+                    beta_c,
+                    gamma,
+                );
+                let poly2 = pack_f_vec(&e, lay_ref.log2);
+                let mut fs2 = lig_fs.clone();
+                fs2.absorb_bytes(b"bitz-vm-cm2-domain", ctx_ref);
+
+                let (cm2_proof, (gp_proof, r_if_lane, batch_if, if_col_claims)) = lig_prover
+                    .prove_grinded_with_post_commit_linear_claims_async(
+                        pcfg2_ref,
+                        &poly2,
+                        fs2,
+                        grind_bits,
+                        |mut fs2, root2| async move {
+                            fs2.absorb_bytes(b"bitz-vm-cm2-root", &root2);
+                            let chi = chal(&mut fs2);
+                            let (fac_cl, _) = build_factor_consistency_claim(
+                                lay_ref,
+                                Some(&e),
+                                program,
+                                stmt,
+                                final_pc,
+                                final_reg_ts_ref,
+                                final_rom_ts_ref,
+                                pub_final_ram_ts_ref,
+                                alpha,
+                                beta_c,
+                                gamma,
+                                chi,
+                                &b_basis,
+                            );
+                            let mut eq_prod_w = Vec::new();
+                            push_elem_weights(
+                                &mut eq_prod_w,
+                                lay_ref.ws_p_off + lay_ref.m - 1,
+                                F::one(),
+                                &b_basis,
+                            );
+                            push_elem_weights(
+                                &mut eq_prod_w,
+                                lay_ref.rs_p_off + lay_ref.m - 1,
+                                F::one(),
+                                &b_basis,
+                            );
+                            let eq_prod_cl = LinearClaim {
+                                weights: eq_prod_w,
+                                value: F::zero(),
+                            };
+
+                            let (gp_proof, [gp_cl]) = prove_gp_steps(lay_ref, &e, &mut fs2);
+
+                            let batch_if = chal(&mut fs2);
+                            let mut b_pows = [F::one(); NUM_IF];
+                            for i in 1..NUM_IF {
+                                b_pows[i] = b_pows[i - 1].mul(&batch_if);
+                            }
+                            let mut if_col_claims = Vec::with_capacity(l2);
+                            for t in 0..l2 {
+                                let mut acc = F::zero();
+                                for s in 0..NUM_IF {
+                                    acc = acc.add(&b_pows[s].mul(&e[lay_ref.if_off + s * l2 + t]));
+                                }
+                                if_col_claims.push(acc);
+                            }
+                            absorb_f(&mut fs2, b"bitz-vm-if-cc", &if_col_claims);
+                            let r_if_lane: Vec<F> = (0..r2).map(|_| chal(&mut fs2)).collect();
+                            let eq_if = eq_table(&r_if_lane);
+                            let mut if_w = Vec::new();
+                            for s in 0..NUM_IF {
+                                for t in 0..l2 {
+                                    push_elem_weights(
+                                        &mut if_w,
+                                        lay_ref.if_off + s * l2 + t,
+                                        b_pows[s].mul(&eq_if[t]),
+                                        &b_basis,
+                                    );
+                                }
+                            }
+                            let if_val = (0..l2).fold(F::zero(), |acc, t| {
+                                acc.add(&eq_if[t].mul(&if_col_claims[t]))
+                            });
+                            let if_cm2_cl = LinearClaim {
+                                weights: if_w,
+                                value: if_val,
+                            };
+
+                            Ok((
+                                fs2,
+                                vec![fac_cl, eq_prod_cl, gp_cl, if_cm2_cl],
+                                (gp_proof, r_if_lane, batch_if, if_col_claims),
+                            ))
+                        },
+                    )
+                    .await
+                    .map_err(|err| ligerito_bitz::BitzError::PcsError(format!("{err}")))?;
+
+                let root2 = cm2_proof
+                    .proof
+                    .initial_ligero_cm
+                    .root
+                    .root
+                    .unwrap_or([0u8; 32]);
+                lig_fs.absorb_bytes(b"bitz-vm-cm2-root-bind", &root2);
+                absorb_f(&mut lig_fs, b"bitz-vm-if-cc-bind", &if_col_claims);
+                let _ = r_if_lane;
+                let if_rs_alpha = chal(&mut lig_fs);
+                let if_rs_gamma = chal(&mut lig_fs);
+
+                let mut z_if = vec![F::zero(); l1];
+                let mut bp = F::one();
+                for s in 0..NUM_IF {
+                    let row_base = if_col(s) * 32;
+                    for b in 0..32 {
+                        z_if[row_base + b] = z_if[row_base + b].add(&bp.mul(&fe(1u128 << b)));
+                    }
+                    bp = bp.mul(&batch_if);
+                }
+                let if_cm1_cl =
+                    ring_switch_claim(&z_if, &if_col_claims, l1, l2, if_rs_alpha, if_rs_gamma);
+
+                let if_cc_u128: Vec<u128> = if_col_claims.into_iter().map(val).collect();
+                Ok((
+                    lig_fs,
+                    vec![cl1, cl2],
+                    vec![bw_lin, if_cm1_cl],
+                    ([sp1, sp2], bw_proof, if_cc_u128, gp_proof, cm2_proof),
+                ))
+            },
+        )
+        .await
+        .map_err(|e| VmError::PcsError(format!("{e}")))?;
+
+    Ok(BitzVmProof {
+        num_cycles: l2,
+        log1,
+        log2,
+        log_inv_rate: log_inv_rate as u8,
+        queries: queries as u32,
+        grind_bits,
+        final_pc,
+        final_reg_ts,
+        final_rom_ts,
+        pub_final_ram_ts,
+        sub_proofs,
+        bitwise_zc,
+        if_col_claims,
+        cm1_proof,
+        gp_proof,
+        cm2_proof,
+    })
+}
+
 /// Typed error returned by [`ValidatedProofShape::parse`] and [`verify_vm_bitz`].
 ///
 /// Every untrusted proof or statement rejection maps to a specific variant; the verifier

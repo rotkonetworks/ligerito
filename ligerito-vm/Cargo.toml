@@ -15,11 +15,14 @@ exclude = ["examples/guest/target", "examples/blc-guest/target"]
 default = ["parallel"]
 profile = ["ligerito-bitz/profile"]
 parallel = ["ligerito/parallel", "ligerito-bitz/parallel", "dep:rayon"]
+webgpu = ["ligerito/webgpu", "ligerito-bitz/webgpu", "dep:pollster"]
+webgpu-wasm = ["webgpu", "ligerito/webgpu-wasm", "ligerito-bitz/webgpu-wasm"]
 
 [dependencies]
 ligerito = { version = "0.11.0", path = "../ligerito", default-features = false, features = ["std", "prover", "hardware-accel", "postcard-serde", "serde"] }
 ligerito-bitz = { version = "0.1.0", path = "../ligerito-bitz", default-features = false }
 ligerito-binary-fields = { workspace = true, features = ["std"] }
+pollster = { version = "0.3", optional = true }
 rand = { workspace = true }
 rayon = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std", "derive"] }

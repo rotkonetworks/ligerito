@@ -263,3 +263,66 @@ fn webgpu_bitz_pcs_end_to_end_matches_cpu_and_verifies() {
         );
     }
 }
+
+
+#[test]
+fn webgpu_integer_r1cs_matches_cpu_and_verifies() {
+    use ligerito_bitz::{IntegerR1cs, PublicBinding, R1csRow};
+
+    let num_lanes = 32usize;
+    let bits_per_elem = 16usize;
+    let rows_f = 3usize;
+    let mut f = vec![0u64; rows_f * num_lanes];
+    let mut out_vals = vec![0u64; num_lanes];
+    for c in 0..num_lanes {
+        let a = (c as u64) + 3;
+        let b = (c as u64) * 2 + 5;
+        let prod = a * b + 7;
+        f[c] = a;
+        f[num_lanes + c] = b;
+        f[2 * num_lanes + c] = prod;
+        out_vals[c] = prod;
+    }
+
+    let r1cs = IntegerR1cs {
+        rows_f,
+        num_lanes,
+        bits_per_elem,
+        rows: vec![R1csRow {
+            const_a: 0,
+            a: vec![(0, 1)],
+            const_b: 0,
+            b: vec![(1, 1)],
+            const_c: -7,
+            c: vec![(2, 1)],
+        }],
+        public_bindings: vec![PublicBinding {
+            var: 2,
+            values: out_vals,
+        }],
+    };
+
+    let gpu_pcs = WebGpuBitzPcs::new().expect("WebGPU adapter required");
+    let cpu_proof = r1cs
+        .prove(&f, b"gpu-r1cs-test", AdmissionPolicy::Release128, 4)
+        .expect("CPU IntegerR1cs prove");
+    let gpu_proof = r1cs
+        .prove_webgpu(&gpu_pcs, &f, b"gpu-r1cs-test", AdmissionPolicy::Release128, 4)
+        .expect("WebGPU IntegerR1cs prove");
+
+    assert_eq!(
+        gpu_proof.pcs_proof.pcs.proof.initial_ligero_cm.root.root,
+        cpu_proof.pcs_proof.pcs.proof.initial_ligero_cm.root.root
+    );
+    assert_eq!(
+        gpu_proof.pcs_proof.pcs.grind_nonces,
+        cpu_proof.pcs_proof.pcs.grind_nonces
+    );
+    assert_eq!(
+        gpu_proof.pcs_proof.pcs.proof.sumcheck_transcript.transcript,
+        cpu_proof.pcs_proof.pcs.proof.sumcheck_transcript.transcript
+    );
+    assert!(r1cs
+        .verify(&gpu_proof, b"gpu-r1cs-test", AdmissionPolicy::Release128)
+        .unwrap());
+}

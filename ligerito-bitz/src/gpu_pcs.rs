@@ -82,9 +82,11 @@ impl WebGpuBitzPcs {
         &self.gkr
     }
 
-    /// Async WebGPU equivalent of [`crate::BitzPcs::prove_post_commit_hybrid_claims_with_rate`].
+    /// Async WebGPU equivalent of [`crate::BitzPcs::prove_post_commit_hybrid_claims_with_rate`]
+    /// with an **async** post-commit claim callback (used by `ligerito-vm` to run nested
+    /// GPU commitments like `cm_2` on the same shared `GpuDevice` inside `cm_1`'s callback).
     #[allow(clippy::too_many_arguments)]
-    pub async fn prove_post_commit_hybrid_claims_with_rate_async<S, A>(
+    pub async fn prove_post_commit_hybrid_claims_with_rate_async_cb<S, Fut, A>(
         &self,
         f: &[u64],
         rows_f: usize,
@@ -97,11 +99,10 @@ impl WebGpuBitzPcs {
         make_claims: S,
     ) -> Result<(BitzMultiClaimProof, A), BitzError>
     where
-        S: FnOnce(
-            &[u8],
-            &mut FiatShamir,
-            &[u8; 32],
-        ) -> Result<(Vec<PostCommitClaim>, Vec<LinearClaim<F>>, A), BitzError>,
+        S: FnOnce(Arc<Vec<u8>>, FiatShamir, [u8; 32]) -> Fut,
+        Fut: core::future::Future<
+            Output = Result<(FiatShamir, Vec<PostCommitClaim>, Vec<LinearClaim<F>>, A), BitzError>,
+        >,
     {
         if !(1..=4).contains(&log_inv_rate) {
             return Err(BitzError::InvalidParams(format!(
@@ -112,7 +113,7 @@ impl WebGpuBitzPcs {
         let l1 = 1usize << r1;
         let r2 = l2.trailing_zeros() as usize;
 
-        let bits = bitify_matrix(f, rows_f, l2, bits_per_elem, l1)?;
+        let bits = Arc::new(bitify_matrix(f, rows_f, l2, bits_per_elem, l1)?);
         let poly = pack_bits_matrix(&bits, l1, l2, 1usize << log_poly);
 
         let queries = select_queries_for_rate(policy, grind_bits, log_inv_rate)?;
@@ -135,7 +136,7 @@ impl WebGpuBitzPcs {
         fs.absorb_bytes(b"bitz-shape", &shape);
 
         let gkr = &self.gkr;
-        let bits_ref = &bits;
+        let bits_arc = Arc::clone(&bits);
 
         let (pcs, (openings, aux)) = self
             .ligerito
@@ -146,10 +147,13 @@ impl WebGpuBitzPcs {
                 grind_bits,
                 |mut fs, root| async move {
                     fs.absorb_bytes(b"bitz-root", &root);
-                    let (claims, extra_claims, aux) = make_claims(bits_ref, &mut fs, &root)
-                        .map_err(|e| {
-                            ligerito::LigeritoError::InvalidConfig(format!("make_claims: {e}"))
-                        })?;
+                    let (mut fs, claims, extra_claims, aux) =
+                        make_claims(Arc::clone(&bits_arc), fs, root)
+                            .await
+                            .map_err(|e| {
+                                ligerito::LigeritoError::InvalidConfig(format!("make_claims: {e}"))
+                            })?;
+                    let bits_ref: &[u8] = &bits_arc;
                     if claims.is_empty() && extra_claims.is_empty() {
                         return Err(ligerito::LigeritoError::InvalidProof);
                     }
@@ -291,6 +295,44 @@ impl WebGpuBitzPcs {
             },
             aux,
         ))
+    }
+
+    /// Async WebGPU equivalent of [`crate::BitzPcs::prove_post_commit_hybrid_claims_with_rate`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prove_post_commit_hybrid_claims_with_rate_async<S, A>(
+        &self,
+        f: &[u64],
+        rows_f: usize,
+        l2: usize,
+        bits_per_elem: usize,
+        context: &[u8],
+        policy: AdmissionPolicy,
+        grind_bits: u32,
+        log_inv_rate: usize,
+        make_claims: S,
+    ) -> Result<(BitzMultiClaimProof, A), BitzError>
+    where
+        S: FnOnce(
+            &[u8],
+            &mut FiatShamir,
+            &[u8; 32],
+        ) -> Result<(Vec<PostCommitClaim>, Vec<LinearClaim<F>>, A), BitzError>,
+    {
+        self.prove_post_commit_hybrid_claims_with_rate_async_cb(
+            f,
+            rows_f,
+            l2,
+            bits_per_elem,
+            context,
+            policy,
+            grind_bits,
+            log_inv_rate,
+            |bits, mut fs, root| async move {
+                let (claims, extra_claims, aux) = make_claims(&bits, &mut fs, &root)?;
+                Ok((fs, claims, extra_claims, aux))
+            },
+        )
+        .await
     }
 
     /// Async WebGPU equivalent of [`crate::BitzPcs::prove_post_commit_hybrid_claims`].
