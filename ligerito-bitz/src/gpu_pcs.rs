@@ -22,9 +22,9 @@ use rayon::prelude::*;
 use crate::gkr::{absorb_f, build_nibbles_16, challenge, pow_g};
 use crate::gpu_gkr::WebGpuGkrProver;
 use crate::pcs::{
-    absorb_claim_params, bitify_matrix, expand_u1, select_layout, select_queries_for_rate,
-    validate_prime_no_overflow, BitzClaimOpening, BitzError, BitzMultiClaimProof,
-    BitzTensorIpProof, PostCommitClaim, LOG_INV_RATE,
+    absorb_claim_params, bitify_matrix, expand_u1, prof, select_layout, select_queries_for_rate,
+    validate_prime_no_overflow, BitzClaimOpening, BitzError, BitzMultiClaimProof, BitzPcsTimings,
+    BitzTensorIpProof, PostCommitClaim, Timer, LOG_INV_RATE,
 };
 use crate::prime::{mod_add, mod_mul};
 use crate::ring_switch::{pack_bits_matrix, ring_switch_claim};
@@ -104,6 +104,43 @@ impl WebGpuBitzPcs {
             Output = Result<(FiatShamir, Vec<PostCommitClaim>, Vec<LinearClaim<F>>, A), BitzError>,
         >,
     {
+        let (proof, aux, _) = self
+            .prove_post_commit_hybrid_claims_with_rate_async_cb_timed(
+                f,
+                rows_f,
+                l2,
+                bits_per_elem,
+                context,
+                policy,
+                grind_bits,
+                log_inv_rate,
+                make_claims,
+            )
+            .await?;
+        Ok((proof, aux))
+    }
+
+    /// Like [`Self::prove_post_commit_hybrid_claims_with_rate_async_cb`], also returning
+    /// structured per-phase wall-clock timings ([`BitzPcsTimings`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prove_post_commit_hybrid_claims_with_rate_async_cb_timed<S, Fut, A>(
+        &self,
+        f: &[u64],
+        rows_f: usize,
+        l2: usize,
+        bits_per_elem: usize,
+        context: &[u8],
+        policy: AdmissionPolicy,
+        grind_bits: u32,
+        log_inv_rate: usize,
+        make_claims: S,
+    ) -> Result<(BitzMultiClaimProof, A, BitzPcsTimings), BitzError>
+    where
+        S: FnOnce(Arc<Vec<u8>>, FiatShamir, [u8; 32]) -> Fut,
+        Fut: core::future::Future<
+            Output = Result<(FiatShamir, Vec<PostCommitClaim>, Vec<LinearClaim<F>>, A), BitzError>,
+        >,
+    {
         if !(1..=4).contains(&log_inv_rate) {
             return Err(BitzError::InvalidParams(format!(
                 "log_inv_rate {log_inv_rate} must be in 1..=4"
@@ -113,8 +150,14 @@ impl WebGpuBitzPcs {
         let l1 = 1usize << r1;
         let r2 = l2.trailing_zeros() as usize;
 
+        let t_bitify_pack = Timer::now();
+        let p = prof::start("gpu: bitify");
         let bits = Arc::new(bitify_matrix(f, rows_f, l2, bits_per_elem, l1)?);
+        drop(p);
+        let p = prof::start("gpu: pack bits");
         let poly = pack_bits_matrix(&bits, l1, l2, 1usize << log_poly);
+        drop(p);
+        let bitify_pack_ms = t_bitify_pack.elapsed_ms();
 
         let queries = select_queries_for_rate(policy, grind_bits, log_inv_rate)?;
         let vcfg = verifier_config_narrow_with_rate(log_poly, log_inv_rate, queries);
@@ -138,25 +181,33 @@ impl WebGpuBitzPcs {
         let gkr = &self.gkr;
         let bits_arc = Arc::clone(&bits);
 
-        let (pcs, (openings, aux)) = self
-            .ligerito
-            .prove_grinded_with_post_commit_linear_claims_async(
-                &pcfg,
-                &poly,
-                fs,
-                grind_bits,
-                |mut fs, root| async move {
-                    fs.absorb_bytes(b"bitz-root", &root);
-                    let (mut fs, claims, extra_claims, aux) =
-                        make_claims(Arc::clone(&bits_arc), fs, root)
-                            .await
-                            .map_err(|e| {
-                                ligerito::LigeritoError::InvalidConfig(format!("make_claims: {e}"))
-                            })?;
-                    let bits_ref: &[u8] = &bits_arc;
-                    if claims.is_empty() && extra_claims.is_empty() {
-                        return Err(ligerito::LigeritoError::InvalidProof);
-                    }
+        let _p_core = prof::start("gpu: ligerito prove (commit+sumcheck+open+claims)");
+        let t_commit = Timer::now();
+        let (pcs, (openings, aux, commit_ms, make_claims_ms, gkr_and_ring_switch_ms, t_open_start)) =
+            self.ligerito
+                .prove_grinded_with_post_commit_linear_claims_async(
+                    &pcfg,
+                    &poly,
+                    fs,
+                    grind_bits,
+                    |mut fs, root| async move {
+                        let commit_ms = t_commit.elapsed_ms();
+                        fs.absorb_bytes(b"bitz-root", &root);
+                        let t_mc = Timer::now();
+                        let p_mc = prof::start("gpu: make_claims (caller closure)");
+                        let (mut fs, claims, extra_claims, aux) =
+                            make_claims(Arc::clone(&bits_arc), fs, root)
+                                .await
+                                .map_err(|e| {
+                                    ligerito::LigeritoError::InvalidConfig(format!("make_claims: {e}"))
+                                })?;
+                        drop(p_mc);
+                        let make_claims_ms = t_mc.elapsed_ms();
+                        let bits_ref: &[u8] = &bits_arc;
+                        if claims.is_empty() && extra_claims.is_empty() {
+                            return Err(ligerito::LigeritoError::InvalidProof);
+                        }
+                        let t_gkr = Timer::now();
 
                     let nib16 = if !claims.is_empty() && l1 >= 16 && r1 >= 4 {
                         Some(build_nibbles_16(bits_ref, l1, l2))
@@ -272,12 +323,27 @@ impl WebGpuBitzPcs {
                         });
                     }
                     lin_claims.extend(extra_claims);
+                    let gkr_and_ring_switch_ms = t_gkr.elapsed_ms();
+                    let t_open_start = Timer::now();
 
-                    Ok((fs, lin_claims, (openings, aux)))
+                    Ok((
+                        fs,
+                        lin_claims,
+                        (openings, aux, commit_ms, make_claims_ms, gkr_and_ring_switch_ms, t_open_start),
+                    ))
                 },
             )
             .await
             .map_err(|e| BitzError::PcsError(format!("{e}")))?;
+
+        let ligerito_open_ms = t_open_start.elapsed_ms();
+        let timings = BitzPcsTimings {
+            bitify_pack_ms,
+            commit_ms,
+            make_claims_ms,
+            gkr_and_ring_switch_ms,
+            ligerito_open_ms,
+        };
 
         Ok((
             BitzMultiClaimProof {
@@ -294,6 +360,7 @@ impl WebGpuBitzPcs {
                 pcs,
             },
             aux,
+            timings,
         ))
     }
 

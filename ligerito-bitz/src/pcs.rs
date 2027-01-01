@@ -80,6 +80,50 @@ pub struct BitzMultiClaimProof {
     pub pcs: GrindedLigeritoProof<T, F>,
 }
 
+/// Structured per-phase wall-clock timing breakdown (milliseconds) for BitZ-PCS proving.
+///
+/// On `wasm32` targets where `std::time::Instant` is unavailable, all fields report `0.0`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BitzPcsTimings {
+    pub bitify_pack_ms: f64,
+    pub commit_ms: f64,
+    pub make_claims_ms: f64,
+    pub gkr_and_ring_switch_ms: f64,
+    pub ligerito_open_ms: f64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub(crate) struct Timer(std::time::Instant);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Timer {
+    #[inline]
+    pub(crate) fn now() -> Self {
+        Self(std::time::Instant::now())
+    }
+    #[inline]
+    pub(crate) fn elapsed_ms(&self) -> f64 {
+        self.0.elapsed().as_secs_f64() * 1e3
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+pub(crate) struct Timer;
+
+#[cfg(target_arch = "wasm32")]
+impl Timer {
+    #[inline]
+    pub(crate) fn now() -> Self {
+        Self
+    }
+    #[inline]
+    pub(crate) fn elapsed_ms(&self) -> f64 {
+        0.0
+    }
+}
+
 /// Optional per-phase wall-clock timing (`--features profile`, native only); compiles to nothing otherwise.
 #[cfg(all(feature = "profile", not(target_arch = "wasm32")))]
 pub(crate) mod prof {
@@ -315,6 +359,41 @@ impl BitzPcs {
             &[u8; 32],
         ) -> Result<(Vec<PostCommitClaim>, Vec<LinearClaim<F>>, A), BitzError>,
     {
+        let (proof, aux, _) = Self::prove_post_commit_hybrid_claims_with_rate_timed(
+            f,
+            rows_f,
+            l2,
+            bits_per_elem,
+            context,
+            policy,
+            grind_bits,
+            log_inv_rate,
+            make_claims,
+        )?;
+        Ok((proof, aux))
+    }
+
+    /// Like [`Self::prove_post_commit_hybrid_claims_with_rate`], also returning structured
+    /// per-phase wall-clock timings ([`BitzPcsTimings`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_post_commit_hybrid_claims_with_rate_timed<S, A>(
+        f: &[u64],
+        rows_f: usize,
+        l2: usize,
+        bits_per_elem: usize,
+        context: &[u8],
+        policy: AdmissionPolicy,
+        grind_bits: u32,
+        log_inv_rate: usize,
+        make_claims: S,
+    ) -> Result<(BitzMultiClaimProof, A, BitzPcsTimings), BitzError>
+    where
+        S: FnOnce(
+            &[u8],
+            &mut FiatShamir,
+            &[u8; 32],
+        ) -> Result<(Vec<PostCommitClaim>, Vec<LinearClaim<F>>, A), BitzError>,
+    {
         if !(1..=4).contains(&log_inv_rate) {
             return Err(BitzError::InvalidParams(format!(
                 "log_inv_rate {log_inv_rate} must be in 1..=4"
@@ -324,12 +403,14 @@ impl BitzPcs {
         let l1 = 1usize << r1;
         let r2 = l2.trailing_zeros() as usize;
 
+        let t_bitify_pack = Timer::now();
         let p = prof::start("bitify");
         let bits = bitify_matrix(f, rows_f, l2, bits_per_elem, l1)?;
         drop(p);
         let p = prof::start("pack bits");
         let poly = pack_bits_matrix(&bits, l1, l2, 1usize << log_poly);
         drop(p);
+        let bitify_pack_ms = t_bitify_pack.elapsed_ms();
 
         let queries = select_queries_for_rate(policy, grind_bits, log_inv_rate)?;
         let vcfg = verifier_config_narrow_with_rate(log_poly, log_inv_rate, queries);
@@ -351,20 +432,26 @@ impl BitzPcs {
         fs.absorb_bytes(b"bitz-shape", &shape);
 
         let _p_core = prof::start("ligerito prove (commit+sumcheck+open+claims)");
-        let (pcs, (openings, aux)) = prove_grinded_with_post_commit_linear_claims(
-            &pcfg,
-            &poly,
-            fs,
-            grind_bits,
-            |fs, root| {
-                fs.absorb_bytes(b"bitz-root", root);
-                let p_mc = prof::start("make_claims (caller closure)");
-                let (claims, extra_claims, aux) = make_claims(&bits, fs, root)
-                    .map_err(|e| ligerito::LigeritoError::InvalidConfig(format!("make_claims: {e}")))?;
-                drop(p_mc);
-                if claims.is_empty() && extra_claims.is_empty() {
-                    return Err(ligerito::LigeritoError::InvalidProof);
-                }
+        let t_commit = Timer::now();
+        let (pcs, (openings, aux, commit_ms, make_claims_ms, gkr_and_ring_switch_ms, t_open_start)) =
+            prove_grinded_with_post_commit_linear_claims(
+                &pcfg,
+                &poly,
+                fs,
+                grind_bits,
+                |fs, root| {
+                    let commit_ms = t_commit.elapsed_ms();
+                    fs.absorb_bytes(b"bitz-root", root);
+                    let t_mc = Timer::now();
+                    let p_mc = prof::start("make_claims (caller closure)");
+                    let (claims, extra_claims, aux) = make_claims(&bits, fs, root)
+                        .map_err(|e| ligerito::LigeritoError::InvalidConfig(format!("make_claims: {e}")))?;
+                    drop(p_mc);
+                    let make_claims_ms = t_mc.elapsed_ms();
+                    if claims.is_empty() && extra_claims.is_empty() {
+                        return Err(ligerito::LigeritoError::InvalidProof);
+                    }
+                    let t_gkr = Timer::now();
 
                 let nib16 = if !claims.is_empty() && l1 >= 16 && r1 >= 4 {
                     let _p = prof::start("claim: build_nibbles_16");
@@ -487,11 +574,25 @@ impl BitzPcs {
                     });
                 }
                 lin_claims.extend(extra_claims);
+                let gkr_and_ring_switch_ms = t_gkr.elapsed_ms();
+                let t_open_start = Timer::now();
 
-                Ok((lin_claims, (openings, aux)))
+                Ok((
+                    lin_claims,
+                    (openings, aux, commit_ms, make_claims_ms, gkr_and_ring_switch_ms, t_open_start),
+                ))
             },
         )
         .map_err(|e| BitzError::PcsError(format!("{e:?}")))?;
+
+        let ligerito_open_ms = t_open_start.elapsed_ms();
+        let timings = BitzPcsTimings {
+            bitify_pack_ms,
+            commit_ms,
+            make_claims_ms,
+            gkr_and_ring_switch_ms,
+            ligerito_open_ms,
+        };
 
         Ok((
             BitzMultiClaimProof {
@@ -508,6 +609,7 @@ impl BitzPcs {
                 pcs,
             },
             aux,
+            timings,
         ))
     }
 

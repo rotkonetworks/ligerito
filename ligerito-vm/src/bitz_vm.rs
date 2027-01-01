@@ -3365,6 +3365,85 @@ fn bitz_context(stmt: &Statement, final_pc: u32, rts: &[u32], romts: &[u32], ram
     h.finalize().into()
 }
 
+/// Structured per-phase wall-clock timing breakdown (milliseconds) for RV32IM BitZ zkVM proving.
+///
+/// On `wasm32` targets where `std::time::Instant` is unavailable, all fields report `0.0`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BitzVmTimings {
+    pub fill_witness_ms: f64,
+    pub build_r1cs_ms: f64,
+    pub cm1_bitify_pack_ms: f64,
+    pub cm1_commit_ms: f64,
+    pub r1cs_zerocheck_ms: f64,
+    pub bitwise_zerocheck_ms: f64,
+    pub cm2_build_pack_ms: f64,
+    pub cm2_commit_ms: f64,
+    pub cm2_claims_ms: f64,
+    pub cm2_open_ms: f64,
+    pub ring_switch_if_ms: f64,
+    pub cm1_gkr_ms: f64,
+    pub cm1_open_ms: f64,
+    pub total_ms: f64,
+}
+
+impl BitzVmTimings {
+    /// Total time spent in the five phases executed on WebGPU in the GPU prover
+    /// (`cm1_commit`, `cm2_commit`, `cm2_open`, `cm1_gkr`, `cm1_open`).
+    pub fn gpu_accelerated_ms(&self) -> f64 {
+        self.cm1_commit_ms
+            + self.cm2_commit_ms
+            + self.cm2_open_ms
+            + self.cm1_gkr_ms
+            + self.cm1_open_ms
+    }
+
+    /// Total time spent in phases currently executed on CPU (`fill_witness`, `build_r1cs`,
+    /// `cm1_bitify_pack`, `r1cs_zerocheck`, `bitwise_zerocheck`, `cm2_build_pack`,
+    /// `cm2_claims`, `ring_switch_if`).
+    pub fn cpu_only_ms(&self) -> f64 {
+        self.fill_witness_ms
+            + self.build_r1cs_ms
+            + self.cm1_bitify_pack_ms
+            + self.r1cs_zerocheck_ms
+            + self.bitwise_zerocheck_ms
+            + self.cm2_build_pack_ms
+            + self.cm2_claims_ms
+            + self.ring_switch_if_ms
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct Timer(std::time::Instant);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Timer {
+    #[inline]
+    fn now() -> Self {
+        Self(std::time::Instant::now())
+    }
+    #[inline]
+    fn elapsed_ms(&self) -> f64 {
+        self.0.elapsed().as_secs_f64() * 1e3
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+struct Timer;
+
+#[cfg(target_arch = "wasm32")]
+impl Timer {
+    #[inline]
+    fn now() -> Self {
+        Self
+    }
+    #[inline]
+    fn elapsed_ms(&self) -> f64 {
+        0.0
+    }
+}
+
 /// Optional per-phase wall-clock timing (`--features profile`, native only). Compiles to nothing otherwise.
 #[cfg(all(feature = "profile", not(target_arch = "wasm32")))]
 mod prof {
@@ -3411,6 +3490,20 @@ pub fn prove_vm_bitz_with_rate(
     grind_bits: u32,
     log_inv_rate: usize,
 ) -> Result<BitzVmProof, VmError> {
+    let (proof, _) =
+        prove_vm_bitz_with_rate_profiled(program, stmt, policy, grind_bits, log_inv_rate)?;
+    Ok(proof)
+}
+
+/// Like [`prove_vm_bitz_with_rate`], also returning structured per-phase wall-clock timings
+/// ([`BitzVmTimings`]).
+pub fn prove_vm_bitz_with_rate_profiled(
+    program: &Program,
+    stmt: &Statement,
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+    log_inv_rate: usize,
+) -> Result<(BitzVmProof, BitzVmTimings), VmError> {
     if !(1..=4).contains(&log_inv_rate) {
         return Err(VmError::PcsError(format!(
             "log_inv_rate {log_inv_rate} must be in 1..=4"
@@ -3447,21 +3540,42 @@ pub fn prove_vm_bitz_with_rate(
         .map_err(|e| VmError::PcsError(format!("cm2 rejected by policy: {e:?}")))?;
     let pcfg2 = prover_config_narrow_with_rate::<T, F>(lay.log2, log_inv_rate, queries);
 
+    let t_total = Timer::now();
     let _p_total = prof::start("TOTAL prove_vm_bitz");
+    let t_w = Timer::now();
     let p = prof::start("fill_witness");
     let (f_int, final_pc, final_reg_ts, final_rom_ts, pub_final_ram_ts) =
         fill_witness(program, stmt, l2)?;
     drop(p);
+    let fill_witness_ms = t_w.elapsed_ms();
     let ctx = bitz_context(stmt, final_pc, &final_reg_ts, &final_rom_ts, &pub_final_ram_ts);
+    let t_r1cs = Timer::now();
     let p = prof::start("build_r1cs");
     let r1cs = build_rv32im_r1cs(l2, stmt);
     drop(p);
+    let build_r1cs_ms = t_r1cs.elapsed_ms();
     let _p_pcs = prof::start("pcs (cm1 commit+all below+open)");
     let inst_digest = r1cs.instance_digest();
     let b_basis = beta();
 
-    let (cm1_proof, (sub_proofs, bitwise_zc, if_col_claims, gp_proof, cm2_proof)) =
-        BitzPcs::prove_post_commit_hybrid_claims_with_rate(
+    let (
+        cm1_proof,
+        (
+            sub_proofs,
+            bitwise_zc,
+            if_col_claims,
+            gp_proof,
+            cm2_proof,
+            r1cs_zerocheck_ms,
+            bitwise_zerocheck_ms,
+            cm2_build_pack_ms,
+            cm2_commit_ms,
+            cm2_claims_ms,
+            cm2_open_ms,
+            ring_switch_if_ms,
+        ),
+        pcs_t,
+    ) = BitzPcs::prove_post_commit_hybrid_claims_with_rate_timed(
             &f_int,
             ROWS_F,
             l2,
@@ -3472,6 +3586,7 @@ pub fn prove_vm_bitz_with_rate(
             log_inv_rate,
             |bits, lig_fs, root1| {
                 // 1. Dual-prime BitZ integer R1CS zerocheck over Z (strictly post-commit!).
+                let t_rzc = Timer::now();
                 lig_fs.absorb_bytes(b"bitz-r1cs-instance", &inst_digest);
                 let mut pfs = PrimeFs::from_seed(*root1);
                 pfs.absorb(b"ctx", &ctx);
@@ -3486,11 +3601,14 @@ pub fn prove_vm_bitz_with_rate(
                     .map_err(|e| ligerito_bitz::BitzError::InvalidParams(e.to_string()))?;
                 drop(p);
                 lig_fs.absorb_bytes(b"bitz-r1cs-dual-fs", &pfs.state);
+                let r1cs_zerocheck_ms = t_rzc.elapsed_ms();
 
                 // 2. GF(2) bitwise zerocheck (XOR/AND/OR) directly on cm_1's packed bits.
+                let t_bw = Timer::now();
                 let p = prof::start("bitwise zerocheck");
                 let (bw_proof, bw_lin) = prove_bitwise_zerocheck(bits, l1, l2, r2, lig_fs);
                 drop(p);
+                let bitwise_zerocheck_ms = t_bw.elapsed_ms();
 
                 // 3. Draw Phase-2 offline memory checking challenges (strictly post-cm_1!).
                 let alpha = chal(lig_fs);
@@ -3498,6 +3616,7 @@ pub fn prove_vm_bitz_with_rate(
                 let gamma = chal(lig_fs);
 
                 // 4. Commit cm_2 (Phase-2 interface copies + running products).
+                let t_cm2_pack = Timer::now();
                 let p = prof::start("build cm2 elems + pack");
                 let e = build_cm2_elems(
                     &lay,
@@ -3514,17 +3633,21 @@ pub fn prove_vm_bitz_with_rate(
                 );
                 let poly2 = pack_f_vec(&e, lay.log2);
                 drop(p);
+                let cm2_build_pack_ms = t_cm2_pack.elapsed_ms();
                 let mut fs2 = lig_fs.clone();
                 fs2.absorb_bytes(b"bitz-vm-cm2-domain", &ctx);
 
                 let p_cm2 = prof::start("cm2 commit+gkr+open");
-                let (cm2_proof, (gp_proof, r_if_lane, batch_if, if_col_claims)) =
+                let t_cm2_commit = Timer::now();
+                let (cm2_proof, (gp_proof, r_if_lane, batch_if, if_col_claims, cm2_commit_ms, cm2_claims_ms, t_cm2_open_start)) =
                     prove_grinded_with_post_commit_linear_claims(
                         &pcfg2,
                         &poly2,
                         fs2,
                         grind_bits,
                         |fs2, root2| {
+                            let cm2_commit_ms = t_cm2_commit.elapsed_ms();
+                            let t_cm2_claims = Timer::now();
                             fs2.absorb_bytes(b"bitz-vm-cm2-root", root2);
                             let chi = chal(fs2);
                             let p = prof::start("cm2: factor consistency claim");
@@ -3595,16 +3718,20 @@ pub fn prove_vm_bitz_with_rate(
                             };
 
                             drop(p);
+                            let cm2_claims_ms = t_cm2_claims.elapsed_ms();
+                            let t_cm2_open_start = Timer::now();
                             Ok((
                                 vec![fac_cl, eq_prod_cl, gp_cl, if_cm2_cl],
-                                (gp_proof, r_if_lane, batch_if, if_col_claims),
+                                (gp_proof, r_if_lane, batch_if, if_col_claims, cm2_commit_ms, cm2_claims_ms, t_cm2_open_start),
                             ))
                         },
                     )
                     .map_err(|err| ligerito_bitz::BitzError::PcsError(format!("{err:?}")))?;
+                let cm2_open_ms = t_cm2_open_start.elapsed_ms();
 
                 drop(p_cm2);
                 // Bind cm_2 into cm_1's transcript and ring-switch interface columns against cm_1!
+                let t_rs = Timer::now();
                 let p = prof::start("ring-switch if claims");
                 let root2 = cm2_proof
                     .proof
@@ -3631,34 +3758,68 @@ pub fn prove_vm_bitz_with_rate(
                     ring_switch_claim(&z_if, &if_col_claims, l1, l2, if_rs_alpha, if_rs_gamma);
 
                 drop(p);
+                let ring_switch_if_ms = t_rs.elapsed_ms();
                 let if_cc_u128: Vec<u128> = if_col_claims.into_iter().map(val).collect();
                 Ok((
                     vec![cl1, cl2],
                     vec![bw_lin, if_cm1_cl],
-                    ([sp1, sp2], bw_proof, if_cc_u128, gp_proof, cm2_proof),
+                    (
+                        [sp1, sp2],
+                        bw_proof,
+                        if_cc_u128,
+                        gp_proof,
+                        cm2_proof,
+                        r1cs_zerocheck_ms,
+                        bitwise_zerocheck_ms,
+                        cm2_build_pack_ms,
+                        cm2_commit_ms,
+                        cm2_claims_ms,
+                        cm2_open_ms,
+                        ring_switch_if_ms,
+                    ),
                 ))
             },
         )
         .map_err(|e| VmError::PcsError(format!("{e}")))?;
 
-    Ok(BitzVmProof {
-        num_cycles: l2,
-        log1,
-        log2: lay.log2,
-        log_inv_rate: log_inv_rate as u8,
-        queries: queries as u32,
-        grind_bits,
-        final_pc,
-        final_reg_ts,
-        final_rom_ts,
-        pub_final_ram_ts,
-        sub_proofs,
-        bitwise_zc,
-        if_col_claims,
-        cm1_proof,
-        gp_proof,
-        cm2_proof,
-    })
+    let timings = BitzVmTimings {
+        fill_witness_ms,
+        build_r1cs_ms,
+        cm1_bitify_pack_ms: pcs_t.bitify_pack_ms,
+        cm1_commit_ms: pcs_t.commit_ms,
+        r1cs_zerocheck_ms,
+        bitwise_zerocheck_ms,
+        cm2_build_pack_ms,
+        cm2_commit_ms,
+        cm2_claims_ms,
+        cm2_open_ms,
+        ring_switch_if_ms,
+        cm1_gkr_ms: pcs_t.gkr_and_ring_switch_ms,
+        cm1_open_ms: pcs_t.ligerito_open_ms,
+        total_ms: t_total.elapsed_ms(),
+    };
+
+    Ok((
+        BitzVmProof {
+            num_cycles: l2,
+            log1,
+            log2: lay.log2,
+            log_inv_rate: log_inv_rate as u8,
+            queries: queries as u32,
+            grind_bits,
+            final_pc,
+            final_reg_ts,
+            final_rom_ts,
+            pub_final_ram_ts,
+            sub_proofs,
+            bitwise_zc,
+            if_col_claims,
+            cm1_proof,
+            gp_proof,
+            cm2_proof,
+        },
+        timings,
+    ))
 }
 
 /// Async WebGPU equivalent of [`prove_vm_bitz`] running both `cm_1` (BitZ PCS + bucketed GKR)
@@ -3709,6 +3870,26 @@ pub fn prove_vm_bitz_with_rate_webgpu(
     ))
 }
 
+/// Synchronous native wrapper around [`prove_vm_bitz_with_rate_webgpu_profiled_async`].
+#[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
+pub fn prove_vm_bitz_with_rate_webgpu_profiled(
+    gpu_pcs: &ligerito_bitz::WebGpuBitzPcs,
+    program: &Program,
+    stmt: &Statement,
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+    log_inv_rate: usize,
+) -> Result<(BitzVmProof, BitzVmTimings), VmError> {
+    pollster::block_on(prove_vm_bitz_with_rate_webgpu_profiled_async(
+        gpu_pcs,
+        program,
+        stmt,
+        policy,
+        grind_bits,
+        log_inv_rate,
+    ))
+}
+
 /// Async WebGPU equivalent of [`prove_vm_bitz_with_rate`], executing `cm_1`, bucketed GKR,
 /// and `cm_2` on one shared [`ligerito_bitz::WebGpuBitzPcs`] (`wgpu::Device`).
 #[cfg(feature = "webgpu")]
@@ -3720,6 +3901,29 @@ pub async fn prove_vm_bitz_with_rate_webgpu_async(
     grind_bits: u32,
     log_inv_rate: usize,
 ) -> Result<BitzVmProof, VmError> {
+    let (proof, _) = prove_vm_bitz_with_rate_webgpu_profiled_async(
+        gpu_pcs,
+        program,
+        stmt,
+        policy,
+        grind_bits,
+        log_inv_rate,
+    )
+    .await?;
+    Ok(proof)
+}
+
+/// Like [`prove_vm_bitz_with_rate_webgpu_async`], also returning structured per-phase
+/// wall-clock timings ([`BitzVmTimings`]).
+#[cfg(feature = "webgpu")]
+pub async fn prove_vm_bitz_with_rate_webgpu_profiled_async(
+    gpu_pcs: &ligerito_bitz::WebGpuBitzPcs,
+    program: &Program,
+    stmt: &Statement,
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+    log_inv_rate: usize,
+) -> Result<(BitzVmProof, BitzVmTimings), VmError> {
     if !stmt.num_cycles.is_power_of_two() || stmt.num_cycles < 32 {
         return Err(VmError::InvalidStatement(
             "num_cycles must be a power of two >= 32".into(),
@@ -3750,10 +3954,20 @@ pub async fn prove_vm_bitz_with_rate_webgpu_async(
         .map_err(|e| VmError::PcsError(format!("cm2 rejected by policy: {e:?}")))?;
     let pcfg2 = prover_config_narrow_with_rate::<T, F>(lay.log2, log_inv_rate, queries);
 
+    let t_total = Timer::now();
+    let _p_total = prof::start("TOTAL prove_vm_bitz_webgpu");
+    let t_w = Timer::now();
+    let p = prof::start("gpu: fill_witness");
     let (f_int, final_pc, final_reg_ts, final_rom_ts, pub_final_ram_ts) =
         fill_witness(program, stmt, l2)?;
+    drop(p);
+    let fill_witness_ms = t_w.elapsed_ms();
     let ctx = bitz_context(stmt, final_pc, &final_reg_ts, &final_rom_ts, &pub_final_ram_ts);
+    let t_r1cs = Timer::now();
+    let p = prof::start("gpu: build_r1cs");
     let r1cs = build_rv32im_r1cs(l2, stmt);
+    drop(p);
+    let build_r1cs_ms = t_r1cs.elapsed_ms();
     let inst_digest = r1cs.instance_digest();
     let b_basis = beta();
 
@@ -3768,8 +3982,25 @@ pub async fn prove_vm_bitz_with_rate_webgpu_async(
     let lay_ref = &lay;
     let log2 = lay.log2;
 
-    let (cm1_proof, (sub_proofs, bitwise_zc, if_col_claims, gp_proof, cm2_proof)) = gpu_pcs
-        .prove_post_commit_hybrid_claims_with_rate_async_cb(
+    let (
+        cm1_proof,
+        (
+            sub_proofs,
+            bitwise_zc,
+            if_col_claims,
+            gp_proof,
+            cm2_proof,
+            r1cs_zerocheck_ms,
+            bitwise_zerocheck_ms,
+            cm2_build_pack_ms,
+            cm2_commit_ms,
+            cm2_claims_ms,
+            cm2_open_ms,
+            ring_switch_if_ms,
+        ),
+        pcs_t,
+    ) = gpu_pcs
+        .prove_post_commit_hybrid_claims_with_rate_async_cb_timed(
             &f_int,
             ROWS_F,
             l2,
@@ -3780,6 +4011,8 @@ pub async fn prove_vm_bitz_with_rate_webgpu_async(
             log_inv_rate,
             |bits, mut lig_fs, root1| async move {
                 // 1. Dual-prime BitZ integer R1CS zerocheck over Z (strictly post-commit).
+                let t_rzc = Timer::now();
+                let p = prof::start("gpu: r1cs zerocheck (2 primes)");
                 lig_fs.absorb_bytes(b"bitz-r1cs-instance", &inst_digest);
                 let mut pfs = PrimeFs::from_seed(root1);
                 pfs.absorb(b"ctx", ctx_ref);
@@ -3792,9 +4025,15 @@ pub async fn prove_vm_bitz_with_rate_webgpu_async(
                     .prove_one_prime(f_int_ref, q2, &mut pfs)
                     .map_err(|e| ligerito_bitz::BitzError::InvalidParams(e.to_string()))?;
                 lig_fs.absorb_bytes(b"bitz-r1cs-dual-fs", &pfs.state);
+                drop(p);
+                let r1cs_zerocheck_ms = t_rzc.elapsed_ms();
 
                 // 2. GF(2) bitwise zerocheck (XOR/AND/OR) directly on cm_1's packed bits.
+                let t_bw = Timer::now();
+                let p = prof::start("gpu: bitwise zerocheck");
                 let (bw_proof, bw_lin) = prove_bitwise_zerocheck(&bits, l1, l2, r2, &mut lig_fs);
+                drop(p);
+                let bitwise_zerocheck_ms = t_bw.elapsed_ms();
 
                 // 3. Draw Phase-2 offline memory checking challenges (strictly post-cm_1).
                 let alpha = chal(&mut lig_fs);
@@ -3802,6 +4041,8 @@ pub async fn prove_vm_bitz_with_rate_webgpu_async(
                 let gamma = chal(&mut lig_fs);
 
                 // 4. Commit cm_2 on the exact same shared WebGPU device.
+                let t_cm2_pack = Timer::now();
+                let p = prof::start("gpu: build cm2 elems + pack");
                 let e = build_cm2_elems(
                     lay_ref,
                     f_int_ref,
@@ -3816,16 +4057,22 @@ pub async fn prove_vm_bitz_with_rate_webgpu_async(
                     gamma,
                 );
                 let poly2 = pack_f_vec(&e, lay_ref.log2);
+                drop(p);
+                let cm2_build_pack_ms = t_cm2_pack.elapsed_ms();
                 let mut fs2 = lig_fs.clone();
                 fs2.absorb_bytes(b"bitz-vm-cm2-domain", ctx_ref);
 
-                let (cm2_proof, (gp_proof, r_if_lane, batch_if, if_col_claims)) = lig_prover
+                let p_cm2 = prof::start("gpu: cm2 commit+claims+open");
+                let t_cm2_commit = Timer::now();
+                let (cm2_proof, (gp_proof, r_if_lane, batch_if, if_col_claims, cm2_commit_ms, cm2_claims_ms, t_cm2_open_start)) = lig_prover
                     .prove_grinded_with_post_commit_linear_claims_async(
                         pcfg2_ref,
                         &poly2,
                         fs2,
                         grind_bits,
                         |mut fs2, root2| async move {
+                            let cm2_commit_ms = t_cm2_commit.elapsed_ms();
+                            let t_cm2_claims = Timer::now();
                             fs2.absorb_bytes(b"bitz-vm-cm2-root", &root2);
                             let chi = chal(&mut fs2);
                             let (fac_cl, _) = build_factor_consistency_claim(
@@ -3898,16 +4145,22 @@ pub async fn prove_vm_bitz_with_rate_webgpu_async(
                                 value: if_val,
                             };
 
+                            let cm2_claims_ms = t_cm2_claims.elapsed_ms();
+                            let t_cm2_open_start = Timer::now();
                             Ok((
                                 fs2,
                                 vec![fac_cl, eq_prod_cl, gp_cl, if_cm2_cl],
-                                (gp_proof, r_if_lane, batch_if, if_col_claims),
+                                (gp_proof, r_if_lane, batch_if, if_col_claims, cm2_commit_ms, cm2_claims_ms, t_cm2_open_start),
                             ))
                         },
                     )
                     .await
                     .map_err(|err| ligerito_bitz::BitzError::PcsError(format!("{err}")))?;
+                let cm2_open_ms = t_cm2_open_start.elapsed_ms();
+                drop(p_cm2);
 
+                let t_rs = Timer::now();
+                let p_rs = prof::start("gpu: ring-switch if claims");
                 let root2 = cm2_proof
                     .proof
                     .initial_ligero_cm
@@ -3932,36 +4185,71 @@ pub async fn prove_vm_bitz_with_rate_webgpu_async(
                 let if_cm1_cl =
                     ring_switch_claim(&z_if, &if_col_claims, l1, l2, if_rs_alpha, if_rs_gamma);
 
+                drop(p_rs);
+                let ring_switch_if_ms = t_rs.elapsed_ms();
                 let if_cc_u128: Vec<u128> = if_col_claims.into_iter().map(val).collect();
                 Ok((
                     lig_fs,
                     vec![cl1, cl2],
                     vec![bw_lin, if_cm1_cl],
-                    ([sp1, sp2], bw_proof, if_cc_u128, gp_proof, cm2_proof),
+                    (
+                        [sp1, sp2],
+                        bw_proof,
+                        if_cc_u128,
+                        gp_proof,
+                        cm2_proof,
+                        r1cs_zerocheck_ms,
+                        bitwise_zerocheck_ms,
+                        cm2_build_pack_ms,
+                        cm2_commit_ms,
+                        cm2_claims_ms,
+                        cm2_open_ms,
+                        ring_switch_if_ms,
+                    ),
                 ))
             },
         )
         .await
         .map_err(|e| VmError::PcsError(format!("{e}")))?;
 
-    Ok(BitzVmProof {
-        num_cycles: l2,
-        log1,
-        log2,
-        log_inv_rate: log_inv_rate as u8,
-        queries: queries as u32,
-        grind_bits,
-        final_pc,
-        final_reg_ts,
-        final_rom_ts,
-        pub_final_ram_ts,
-        sub_proofs,
-        bitwise_zc,
-        if_col_claims,
-        cm1_proof,
-        gp_proof,
-        cm2_proof,
-    })
+    let timings = BitzVmTimings {
+        fill_witness_ms,
+        build_r1cs_ms,
+        cm1_bitify_pack_ms: pcs_t.bitify_pack_ms,
+        cm1_commit_ms: pcs_t.commit_ms,
+        r1cs_zerocheck_ms,
+        bitwise_zerocheck_ms,
+        cm2_build_pack_ms,
+        cm2_commit_ms,
+        cm2_claims_ms,
+        cm2_open_ms,
+        ring_switch_if_ms,
+        cm1_gkr_ms: pcs_t.gkr_and_ring_switch_ms,
+        cm1_open_ms: pcs_t.ligerito_open_ms,
+        total_ms: t_total.elapsed_ms(),
+    };
+
+    Ok((
+        BitzVmProof {
+            num_cycles: l2,
+            log1,
+            log2,
+            log_inv_rate: log_inv_rate as u8,
+            queries: queries as u32,
+            grind_bits,
+            final_pc,
+            final_reg_ts,
+            final_rom_ts,
+            pub_final_ram_ts,
+            sub_proofs,
+            bitwise_zc,
+            if_col_claims,
+            cm1_proof,
+            gp_proof,
+            cm2_proof,
+        },
+        timings,
+    ))
 }
 
 /// Typed error returned by [`ValidatedProofShape::parse`] and [`verify_vm_bitz`].

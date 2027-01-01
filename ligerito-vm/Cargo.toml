@@ -35,3 +35,7 @@ getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
+
+[[example]]
+name = "bench_webgpu_zkvm"
+required-features = ["webgpu"]

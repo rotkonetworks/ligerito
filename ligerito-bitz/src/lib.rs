@@ -28,7 +28,8 @@ pub use gpu_pcs::WebGpuBitzPcs;
 pub use ligerito::AdmissionPolicy;
 pub use pcs::{
     eval_poly_mod, negacyclic_mul_mod, select_layout, BitzClaimOpening, BitzError,
-    BitzMultiClaimProof, BitzPcs, BitzTensorIpProof, PostCommitClaim, DEFAULT_GRIND_BITS,
+    BitzMultiClaimProof, BitzPcs, BitzPcsTimings, BitzTensorIpProof, PostCommitClaim,
+    DEFAULT_GRIND_BITS,
 };
 pub use prime::{is_prime_u64, mod_add, mod_inv, mod_mul, mod_pow, mod_sub, sample_prime_below};
 pub use snark::{
