@@ -1,0 +1,1421 @@
+//! WebGPU-resident bucketed GKR grand-product prover (`GF(2^128)`).
+//!
+//! Offloads the top three bucketed GKR sumcheck layers (`r1 - 1`, `r1 - 2`, `r1 - 3`)
+//! to WGSL compute shaders using workgroup shared-memory `atomicXor` histograms
+//! (`<= 8.5 KiB` per workgroup, safely under WebGPU's 16 KiB floor):
+//! - Packed `nib16` column nibbles and `y` values are uploaded once per GKR proof.
+//! - Each bucketed round accumulates 16-bucket or 256-bucket histograms in workgroup
+//!   shared memory with zero `GF(2^128)` multiplications in the `O(l2)` inner loop.
+//! - Per-workgroup `[t0, t_inf]` pairs are reduced on GPU via XOR tree reduction,
+//!   transferring only **32 bytes** (`[t0_acc, t_inf_acc]`) from GPU to host per round.
+//! - Produces bit-for-bit identical [`GkrGrandProductProof`] and [`GkrReduction`]
+//!   outputs to CPU [`crate::gkr::prove_batched_grand_product`].
+
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use ligerito::gpu::shaders::BINARY_FIELD_SHADER;
+use ligerito::gpu::{DeviceLimits, GpuDevice, GpuError};
+use ligerito::FiatShamir;
+use ligerito_binary_fields::{BinaryElem128 as F, BinaryFieldElement};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+use thiserror::Error;
+use wgpu::util::DeviceExt;
+
+use crate::gkr::{
+    absorb_f, build_nibbles_16, challenge, emit_gruen_round, eq_eval, eq_table, eval_gruen_round,
+    fold_4_to_16, fold_b_rows_lsb, fold_b_rows_strided, fold_entry_table, fold_half_c_lsb,
+    materialize_from_t16, mle_eval, quad_entry_table, split_interleaved_16, split_paired_16,
+    split_quad_16, GkrGrandProductProof, GkrLayerProof, GkrReduction,
+};
+use crate::ring_switch::{fe, val};
+
+const GKR_BUCKET_R0_16_BODY: &str = include_str!("shaders/gkr_bucket_r0_16.wgsl");
+const GKR_BUCKET_256_BODY: &str = include_str!("shaders/gkr_bucket_256.wgsl");
+const GKR_BUCKET_EQ62_BODY: &str = include_str!("shaders/gkr_bucket_eq62.wgsl");
+const GKR_REDUCE_PAIRS_SHADER: &str = include_str!("shaders/gkr_reduce_pairs.wgsl");
+
+const MAX_WORKGROUPS_PER_DIM: usize = 65_535;
+const REDUCE_WG_SIZE: usize = 64;
+
+/// Typed errors for the WebGPU-resident GKR prover.
+#[derive(Debug, Error)]
+pub enum GkrGpuError {
+    #[error("GPU device or buffer error: {0}")]
+    Device(#[from] GpuError),
+    #[error("invalid GKR input dimensions: {0}")]
+    InvalidInput(&'static str),
+    #[error("buffer size {requested} bytes exceeds GPU limit {limit} bytes")]
+    BufferLimitExceeded { requested: u64, limit: u64 },
+    #[error("GPU buffer readback failed: {0}")]
+    ReadbackFailed(&'static str),
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BucketParams {
+    l2: u32,
+    b_rest_rows: u32,
+    grid_x: u32,
+    mode: u32,
+}
+
+unsafe impl Pod for BucketParams {}
+unsafe impl Zeroable for BucketParams {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ReducePairsParams {
+    count: u32,
+    grid_x: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+unsafe impl Pod for ReducePairsParams {}
+unsafe impl Zeroable for ReducePairsParams {}
+
+/// WebGPU-resident GKR grand-product prover with workgroup shared-memory bucketing.
+pub struct WebGpuGkrProver {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    limits: DeviceLimits,
+    pipe_r0_16: wgpu::ComputePipeline,
+    bgl_r0_16: wgpu::BindGroupLayout,
+    pipe_256: wgpu::ComputePipeline,
+    bgl_256: wgpu::BindGroupLayout,
+    pipe_eq62: wgpu::ComputePipeline,
+    bgl_eq62: wgpu::BindGroupLayout,
+    pipe_reduce: wgpu::ComputePipeline,
+    bgl_reduce: wgpu::BindGroupLayout,
+}
+
+impl WebGpuGkrProver {
+    /// Initialize a standalone WebGPU GKR prover asynchronously (browser `wasm32` and native).
+    pub async fn new_async() -> Result<Self, GkrGpuError> {
+        let gpu = GpuDevice::new().await?;
+        let limits = gpu.limits.clone();
+        Ok(Self::from_device(
+            Arc::new(gpu.device),
+            Arc::new(gpu.queue),
+            limits,
+        ))
+    }
+
+    /// Synchronous native constructor.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new() -> Result<Self, GkrGpuError> {
+        pollster::block_on(Self::new_async())
+    }
+
+    /// Construct from an existing `wgpu::Device` / `wgpu::Queue` (e.g. shared with `WebGpuProver`).
+    pub fn from_device(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        limits: DeviceLimits,
+    ) -> Self {
+        let (pipe_r0_16, bgl_r0_16) = build_r0_16_pipeline(&device);
+        let (pipe_256, bgl_256) = build_256_pipeline(&device);
+        let (pipe_eq62, bgl_eq62) = build_eq62_pipeline(&device);
+        let (pipe_reduce, bgl_reduce) = build_reduce_pipeline(&device);
+        Self {
+            device,
+            queue,
+            limits,
+            pipe_r0_16,
+            bgl_r0_16,
+            pipe_256,
+            bgl_256,
+            pipe_eq62,
+            bgl_eq62,
+            pipe_reduce,
+            bgl_reduce,
+        }
+    }
+
+    /// Adapter limits probed from the active WebGPU device.
+    pub fn limits(&self) -> &DeviceLimits {
+        &self.limits
+    }
+
+    /// Prove `prod_{i=0..l1} ((y[i] - 1) * bits[i, j] + 1) = g_mu[j]` asynchronously using
+    /// GPU workgroup shared-memory histograms for the top bucketed GKR layers (`r1 - 1`,
+    /// `r1 - 2`, `r1 - 3`).
+    pub async fn prove_batched_grand_product_async(
+        &self,
+        bits: &[u8],
+        y: &[F],
+        g_mu: &[F],
+        r1: usize,
+        r2: usize,
+        fs: &mut FiatShamir,
+    ) -> Result<(GkrGrandProductProof, GkrReduction), GkrGpuError> {
+        self.prove_batched_grand_product_with_nibbles_async(bits, y, g_mu, r1, r2, None, fs)
+            .await
+    }
+
+    /// Synchronous native wrapper around [`Self::prove_batched_grand_product_async`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prove_batched_grand_product(
+        &self,
+        bits: &[u8],
+        y: &[F],
+        g_mu: &[F],
+        r1: usize,
+        r2: usize,
+        fs: &mut FiatShamir,
+    ) -> Result<(GkrGrandProductProof, GkrReduction), GkrGpuError> {
+        pollster::block_on(self.prove_batched_grand_product_async(bits, y, g_mu, r1, r2, fs))
+    }
+
+    /// Same as [`Self::prove_batched_grand_product_async`], optionally reusing precomputed
+    /// 16-bit column nibbles.
+    pub async fn prove_batched_grand_product_with_nibbles_async(
+        &self,
+        bits: &[u8],
+        y: &[F],
+        g_mu: &[F],
+        r1: usize,
+        r2: usize,
+        nib16_opt: Option<&[u16]>,
+        fs: &mut FiatShamir,
+    ) -> Result<(GkrGrandProductProof, GkrReduction), GkrGpuError> {
+        if r1 > 26 || r2 > 26 {
+            return Err(GkrGpuError::InvalidInput("r1 or r2 exceeds 26"));
+        }
+        let l1 = 1usize
+            .checked_shl(r1 as u32)
+            .ok_or(GkrGpuError::InvalidInput("l1 overflow"))?;
+        let l2 = 1usize
+            .checked_shl(r2 as u32)
+            .ok_or(GkrGpuError::InvalidInput("l2 overflow"))?;
+        if bits.len() != l1.saturating_mul(l2) || y.len() != l1 || g_mu.len() != l2 {
+            return Err(GkrGpuError::InvalidInput(
+                "bits, y, or g_mu length mismatch",
+            ));
+        }
+
+        let use_bucketing = l1 >= 16 && r1 >= 4;
+
+        // Build layers up to L_0 (skipping L_{r1} when bucketing is active).
+        let mut layers_data: Vec<Vec<F>> = vec![Vec::new(); r1 + 1];
+        if use_bucketing {
+            let rows = 1usize << (r1 - 1);
+            let mut cur = vec![F::zero(); rows * l2];
+            let fill_row = |b: usize, dst: &mut [F]| {
+                let y0 = y[2 * b];
+                let y1 = y[2 * b + 1];
+                let lut = [F::one(), y0, y1, y0.mul(&y1)];
+                let b0 = &bits[(2 * b) * l2..(2 * b + 1) * l2];
+                let b1 = &bits[(2 * b + 1) * l2..(2 * b + 2) * l2];
+                for c in 0..l2 {
+                    let idx = ((b0[c] & 1) | ((b1[c] & 1) << 1)) as usize;
+                    dst[c] = lut[idx];
+                }
+            };
+            #[cfg(feature = "parallel")]
+            if rows * l2 >= 4096 {
+                cur.par_chunks_mut(l2)
+                    .enumerate()
+                    .for_each(|(b, dst)| fill_row(b, dst));
+            } else {
+                for (b, dst) in cur.chunks_mut(l2).enumerate() {
+                    fill_row(b, dst);
+                }
+            }
+            #[cfg(not(feature = "parallel"))]
+            for (b, dst) in cur.chunks_mut(l2).enumerate() {
+                fill_row(b, dst);
+            }
+            layers_data[r1 - 1] = cur;
+            for k in (0..r1 - 1).rev() {
+                let prev = &layers_data[k + 1];
+                let rows = 1usize << k;
+                let mut cur = vec![F::zero(); rows * l2];
+                let fill_row = |b: usize, dst: &mut [F]| {
+                    let r0 = &prev[(2 * b) * l2..(2 * b + 1) * l2];
+                    let r1_s = &prev[(2 * b + 1) * l2..(2 * b + 2) * l2];
+                    for c in 0..l2 {
+                        dst[c] = r0[c].mul(&r1_s[c]);
+                    }
+                };
+                #[cfg(feature = "parallel")]
+                if rows * l2 >= 4096 {
+                    cur.par_chunks_mut(l2)
+                        .enumerate()
+                        .for_each(|(b, dst)| fill_row(b, dst));
+                } else {
+                    for (b, dst) in cur.chunks_mut(l2).enumerate() {
+                        fill_row(b, dst);
+                    }
+                }
+                #[cfg(not(feature = "parallel"))]
+                for (b, dst) in cur.chunks_mut(l2).enumerate() {
+                    fill_row(b, dst);
+                }
+                layers_data[k] = cur;
+            }
+        } else {
+            let mut bottom = Vec::with_capacity(l1 * l2);
+            for i in 0..l1 {
+                let yi = y[i];
+                let row = &bits[i * l2..(i + 1) * l2];
+                for &b in row {
+                    bottom.push(if b & 1 == 1 { yi } else { F::one() });
+                }
+            }
+            layers_data[r1] = bottom;
+            for k in (0..r1).rev() {
+                let prev = &layers_data[k + 1];
+                let rows = 1usize << k;
+                let mut cur = Vec::with_capacity(rows * l2);
+                for b in 0..rows {
+                    let r0 = &prev[(2 * b) * l2..(2 * b + 1) * l2];
+                    let r1_s = &prev[(2 * b + 1) * l2..(2 * b + 2) * l2];
+                    for c in 0..l2 {
+                        cur.push(r0[c].mul(&r1_s[c]));
+                    }
+                }
+                layers_data[k] = cur;
+            }
+        }
+
+        // Precompute or reuse `nib16` and upload once to GPU when bucketing is active.
+        let owned_nib;
+        let nib16: &[u16] = if use_bucketing {
+            if let Some(n) = nib16_opt {
+                if n.len() != (l1 / 16) * l2 {
+                    return Err(GkrGpuError::InvalidInput("nib16_opt length mismatch"));
+                }
+                n
+            } else {
+                owned_nib = build_nibbles_16(bits, l1, l2);
+                &owned_nib
+            }
+        } else {
+            &[]
+        };
+
+        let gpu_resident = if use_bucketing {
+            let nib16_buf = self.upload_nib16(nib16)?;
+            let y_buf = self.upload_gf128_slice(y, "gkr_y")?;
+            Some((nib16_buf, y_buf))
+        } else {
+            None
+        };
+
+        let mut cur_r_b: Vec<F> = Vec::new();
+        let mut cur_r_c: Vec<F> = (0..r2).map(|_| challenge(fs)).collect();
+        let mut cur_claim = mle_eval(g_mu, &cur_r_c);
+        let mut layer_proofs = Vec::with_capacity(r1);
+
+        for k in 0..r1 {
+            let n_vars = k + r2;
+            let mut cur_rows = 1usize << k;
+            let next_layer = &layers_data[k + 1];
+
+            let eq_c_init = eq_table(&cur_r_c);
+            let eq_b_init = eq_table(&cur_r_b);
+
+            let mut rounds = Vec::with_capacity(n_vars);
+            let mut r_b_new = Vec::with_capacity(k);
+            let mut r_c_new = Vec::with_capacity(r2);
+
+            let max_bucket_rounds = if gpu_resident.is_some() && r1 >= 4 {
+                if k + 1 == r1 && k >= 3 {
+                    3usize
+                } else if k + 2 == r1 && k >= 2 {
+                    2usize
+                } else if k + 3 == r1 && k >= 1 {
+                    1usize
+                } else {
+                    0usize
+                }
+            } else {
+                0usize
+            };
+
+            let mut eq_prefix = F::one();
+
+            let (mut p0, mut p1, mut eq_b) = if max_bucket_rounds == 3 {
+                let (nib16_buf, y_buf) = gpu_resident.as_ref().expect("bucketed GPU state");
+                let eq_c_buf = self.upload_gf128_slice(&eq_c_init, "gkr_eq_c")?;
+                let one = F::one();
+
+                // --- Round 0 (b_0): GPU 16-bucket shared-memory histogram ---
+                let r0 = {
+                    let b_rest_rows = cur_rows / 2;
+                    let alpha = cur_r_b[0];
+                    let eq_b_rest = eq_table(&cur_r_b[1..]);
+                    let (t0_acc, t_inf_acc) = self
+                        .eval_r0_16_gpu(nib16_buf, &eq_c_buf, &eq_b_rest, y_buf, l2, b_rest_rows)
+                        .await?;
+                    emit_gruen_round(
+                        fs,
+                        alpha,
+                        t0_acc,
+                        t_inf_acc,
+                        &mut cur_claim,
+                        &mut eq_prefix,
+                        &mut rounds,
+                        &mut r_b_new,
+                    )
+                };
+
+                // Build T^{(2)} tables: 4 entries per `(g in 0..l1/4, side in 0..2)`.
+                let groups_r1 = cur_rows / 2;
+                let mut t2_p0 = Vec::with_capacity(groups_r1);
+                let mut t2_p1 = Vec::with_capacity(groups_r1);
+                for g in 0..groups_r1 {
+                    t2_p0.push(fold_entry_table(&[one, y[4 * g]], &[one, y[4 * g + 2]], r0));
+                    t2_p1.push(fold_entry_table(
+                        &[one, y[4 * g + 1]],
+                        &[one, y[4 * g + 3]],
+                        r0,
+                    ));
+                }
+
+                // --- Round 1 (b_1): GPU 256-bucket shared-memory histogram (mode = 0) ---
+                let r1_ch = {
+                    let b_rest_rows = groups_r1 / 2;
+                    let alpha = cur_r_b[1];
+                    let eq_b_rest = eq_table(&cur_r_b[2..]);
+                    let (t0_acc, t_inf_acc) = self
+                        .eval_bucket_256_gpu(
+                            nib16_buf,
+                            &eq_c_buf,
+                            &eq_b_rest,
+                            &t2_p0,
+                            &t2_p1,
+                            l2,
+                            b_rest_rows,
+                            0,
+                        )
+                        .await?;
+                    emit_gruen_round(
+                        fs,
+                        alpha,
+                        t0_acc,
+                        t_inf_acc,
+                        &mut cur_claim,
+                        &mut eq_prefix,
+                        &mut rounds,
+                        &mut r_b_new,
+                    )
+                };
+
+                // Build T^{(3)} tables: 16 entries per `(g in 0..l1/8, side in 0..2)`.
+                let groups_r2 = groups_r1 / 2;
+                let mut t3_p0 = Vec::with_capacity(groups_r2);
+                let mut t3_p1 = Vec::with_capacity(groups_r2);
+                for g in 0..groups_r2 {
+                    t3_p0.push(fold_entry_table(&t2_p0[2 * g], &t2_p0[2 * g + 1], r1_ch));
+                    t3_p1.push(fold_entry_table(&t2_p1[2 * g], &t2_p1[2 * g + 1], r1_ch));
+                }
+
+                // --- Round 2 (b_2): GPU Eq. 62 4-way 256-bucket shared-memory histogram (mode = 0) ---
+                let r2_ch = {
+                    let b_rest_rows = groups_r2 / 2;
+                    let alpha = cur_r_b[2];
+                    let eq_b_rest = eq_table(&cur_r_b[3..]);
+                    let (t0_acc, t_inf_acc) = self
+                        .eval_eq62_gpu(
+                            nib16_buf,
+                            &eq_c_buf,
+                            &eq_b_rest,
+                            &t3_p0,
+                            &t3_p1,
+                            l2,
+                            b_rest_rows,
+                            0,
+                        )
+                        .await?;
+                    emit_gruen_round(
+                        fs,
+                        alpha,
+                        t0_acc,
+                        t_inf_acc,
+                        &mut cur_claim,
+                        &mut eq_prefix,
+                        &mut rounds,
+                        &mut r_b_new,
+                    )
+                };
+
+                let rem_rows = groups_r2 / 2;
+                let (p0_mat, p1_mat) = materialize_from_t16(
+                    nib16,
+                    l2,
+                    &t3_p0,
+                    &t3_p1,
+                    rem_rows,
+                    r2_ch,
+                    split_interleaved_16,
+                );
+                cur_rows = rem_rows;
+                (p0_mat, p1_mat, eq_table(&cur_r_b[3..]))
+            } else if max_bucket_rounds == 2 {
+                let (nib16_buf, _) = gpu_resident.as_ref().expect("bucketed GPU state");
+                let eq_c_buf = self.upload_gf128_slice(&eq_c_init, "gkr_eq_c")?;
+                let one = F::one();
+
+                let mut t1_p0: Vec<[F; 4]> = Vec::with_capacity(cur_rows);
+                let mut t1_p1: Vec<[F; 4]> = Vec::with_capacity(cur_rows);
+                for b in 0..cur_rows {
+                    let y0 = y[4 * b];
+                    let y1 = y[4 * b + 1];
+                    let y2 = y[4 * b + 2];
+                    let y3 = y[4 * b + 3];
+                    t1_p0.push([one, y0, y1, y0.mul(&y1)]);
+                    t1_p1.push([one, y2, y3, y2.mul(&y3)]);
+                }
+
+                // --- Round 0 (b_0): GPU 256-bucket shared-memory histogram (mode = 1) ---
+                let r0 = {
+                    let b_rest_rows = cur_rows / 2;
+                    let alpha = cur_r_b[0];
+                    let eq_b_rest = eq_table(&cur_r_b[1..]);
+                    let (t0_acc, t_inf_acc) = self
+                        .eval_bucket_256_gpu(
+                            nib16_buf,
+                            &eq_c_buf,
+                            &eq_b_rest,
+                            &t1_p0,
+                            &t1_p1,
+                            l2,
+                            b_rest_rows,
+                            1,
+                        )
+                        .await?;
+                    emit_gruen_round(
+                        fs,
+                        alpha,
+                        t0_acc,
+                        t_inf_acc,
+                        &mut cur_claim,
+                        &mut eq_prefix,
+                        &mut rounds,
+                        &mut r_b_new,
+                    )
+                };
+
+                let groups_r1 = cur_rows / 2;
+                let mut t2_p0: Vec<[F; 16]> = Vec::with_capacity(groups_r1);
+                let mut t2_p1: Vec<[F; 16]> = Vec::with_capacity(groups_r1);
+                for g in 0..groups_r1 {
+                    t2_p0.push(fold_4_to_16(&t1_p0[2 * g], &t1_p0[2 * g + 1], r0));
+                    t2_p1.push(fold_4_to_16(&t1_p1[2 * g], &t1_p1[2 * g + 1], r0));
+                }
+
+                // --- Round 1 (b_1): GPU Eq. 62 4-way 256-bucket shared-memory histogram (mode = 1) ---
+                let r1_ch = {
+                    let b_rest_rows = groups_r1 / 2;
+                    let alpha = cur_r_b[1];
+                    let eq_b_rest = eq_table(&cur_r_b[2..]);
+                    let (t0_acc, t_inf_acc) = self
+                        .eval_eq62_gpu(
+                            nib16_buf,
+                            &eq_c_buf,
+                            &eq_b_rest,
+                            &t2_p0,
+                            &t2_p1,
+                            l2,
+                            b_rest_rows,
+                            1,
+                        )
+                        .await?;
+                    emit_gruen_round(
+                        fs,
+                        alpha,
+                        t0_acc,
+                        t_inf_acc,
+                        &mut cur_claim,
+                        &mut eq_prefix,
+                        &mut rounds,
+                        &mut r_b_new,
+                    )
+                };
+
+                let rem_rows = groups_r1 / 2;
+                let (p0_mat, p1_mat) = materialize_from_t16(
+                    nib16,
+                    l2,
+                    &t2_p0,
+                    &t2_p1,
+                    rem_rows,
+                    r1_ch,
+                    split_paired_16,
+                );
+                cur_rows = rem_rows;
+                (p0_mat, p1_mat, eq_table(&cur_r_b[2..]))
+            } else if max_bucket_rounds == 1 {
+                let (nib16_buf, _) = gpu_resident.as_ref().expect("bucketed GPU state");
+                let eq_c_buf = self.upload_gf128_slice(&eq_c_init, "gkr_eq_c")?;
+
+                let mut t1_p0: Vec<[F; 16]> = Vec::with_capacity(cur_rows);
+                let mut t1_p1: Vec<[F; 16]> = Vec::with_capacity(cur_rows);
+                for b in 0..cur_rows {
+                    t1_p0.push(quad_entry_table(&y[8 * b..8 * b + 4]));
+                    t1_p1.push(quad_entry_table(&y[8 * b + 4..8 * b + 8]));
+                }
+
+                // --- Round 0 (b_0): GPU Eq. 62 4-way 256-bucket shared-memory histogram (mode = 2) ---
+                let r0 = {
+                    let b_rest_rows = cur_rows / 2;
+                    let alpha = cur_r_b[0];
+                    let eq_b_rest = eq_table(&cur_r_b[1..]);
+                    let (t0_acc, t_inf_acc) = self
+                        .eval_eq62_gpu(
+                            nib16_buf,
+                            &eq_c_buf,
+                            &eq_b_rest,
+                            &t1_p0,
+                            &t1_p1,
+                            l2,
+                            b_rest_rows,
+                            2,
+                        )
+                        .await?;
+                    emit_gruen_round(
+                        fs,
+                        alpha,
+                        t0_acc,
+                        t_inf_acc,
+                        &mut cur_claim,
+                        &mut eq_prefix,
+                        &mut rounds,
+                        &mut r_b_new,
+                    )
+                };
+
+                let rem_rows = cur_rows / 2;
+                let (p0_mat, p1_mat) = materialize_from_t16(
+                    nib16,
+                    l2,
+                    &t1_p0,
+                    &t1_p1,
+                    rem_rows,
+                    r0,
+                    split_quad_16,
+                );
+                cur_rows = rem_rows;
+                (p0_mat, p1_mat, eq_table(&cur_r_b[1..]))
+            } else if k == 0 {
+                (
+                    next_layer[..l2].to_vec(),
+                    next_layer[l2..2 * l2].to_vec(),
+                    eq_b_init,
+                )
+            } else {
+                (Vec::new(), Vec::new(), eq_b_init)
+            };
+
+            // Remaining `b` rounds (already reduced 2x..8x smaller by the bucketed GPU rounds).
+            let mut in_place = p0.is_empty();
+            for b_round in max_bucket_rounds..k {
+                let alpha = cur_r_b[b_round];
+                let next_rows = cur_rows / 2;
+                let eq_b_rest = eq_table(&cur_r_b[b_round + 1..]);
+                let (m0, m1, stride, off0, off1): (&[F], &[F], usize, usize, usize) = if in_place {
+                    (next_layer, next_layer, 2, 0, 1)
+                } else {
+                    (&p0, &p1, 1, 0, 0)
+                };
+                let eval_br = |br: usize| {
+                    let ra0 = ((2 * br) * stride + off0) * l2;
+                    let ra1 = ((2 * br + 1) * stride + off0) * l2;
+                    let rb0 = ((2 * br) * stride + off1) * l2;
+                    let rb1 = ((2 * br + 1) * stride + off1) * l2;
+                    let a0_row = &m0[ra0..ra0 + l2];
+                    let a1_row = &m0[ra1..ra1 + l2];
+                    let b0_row = &m1[rb0..rb0 + l2];
+                    let b1_row = &m1[rb1..rb1 + l2];
+                    let mut s0 = F::zero();
+                    let mut s2 = F::zero();
+                    for c in 0..l2 {
+                        let ec = eq_c_init[c];
+                        let a0 = a0_row[c];
+                        let b0 = b0_row[c];
+                        s0 = s0.add(&ec.mul(&a0).mul(&b0));
+                        s2 = s2.add(&ec.mul(&a0.add(&a1_row[c])).mul(&b0.add(&b1_row[c])));
+                    }
+                    let eb = eq_b_rest[br];
+                    (eb.mul(&s0), eb.mul(&s2))
+                };
+                #[cfg(feature = "parallel")]
+                let (t0_acc, t_inf_acc) = if next_rows * l2 >= 2048 {
+                    (0..next_rows)
+                        .into_par_iter()
+                        .map(eval_br)
+                        .reduce(
+                            || (F::zero(), F::zero()),
+                            |a, b| (a.0.add(&b.0), a.1.add(&b.1)),
+                        )
+                } else {
+                    (0..next_rows).map(eval_br).fold(
+                        (F::zero(), F::zero()),
+                        |a, b| (a.0.add(&b.0), a.1.add(&b.1)),
+                    )
+                };
+                #[cfg(not(feature = "parallel"))]
+                let (t0_acc, t_inf_acc) = (0..next_rows).map(eval_br).fold(
+                    (F::zero(), F::zero()),
+                    |a, b| (a.0.add(&b.0), a.1.add(&b.1)),
+                );
+                let rj = emit_gruen_round(
+                    fs,
+                    alpha,
+                    t0_acc,
+                    t_inf_acc,
+                    &mut cur_claim,
+                    &mut eq_prefix,
+                    &mut rounds,
+                    &mut r_b_new,
+                );
+                let (np0, np1) = if in_place {
+                    (
+                        fold_b_rows_strided(next_layer, cur_rows, l2, rj, 2, 0),
+                        fold_b_rows_strided(next_layer, cur_rows, l2, rj, 2, 1),
+                    )
+                } else {
+                    (
+                        fold_b_rows_lsb(&p0, cur_rows, l2, rj),
+                        fold_b_rows_lsb(&p1, cur_rows, l2, rj),
+                    )
+                };
+                p0 = np0;
+                p1 = np1;
+                in_place = false;
+                cur_rows = next_rows;
+                let _ = &eq_b;
+                eq_b = eq_b_rest;
+            }
+
+            // Fold `c` variables (0..r2) with Gruen eq-factorization.
+            debug_assert_eq!(eq_prefix, eq_eval(&cur_r_b, &r_b_new));
+            for c_round in 0..r2 {
+                let alpha = cur_r_c[c_round];
+                let eq_c_rest = eq_table(&cur_r_c[c_round + 1..]);
+                let half = eq_c_rest.len();
+                let mut t0_acc = F::zero();
+                let mut t_inf_acc = F::zero();
+                for i in 0..half {
+                    let ec = eq_c_rest[i];
+                    let a0 = p0[2 * i];
+                    let a1 = p0[2 * i + 1];
+                    let b0 = p1[2 * i];
+                    let b1 = p1[2 * i + 1];
+                    t0_acc = t0_acc.add(&ec.mul(&a0).mul(&b0));
+                    t_inf_acc = t_inf_acc.add(&ec.mul(&a0.add(&a1)).mul(&b0.add(&b1)));
+                }
+                let t0_scaled = eq_prefix.mul(&t0_acc);
+                let t_inf_scaled = eq_prefix.mul(&t_inf_acc);
+                let raw = [val(t0_scaled), val(t_inf_scaled)];
+                absorb_f(fs, b"bitz-gkr-round", &[t0_scaled, t_inf_scaled]);
+                let rj = challenge(fs);
+                cur_claim = eval_gruen_round(cur_claim, alpha, t0_scaled, t_inf_scaled, rj)
+                    .expect("nonzero alpha");
+                eq_prefix = eq_prefix.mul(&F::one().add(&alpha).add(&rj));
+                rounds.push(raw);
+                r_c_new.push(rj);
+                p0 = fold_half_c_lsb(&p0, rj);
+                p1 = fold_half_c_lsb(&p1, rj);
+            }
+
+            let v0 = p0[0];
+            let v1 = p1[0];
+            absorb_f(fs, b"bitz-gkr-layer-evals", &[v0, v1]);
+            let s = challenge(fs);
+            cur_claim = F::one().add(&s).mul(&v0).add(&s.mul(&v1));
+            cur_r_b = std::iter::once(s).chain(r_b_new).collect();
+            cur_r_c = r_c_new;
+
+            layer_proofs.push(GkrLayerProof {
+                rounds,
+                v0: val(v0),
+                v1: val(v1),
+            });
+        }
+
+        let eq_row = eq_table(&cur_r_b);
+        let mut z = Vec::with_capacity(l1);
+        for i in 0..l1 {
+            z.push(y[i].add(&F::one()).mul(&eq_row[i]));
+        }
+        let fold_row = |mut acc: Vec<F>, i: usize| {
+            let zi = z[i];
+            if zi != F::zero() {
+                let row = &bits[i * l2..(i + 1) * l2];
+                for j in 0..l2 {
+                    if row[j] & 1 == 1 {
+                        acc[j] = acc[j].add(&zi);
+                    }
+                }
+            }
+            acc
+        };
+        #[cfg(feature = "parallel")]
+        let col_claims = if l1 * l2 >= 8192 {
+            (0..l1)
+                .into_par_iter()
+                .fold(|| vec![F::zero(); l2], fold_row)
+                .reduce(
+                    || vec![F::zero(); l2],
+                    |mut a, b| {
+                        for j in 0..l2 {
+                            a[j] = a[j].add(&b[j]);
+                        }
+                        a
+                    },
+                )
+        } else {
+            (0..l1).fold(vec![F::zero(); l2], fold_row)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let col_claims = (0..l1).fold(vec![F::zero(); l2], fold_row);
+
+        absorb_f(fs, b"bitz-gkr-col-claims", &col_claims);
+
+        Ok((
+            GkrGrandProductProof {
+                r1,
+                r2,
+                layers: layer_proofs,
+                col_claims: col_claims.iter().copied().map(val).collect(),
+            },
+            GkrReduction { z, col_claims },
+        ))
+    }
+
+    fn check_buffer_size(&self, bytes: u64) -> Result<(), GkrGpuError> {
+        let limit = (self.limits.max_storage_buffer_binding_size() as u64)
+            .min(self.limits.max_buffer_size());
+        if bytes > limit {
+            return Err(GkrGpuError::BufferLimitExceeded {
+                requested: bytes,
+                limit,
+            });
+        }
+        Ok(())
+    }
+
+    fn upload_nib16(&self, nib16: &[u16]) -> Result<wgpu::Buffer, GkrGpuError> {
+        let word_count = nib16.len().div_ceil(2).max(1);
+        let bytes = (word_count as u64) * 4;
+        self.check_buffer_size(bytes)?;
+        let mut packed = vec![0u32; word_count];
+        for (i, &w) in nib16.iter().enumerate() {
+            packed[i >> 1] |= (w as u32) << ((i & 1) * 16);
+        }
+        Ok(self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gkr_nib16"),
+                contents: bytemuck::cast_slice(&packed),
+                usage: wgpu::BufferUsages::STORAGE,
+            }))
+    }
+
+    fn upload_gf128_slice(&self, elems: &[F], label: &str) -> Result<wgpu::Buffer, GkrGpuError> {
+        let len = elems.len().max(1);
+        let bytes = (len as u64) * 16;
+        self.check_buffer_size(bytes)?;
+        let mut raw = Vec::with_capacity(len * 4);
+        if elems.is_empty() {
+            raw.extend_from_slice(&[0u32; 4]);
+        } else {
+            for &e in elems {
+                let v = val(e);
+                raw.push(v as u32);
+                raw.push((v >> 32) as u32);
+                raw.push((v >> 64) as u32);
+                raw.push((v >> 96) as u32);
+            }
+        }
+        Ok(self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(&raw),
+                usage: wgpu::BufferUsages::STORAGE,
+            }))
+    }
+
+    fn upload_nested_gf128<T: AsRef<[F]>>(
+        &self,
+        tables: &[T],
+        label: &str,
+    ) -> Result<wgpu::Buffer, GkrGpuError> {
+        let total: usize = tables.iter().map(|t| t.as_ref().len()).sum();
+        let len = total.max(1);
+        let bytes = (len as u64) * 16;
+        self.check_buffer_size(bytes)?;
+        let mut raw = Vec::with_capacity(len * 4);
+        if total == 0 {
+            raw.extend_from_slice(&[0u32; 4]);
+        } else {
+            for t in tables {
+                for &e in t.as_ref() {
+                    let v = val(e);
+                    raw.push(v as u32);
+                    raw.push((v >> 32) as u32);
+                    raw.push((v >> 64) as u32);
+                    raw.push((v >> 96) as u32);
+                }
+            }
+        }
+        Ok(self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(&raw),
+                usage: wgpu::BufferUsages::STORAGE,
+            }))
+    }
+
+    async fn eval_r0_16_gpu(
+        &self,
+        nib16_buf: &wgpu::Buffer,
+        eq_c_buf: &wgpu::Buffer,
+        eq_b_rest: &[F],
+        y_buf: &wgpu::Buffer,
+        l2: usize,
+        b_rest_rows: usize,
+    ) -> Result<(F, F), GkrGpuError> {
+        let eq_b_buf = self.upload_gf128_slice(eq_b_rest, "gkr_eq_b_rest")?;
+        let out_bytes = (b_rest_rows.max(1) as u64) * 32;
+        self.check_buffer_size(out_bytes)?;
+        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gkr_r0_pairs"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let (grid_x, grid_y) = dispatch_2d(b_rest_rows);
+        let params = BucketParams {
+            l2: l2 as u32,
+            b_rest_rows: b_rest_rows as u32,
+            grid_x,
+            mode: 0,
+        };
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gkr_r0_params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gkr_r0_bg"),
+            layout: &self.bgl_r0_16,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: nib16_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: eq_c_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: eq_b_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: y_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: out_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: params_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gkr_r0_16_enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gkr_r0_16_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipe_r0_16);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(grid_x, grid_y, 1);
+        }
+
+        self.reduce_pairs_and_readback(encoder, out_buf, b_rest_rows)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn eval_bucket_256_gpu<T: AsRef<[F]>>(
+        &self,
+        nib16_buf: &wgpu::Buffer,
+        eq_c_buf: &wgpu::Buffer,
+        eq_b_rest: &[F],
+        t_p0: &[T],
+        t_p1: &[T],
+        l2: usize,
+        b_rest_rows: usize,
+        mode: u32,
+    ) -> Result<(F, F), GkrGpuError> {
+        let eq_b_buf = self.upload_gf128_slice(eq_b_rest, "gkr_eq_b_rest")?;
+        let t_p0_buf = self.upload_nested_gf128(t_p0, "gkr_t_p0")?;
+        let t_p1_buf = self.upload_nested_gf128(t_p1, "gkr_t_p1")?;
+        let out_bytes = (b_rest_rows.max(1) as u64) * 32;
+        self.check_buffer_size(out_bytes)?;
+        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gkr_256_pairs"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let (grid_x, grid_y) = dispatch_2d(b_rest_rows);
+        let params = BucketParams {
+            l2: l2 as u32,
+            b_rest_rows: b_rest_rows as u32,
+            grid_x,
+            mode,
+        };
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gkr_256_params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gkr_256_bg"),
+            layout: &self.bgl_256,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: nib16_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: eq_c_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: eq_b_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: t_p0_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: t_p1_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: out_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: params_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gkr_256_enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gkr_256_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipe_256);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(grid_x, grid_y, 1);
+        }
+
+        self.reduce_pairs_and_readback(encoder, out_buf, b_rest_rows)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn eval_eq62_gpu<T: AsRef<[F]>>(
+        &self,
+        nib16_buf: &wgpu::Buffer,
+        eq_c_buf: &wgpu::Buffer,
+        eq_b_rest: &[F],
+        t_p0: &[T],
+        t_p1: &[T],
+        l2: usize,
+        b_rest_rows: usize,
+        mode: u32,
+    ) -> Result<(F, F), GkrGpuError> {
+        let eq_b_buf = self.upload_gf128_slice(eq_b_rest, "gkr_eq_b_rest")?;
+        let t_p0_buf = self.upload_nested_gf128(t_p0, "gkr_t_p0_eq62")?;
+        let t_p1_buf = self.upload_nested_gf128(t_p1, "gkr_t_p1_eq62")?;
+        let out_bytes = (b_rest_rows.max(1) as u64) * 32;
+        self.check_buffer_size(out_bytes)?;
+        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gkr_eq62_pairs"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let (grid_x, grid_y) = dispatch_2d(b_rest_rows);
+        let params = BucketParams {
+            l2: l2 as u32,
+            b_rest_rows: b_rest_rows as u32,
+            grid_x,
+            mode,
+        };
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gkr_eq62_params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gkr_eq62_bg"),
+            layout: &self.bgl_eq62,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: nib16_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: eq_c_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: eq_b_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: t_p0_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: t_p1_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: out_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: params_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gkr_eq62_enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gkr_eq62_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipe_eq62);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(grid_x, grid_y, 1);
+        }
+
+        self.reduce_pairs_and_readback(encoder, out_buf, b_rest_rows)
+            .await
+    }
+
+    /// Reduce `count` GPU-resident `[t0, t_inf]` pairs down to 1 single 32-byte pair on GPU,
+    /// then read back only those 32 bytes.
+    async fn reduce_pairs_and_readback(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        mut cur_buf: wgpu::Buffer,
+        mut count: usize,
+    ) -> Result<(F, F), GkrGpuError> {
+        let mut keep_alive_bufs = Vec::new();
+        let mut keep_alive_bgs = Vec::new();
+
+        while count > 1 {
+            let next_count = count.div_ceil(REDUCE_WG_SIZE);
+            let dst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gkr_reduce_dst"),
+                size: (next_count as u64) * 32,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let (grid_x, grid_y) = dispatch_2d(next_count);
+            let params = ReducePairsParams {
+                count: count as u32,
+                grid_x,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let params_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("gkr_reduce_params"),
+                    contents: bytemuck::bytes_of(&params),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gkr_reduce_bg"),
+                layout: &self.bgl_reduce,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: cur_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: dst_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("gkr_reduce_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_reduce);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(grid_x, grid_y, 1);
+            }
+            keep_alive_bufs.push(cur_buf);
+            keep_alive_bufs.push(params_buf);
+            keep_alive_bgs.push(bg);
+            cur_buf = dst_buf;
+            count = next_count;
+        }
+
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gkr_pair_staging"),
+            size: 32,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(&cur_buf, 0, &staging, 0, 32);
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.await
+            .map_err(|_| GkrGpuError::ReadbackFailed("oneshot channel dropped"))?
+            .map_err(|_| GkrGpuError::ReadbackFailed("map_async failed"))?;
+
+        let data = slice.get_mapped_range();
+        let words: &[u32] = bytemuck::cast_slice(&data);
+        let t0 = u32x4_to_f([words[0], words[1], words[2], words[3]]);
+        let t_inf = u32x4_to_f([words[4], words[5], words[6], words[7]]);
+        drop(data);
+        staging.unmap();
+        drop(keep_alive_bgs);
+        drop(keep_alive_bufs);
+        Ok((t0, t_inf))
+    }
+}
+
+#[inline]
+fn u32x4_to_f(w: [u32; 4]) -> F {
+    let v = (w[0] as u128)
+        | ((w[1] as u128) << 32)
+        | ((w[2] as u128) << 64)
+        | ((w[3] as u128) << 96);
+    fe(v)
+}
+
+#[inline]
+fn dispatch_2d(total_wg: usize) -> (u32, u32) {
+    let total = total_wg.max(1);
+    let gx = total.min(MAX_WORKGROUPS_PER_DIM);
+    let gy = total.div_ceil(gx);
+    (gx as u32, gy as u32)
+}
+
+fn storage_ro(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn storage_rw(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn build_r0_16_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    let source = format!("{BINARY_FIELD_SHADER}\n\n{GKR_BUCKET_R0_16_BODY}");
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gkr_bucket_r0_16"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gkr_bucket_r0_16_bgl"),
+        entries: &[
+            storage_ro(0),
+            storage_ro(1),
+            storage_ro(2),
+            storage_ro(3),
+            storage_rw(4),
+            uniform_entry(5),
+        ],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("gkr_bucket_r0_16_layout"),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("gkr_bucket_r0_16_pipe"),
+        layout: Some(&layout),
+        module: &module,
+        entry_point: "gkr_bucket_r0_16",
+        compilation_options: Default::default(),
+    });
+    (pipeline, bgl)
+}
+
+fn build_256_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    let source = format!("{BINARY_FIELD_SHADER}\n\n{GKR_BUCKET_256_BODY}");
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gkr_bucket_256"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gkr_bucket_256_bgl"),
+        entries: &[
+            storage_ro(0),
+            storage_ro(1),
+            storage_ro(2),
+            storage_ro(3),
+            storage_ro(4),
+            storage_rw(5),
+            uniform_entry(6),
+        ],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("gkr_bucket_256_layout"),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("gkr_bucket_256_pipe"),
+        layout: Some(&layout),
+        module: &module,
+        entry_point: "gkr_bucket_256",
+        compilation_options: Default::default(),
+    });
+    (pipeline, bgl)
+}
+
+fn build_eq62_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    let source = format!("{BINARY_FIELD_SHADER}\n\n{GKR_BUCKET_EQ62_BODY}");
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gkr_bucket_eq62"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gkr_bucket_eq62_bgl"),
+        entries: &[
+            storage_ro(0),
+            storage_ro(1),
+            storage_ro(2),
+            storage_ro(3),
+            storage_ro(4),
+            storage_rw(5),
+            uniform_entry(6),
+        ],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("gkr_bucket_eq62_layout"),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("gkr_bucket_eq62_pipe"),
+        layout: Some(&layout),
+        module: &module,
+        entry_point: "gkr_bucket_eq62",
+        compilation_options: Default::default(),
+    });
+    (pipeline, bgl)
+}
+
+fn build_reduce_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gkr_reduce_pairs"),
+        source: wgpu::ShaderSource::Wgsl(GKR_REDUCE_PAIRS_SHADER.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gkr_reduce_pairs_bgl"),
+        entries: &[storage_ro(0), storage_rw(1), uniform_entry(2)],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("gkr_reduce_pairs_layout"),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("gkr_reduce_pairs_pipe"),
+        layout: Some(&layout),
+        module: &module,
+        entry_point: "gkr_reduce_pairs",
+        compilation_options: Default::default(),
+    });
+    (pipeline, bgl)
+}

@@ -12,11 +12,15 @@
 //! Note: Public-validity proof backend only (no HVZK blinding yet).
 
 pub mod gkr;
+#[cfg(feature = "webgpu")]
+pub mod gpu_gkr;
 pub mod pcs;
 pub mod prime;
 pub mod ring_switch;
 pub mod snark;
 
+#[cfg(feature = "webgpu")]
+pub use gpu_gkr::{GkrGpuError, WebGpuGkrProver};
 pub use ligerito::AdmissionPolicy;
 pub use pcs::{
     eval_poly_mod, negacyclic_mul_mod, select_layout, BitzClaimOpening, BitzError,

@@ -14,16 +14,22 @@ readme = "README.md"
 default = ["parallel"]
 profile = ["ligerito/profile"]
 parallel = ["ligerito/parallel", "dep:rayon"]
+webgpu = ["ligerito/webgpu", "dep:bytemuck", "dep:wgpu", "dep:pollster", "dep:futures"]
+webgpu-wasm = ["webgpu", "ligerito/webgpu-wasm"]
 
 [dependencies]
+bytemuck = { workspace = true, optional = true }
+futures = { version = "0.3", optional = true }
 hex = { workspace = true }
 ligerito = { version = "0.11.0", path = "../ligerito", default-features = false, features = ["std", "prover", "hardware-accel", "postcard-serde", "serde"] }
 ligerito-binary-fields = { workspace = true, features = ["std"] }
+pollster = { version = "0.3", optional = true }
 rand = { workspace = true }
 rayon = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std", "derive"] }
 sha2 = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
+wgpu = { version = "0.20", optional = true, features = ["webgpu", "wgsl"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

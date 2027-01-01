@@ -157,7 +157,7 @@ pub fn mle_eval(vec: &[F], r: &[F]) -> F {
 /// Gruen eq-factorized step in `GF(2^128)`: given `cur_claim = (1 + α) * t(0) + α * t(1)`,
 /// prover's `[t(0), t(∞)]`, and challenge `r`, return the updated claim `h(r) = eq(r; α) * t(r)`.
 #[inline]
-fn eval_gruen_round(cur_claim: F, alpha: F, t0: F, t_inf: F, r: F) -> Option<F> {
+pub(crate) fn eval_gruen_round(cur_claim: F, alpha: F, t0: F, t_inf: F, r: F) -> Option<F> {
     if alpha == F::zero() {
         return None;
     }
@@ -198,7 +198,7 @@ pub struct GkrReduction {
 
 /// Fold LSB `c` variable of a flat array of length `l2`.
 #[inline]
-fn fold_half_c_lsb(arr: &[F], r: F) -> Vec<F> {
+pub(crate) fn fold_half_c_lsb(arr: &[F], r: F) -> Vec<F> {
     let half = arr.len() / 2;
     let one_m = F::one().add(&r);
     let mut out = Vec::with_capacity(half);
@@ -210,7 +210,7 @@ fn fold_half_c_lsb(arr: &[F], r: F) -> Vec<F> {
 
 /// Fold LSB `b` row variable of a row-major `rows × cols` matrix into `(rows / 2) × cols`.
 #[inline]
-fn fold_b_rows_lsb(mat: &[F], rows: usize, cols: usize, r: F) -> Vec<F> {
+pub(crate) fn fold_b_rows_lsb(mat: &[F], rows: usize, cols: usize, r: F) -> Vec<F> {
     let next_rows = rows / 2;
     let one_m = F::one().add(&r);
     let mut out = vec![F::zero(); next_rows * cols];
@@ -239,7 +239,7 @@ fn fold_b_rows_lsb(mat: &[F], rows: usize, cols: usize, r: F) -> Vec<F> {
 
 /// Like [`fold_b_rows_lsb`], but virtual row `i` of the input is `mat` row `i * stride + off`.
 #[inline]
-fn fold_b_rows_strided(mat: &[F], rows: usize, cols: usize, r: F, stride: usize, off: usize) -> Vec<F> {
+pub(crate) fn fold_b_rows_strided(mat: &[F], rows: usize, cols: usize, r: F, stride: usize, off: usize) -> Vec<F> {
     let next_rows = rows / 2;
     let one_m = F::one().add(&r);
     let mut out = vec![F::zero(); next_rows * cols];
@@ -303,7 +303,7 @@ fn extract_even_nibble(byte: u8) -> usize {
 
 /// Fold one level of a 2-entry -> 4-entry -> 16-entry low-entropy lookup table.
 #[inline]
-fn fold_entry_table(t_lo: &[F], t_hi: &[F], r: F) -> Vec<F> {
+pub(crate) fn fold_entry_table(t_lo: &[F], t_hi: &[F], r: F) -> Vec<F> {
     let one_m = F::one().add(&r);
     let mut out = Vec::with_capacity(t_lo.len() * t_hi.len());
     for &b in t_hi {
@@ -317,7 +317,7 @@ fn fold_entry_table(t_lo: &[F], t_hi: &[F], r: F) -> Vec<F> {
 
 /// Build a 16-entry product table over 4 consecutive `y` values (LSB-first indexing).
 #[inline]
-fn quad_entry_table(ys: &[F]) -> [F; 16] {
+pub(crate) fn quad_entry_table(ys: &[F]) -> [F; 16] {
     let mut t = [F::one(); 16];
     for i in 0..4 {
         let step = 1usize << i;
@@ -331,7 +331,7 @@ fn quad_entry_table(ys: &[F]) -> [F; 16] {
 
 /// Fold two 4-entry lookup tables into a 16-entry lookup table at challenge `r`.
 #[inline]
-fn fold_4_to_16(lo: &[F; 4], hi: &[F; 4], r: F) -> [F; 16] {
+pub(crate) fn fold_4_to_16(lo: &[F; 4], hi: &[F; 4], r: F) -> [F; 16] {
     let one_m = F::one().add(&r);
     let mut out = [F::zero(); 16];
     for j in 0..4 {
@@ -345,7 +345,7 @@ fn fold_4_to_16(lo: &[F; 4], hi: &[F; 4], r: F) -> [F; 16] {
 
 /// Eq. 62 split for layer `r1 - 1` Round 2: interleaved even/odd bits in each byte.
 #[inline(always)]
-fn split_interleaved_16(w: u16) -> (usize, usize, usize, usize) {
+pub(crate) fn split_interleaved_16(w: u16) -> (usize, usize, usize, usize) {
     let lo = w as u8;
     let hi = (w >> 8) as u8;
     (
@@ -358,7 +358,7 @@ fn split_interleaved_16(w: u16) -> (usize, usize, usize, usize) {
 
 /// Eq. 62 split for layer `r1 - 2` Round 1: `(bits 0,1,4,5)` and `(bits 2,3,6,7)` per byte.
 #[inline(always)]
-fn split_paired_16(w: u16) -> (usize, usize, usize, usize) {
+pub(crate) fn split_paired_16(w: u16) -> (usize, usize, usize, usize) {
     let lo = w as usize;
     let hi = (w >> 8) as usize;
     (
@@ -371,7 +371,7 @@ fn split_paired_16(w: u16) -> (usize, usize, usize, usize) {
 
 /// Eq. 62 split for layer `r1 - 3` Round 0: contiguous 4-bit nibbles of `w`.
 #[inline(always)]
-fn split_quad_16(w: u16) -> (usize, usize, usize, usize) {
+pub(crate) fn split_quad_16(w: u16) -> (usize, usize, usize, usize) {
     let w = w as usize;
     (w & 0x0F, (w >> 4) & 0x0F, (w >> 8) & 0x0F, (w >> 12) & 0x0F)
 }
@@ -472,7 +472,7 @@ where
 }
 
 /// Materialize folded `(p0, p1)` matrices directly from 16-entry lookup tables and `nib16`.
-fn materialize_from_t16<T, S>(
+pub(crate) fn materialize_from_t16<T, S>(
     nib16: &[u16],
     l2: usize,
     t_p0: &[T],
@@ -530,7 +530,7 @@ where
 /// Emit one Gruen eq-factorized sumcheck round into the transcript and update claim state.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn emit_gruen_round(
+pub(crate) fn emit_gruen_round(
     fs: &mut FiatShamir,
     alpha: F,
     t0_acc: F,
