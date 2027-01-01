@@ -177,3 +177,116 @@ fn webgpu_prover_matches_cpu_bit_exact_config_12_and_16() {
     assert_proofs_bit_identical(&gpu16, &cpu16);
     assert!(verify_with_transcript(&vcfg16, &gpu16, Blake3Transcript::new(b"webgpu-prover-test")).unwrap());
 }
+
+#[test]
+fn webgpu_post_commit_claims_and_hvzk_match_cpu_and_verify() {
+    use ligerito::{
+        prove_with_post_commit_claims, prove_zk_with_evaluations, verify_with_post_commit_claims,
+        verify_zk_with_evaluations, FiatShamir, Transcript, ZkLayout,
+    };
+
+    let prover = match WebGpuProver::new() {
+        Ok(p) => p,
+        Err(GpuError::NoAdapter) => {
+            eprintln!("skipping WebGPU post-commit/HVZK test: no WebGPU adapter available");
+            return;
+        }
+        Err(e) => panic!("unexpected WebGPU prover init error: {e}"),
+    };
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0x690_0012);
+    let cfg = hardcoded_config_12(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
+    let vcfg = hardcoded_config_12_verifier();
+    let poly: Vec<BinaryElem32> = (0..(1 << 12))
+        .map(|_| BinaryElem32::from(rng.gen::<u32>()))
+        .collect();
+
+    // 1. Post-commit claims (zkDOOM Fast16/Fast20 pattern)
+    let select = |tr: &mut FiatShamir| -> Vec<usize> {
+        let mut idx = vec![0usize, 1, 7, 15];
+        idx.extend(tr.get_distinct_queries(1 << 12, 8));
+        idx
+    };
+    let mut fs_cpu = FiatShamir::new_blake3();
+    fs_cpu.absorb_bytes(b"zkdoom-test-stmt", b"frame-batch-0");
+    let (cpu_proof, cpu_claims) =
+        prove_with_post_commit_claims(&cfg, &poly, fs_cpu, select).expect("CPU post-commit prove");
+
+    let mut fs_gpu = FiatShamir::new_blake3();
+    fs_gpu.absorb_bytes(b"zkdoom-test-stmt", b"frame-batch-0");
+    let (gpu_proof, gpu_claims) = prover
+        .prove_with_post_commit_claims(&cfg, &poly, fs_gpu, select)
+        .expect("WebGPU post-commit prove");
+
+    assert_eq!(gpu_claims.len(), cpu_claims.len());
+    for (g, c) in gpu_claims.iter().zip(&cpu_claims) {
+        assert_eq!((g.index, g.value), (c.index, c.value));
+    }
+    assert_proofs_bit_identical(&gpu_proof, &cpu_proof);
+
+    let vals: Vec<BinaryElem32> = gpu_claims.iter().map(|c| c.value).collect();
+    let mut vfs = FiatShamir::new_blake3();
+    vfs.absorb_bytes(b"zkdoom-test-stmt", b"frame-batch-0");
+    let verified = verify_with_post_commit_claims::<BinaryElem32, BinaryElem128, _, _>(
+        &vcfg, &gpu_proof, &vals, vfs, select,
+    )
+    .expect("verify_with_post_commit_claims")
+    .expect("post-commit proof must verify");
+    assert_eq!(verified.len(), gpu_claims.len());
+
+    // 2. HVZK with public evaluation claims (zkDOOM Hvzk20/Hvzk24 pattern)
+    let layout = ZkLayout::for_config(&vcfg, 1).expect("ZkLayout");
+    let pub_words: Vec<BinaryElem32> = (0..layout.public_capacity().min(12) as u32)
+        .map(|i| BinaryElem32::from(0xDEAD_0000u32 + i))
+        .collect();
+    let priv_witness: Vec<BinaryElem32> = (0..layout.private_capacity().min(256))
+        .map(|_| BinaryElem32::from(rng.gen::<u32>()))
+        .collect();
+    let zk_claims: Vec<EvalClaim<BinaryElem32>> = pub_words
+        .iter()
+        .enumerate()
+        .map(|(slot, &value)| EvalClaim {
+            index: layout.public_index(slot),
+            value,
+        })
+        .collect();
+
+    let mut fs_zk_cpu = FiatShamir::new_blake3();
+    fs_zk_cpu.absorb_bytes(b"zkdoom-hvzk-stmt", b"hvzk-batch-0");
+    let mut rng_cpu = ChaCha20Rng::seed_from_u64(0xCAFE_BABE);
+    let cpu_zk = prove_zk_with_evaluations(
+        &cfg,
+        &layout,
+        &pub_words,
+        &priv_witness,
+        &zk_claims,
+        fs_zk_cpu,
+        &mut rng_cpu,
+    )
+    .expect("CPU HVZK prove");
+
+    let mut fs_zk_gpu = FiatShamir::new_blake3();
+    fs_zk_gpu.absorb_bytes(b"zkdoom-hvzk-stmt", b"hvzk-batch-0");
+    let mut rng_gpu = ChaCha20Rng::seed_from_u64(0xCAFE_BABE);
+    let gpu_zk = prover
+        .prove_zk_with_evaluations(
+            &cfg,
+            &layout,
+            &pub_words,
+            &priv_witness,
+            &zk_claims,
+            fs_zk_gpu,
+            &mut rng_gpu,
+        )
+        .expect("WebGPU HVZK prove");
+
+    assert_proofs_bit_identical(&gpu_zk, &cpu_zk);
+
+    let mut vfs_zk = FiatShamir::new_blake3();
+    vfs_zk.absorb_bytes(b"zkdoom-hvzk-stmt", b"hvzk-batch-0");
+    assert!(
+        verify_zk_with_evaluations(&vcfg, &layout, &gpu_zk, &zk_claims, vfs_zk)
+            .expect("verify_zk_with_evaluations"),
+        "WebGPU HVZK proof must verify"
+    );
+}

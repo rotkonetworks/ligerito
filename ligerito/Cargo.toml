@@ -135,6 +135,7 @@ webgpu = [
 webgpu-wasm = [
     "webgpu",
     "wasm",
+    "postcard-serde",
     "web-sys",
 ]
 

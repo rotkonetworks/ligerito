@@ -365,7 +365,10 @@ impl WebGpuProver {
         T: BinaryFieldElement + Send + Sync + Pod + 'static,
         U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
     {
-        self.prove_inner_async(config, poly, &mut fs, &[]).await
+        let (proof, _) = self
+            .prove_inner_async(config, poly, &mut fs, |_| Vec::new())
+            .await?;
+        Ok(proof)
     }
 
     /// Prove the commitment together with evaluation claims `P(z_k) = v_k` on GPU.
@@ -380,7 +383,73 @@ impl WebGpuProver {
         T: BinaryFieldElement + Send + Sync + Pod + 'static,
         U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
     {
-        self.prove_inner_async(config, poly, &mut fs, claims).await
+        let (proof, _) = self
+            .prove_inner_async(config, poly, &mut fs, |_| claims.to_vec())
+            .await?;
+        Ok(proof)
+    }
+
+    /// Async WebGPU equivalent of [`crate::prove_with_post_commit_claims`].
+    ///
+    /// Commits to `poly` on GPU first, absorbs `cm_0.root` into `fs`, invokes
+    /// `select_indices(&mut fs)` to choose post-commit evaluation coordinates, and
+    /// opens those claims inside the same GPU proof.
+    pub async fn prove_with_post_commit_claims_async<T, U, F, S>(
+        &self,
+        config: &ProverConfig<T, U>,
+        poly: &[T],
+        mut fs: F,
+        select_indices: S,
+    ) -> Result<(FinalizedLigeritoProof<T, U>, Vec<EvalClaim<T>>), GpuProverError>
+    where
+        T: BinaryFieldElement + Send + Sync + Pod + 'static,
+        U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
+        F: Transcript,
+        S: FnOnce(&mut F) -> Vec<usize>,
+    {
+        self.prove_inner_async(config, poly, &mut fs, |tr| {
+            select_indices(tr)
+                .into_iter()
+                .map(|index| EvalClaim {
+                    index,
+                    value: if index < poly.len() {
+                        poly[index]
+                    } else {
+                        T::zero()
+                    },
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// Async WebGPU equivalent of [`crate::prove_zk_with_evaluations`].
+    ///
+    /// Packs `public_data` + `private_witness` with HVZK blinding rows via
+    /// [`crate::zk::pack_zk_poly`], enforces all claims target public indices, and
+    /// proves on GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prove_zk_with_evaluations_async<T, U, F>(
+        &self,
+        config: &ProverConfig<T, U>,
+        layout: &crate::ZkLayout,
+        public_data: &[T],
+        private_witness: &[T],
+        claims: &[EvalClaim<T>],
+        fs: F,
+        rng: &mut impl rand::RngCore,
+    ) -> Result<FinalizedLigeritoProof<T, U>, GpuProverError>
+    where
+        T: BinaryFieldElement + Send + Sync + Pod + 'static,
+        U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
+        F: Transcript,
+    {
+        if claims.iter().any(|c| !layout.is_public_index(c.index)) {
+            return Err(LigeritoError::InvalidProof.into());
+        }
+        let poly = crate::zk::pack_zk_poly(layout, public_data, private_witness, rng)?;
+        self.prove_with_evaluations_async(config, &poly, claims, fs)
+            .await
     }
 
     /// Synchronous native wrapper around [`Self::prove_with_transcript_async`].
@@ -412,6 +481,58 @@ impl WebGpuProver {
         U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
     {
         pollster::block_on(self.prove_with_evaluations_async(config, poly, claims, fs))
+    }
+
+    /// Synchronous native wrapper around [`Self::prove_with_post_commit_claims_async`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prove_with_post_commit_claims<T, U, F, S>(
+        &self,
+        config: &ProverConfig<T, U>,
+        poly: &[T],
+        fs: F,
+        select_indices: S,
+    ) -> Result<(FinalizedLigeritoProof<T, U>, Vec<EvalClaim<T>>), GpuProverError>
+    where
+        T: BinaryFieldElement + Send + Sync + Pod + 'static,
+        U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
+        F: Transcript,
+        S: FnOnce(&mut F) -> Vec<usize>,
+    {
+        pollster::block_on(self.prove_with_post_commit_claims_async(
+            config,
+            poly,
+            fs,
+            select_indices,
+        ))
+    }
+
+    /// Synchronous native wrapper around [`Self::prove_zk_with_evaluations_async`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_zk_with_evaluations<T, U, F>(
+        &self,
+        config: &ProverConfig<T, U>,
+        layout: &crate::ZkLayout,
+        public_data: &[T],
+        private_witness: &[T],
+        claims: &[EvalClaim<T>],
+        fs: F,
+        rng: &mut impl rand::RngCore,
+    ) -> Result<FinalizedLigeritoProof<T, U>, GpuProverError>
+    where
+        T: BinaryFieldElement + Send + Sync + Pod + 'static,
+        U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
+        F: Transcript,
+    {
+        pollster::block_on(self.prove_zk_with_evaluations_async(
+            config,
+            layout,
+            public_data,
+            private_witness,
+            claims,
+            fs,
+            rng,
+        ))
     }
 
     /// Prove a polynomial commitment with post-commit linear claims and per-phase
@@ -858,17 +979,18 @@ impl WebGpuProver {
         unreachable!("recursive_steps >= 1 is enforced by validate()")
     }
 
-    async fn prove_inner_async<T, U, F>(
+    async fn prove_inner_async<T, U, F, S>(
         &self,
         config: &ProverConfig<T, U>,
         poly: &[T],
         fs: &mut F,
-        claims: &[EvalClaim<T>],
-    ) -> Result<FinalizedLigeritoProof<T, U>, GpuProverError>
+        select_claims: S,
+    ) -> Result<(FinalizedLigeritoProof<T, U>, Vec<EvalClaim<T>>), GpuProverError>
     where
         T: BinaryFieldElement + Send + Sync + Pod + 'static,
         U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
         F: Transcript,
+        S: FnOnce(&mut F) -> Vec<EvalClaim<T>>,
     {
         if TypeId::of::<U>() != TypeId::of::<BinaryElem128>() {
             return Err(GpuProverError::UnsupportedExtensionField {
@@ -887,9 +1009,6 @@ impl WebGpuProver {
         config.validate()?;
         let vcfg = config.verifier_config();
         if poly.len() != 1 << vcfg.poly_log_size() {
-            return Err(LigeritoError::InvalidProof.into());
-        }
-        if claims.iter().any(|c| c.index >= poly.len()) {
             return Err(LigeritoError::InvalidProof.into());
         }
 
@@ -928,7 +1047,11 @@ impl WebGpuProver {
             root: wtns_0.root(),
         };
         fs.absorb_root(&cm_0.root);
-        absorb_claims(fs, claims);
+        let claims = select_claims(fs);
+        if claims.iter().any(|c| c.index >= poly.len()) {
+            return Err(LigeritoError::InvalidProof.into());
+        }
+        absorb_claims(fs, &claims);
 
         let mut proof = LigeritoProof::<T, U>::new();
         proof.initial_ligero_cm = Some(cm_0);
@@ -1159,7 +1282,7 @@ impl WebGpuProver {
                 });
                 let mut finalized = finalize(proof)?;
                 finalized.eval_rounds = eval_rounds;
-                return Ok(finalized);
+                return Ok((finalized, claims));
             }
 
             // Next recursive commitment directly from resident GPU `v_cur`.

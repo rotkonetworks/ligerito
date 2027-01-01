@@ -310,6 +310,275 @@ pub fn init() {
 // console.log(`Initialized ${numThreads} worker threads`);
 // ```
 
+
+/// Browser WebGPU bindings (`--features webgpu-wasm`).
+///
+/// Holds a single persistent `WebGpuProver` (`wgpu::Device` + compiled WGSL pipelines)
+/// across repeated browser proofs (e.g. per-frame or per-batch proving in Web Workers).
+#[cfg(feature = "webgpu")]
+pub mod webgpu_bindings {
+    use super::*;
+    use crate::{
+        eval_proof::EvalClaim,
+        gpu::{device::is_available, WebGpuProver},
+        ZkLayout,
+    };
+
+    fn prover_config_for(
+        config_size: u8,
+    ) -> Result<crate::ProverConfig<BinaryElem32, BinaryElem128>, JsValue> {
+        let cfg = match config_size {
+            12 => hardcoded_config_12(PhantomData, PhantomData),
+            16 => hardcoded_config_16(PhantomData, PhantomData),
+            20 => hardcoded_config_20(PhantomData, PhantomData),
+            24 => hardcoded_config_24(PhantomData, PhantomData),
+            26 => hardcoded_config_26(PhantomData, PhantomData),
+            28 => hardcoded_config_28(PhantomData, PhantomData),
+            30 => hardcoded_config_30(PhantomData, PhantomData),
+            _ => {
+                return Err(JsValue::from_str(&format!(
+                    "Unsupported config_size: {config_size}. Supported: 12, 16, 20, 24, 26, 28, 30"
+                )));
+            }
+        };
+        Ok(cfg)
+    }
+
+    fn verifier_config_for(config_size: u8) -> Result<crate::VerifierConfig, JsValue> {
+        let vcfg = match config_size {
+            12 => hardcoded_config_12_verifier(),
+            16 => hardcoded_config_16_verifier(),
+            20 => hardcoded_config_20_verifier(),
+            24 => hardcoded_config_24_verifier(),
+            26 => hardcoded_config_26_verifier(),
+            28 => hardcoded_config_28_verifier(),
+            30 => hardcoded_config_30_verifier(),
+            _ => {
+                return Err(JsValue::from_str(&format!(
+                    "Unsupported config_size: {config_size}. Supported: 12, 16, 20, 24, 26, 28, 30"
+                )));
+            }
+        };
+        Ok(vcfg)
+    }
+
+    /// Check whether a WebGPU adapter is available in the current browser context.
+    #[wasm_bindgen]
+    pub async fn is_webgpu_available() -> bool {
+        is_available().await
+    }
+
+    /// Persistent browser WebGPU Ligerito prover sharing one `GPUDevice` and compiled WGSL pipelines.
+    #[wasm_bindgen]
+    pub struct WebGpuLigeritoProver {
+        inner: WebGpuProver,
+    }
+
+    #[wasm_bindgen]
+    impl WebGpuLigeritoProver {
+        /// Request a high-performance WebGPU adapter and compile Ligerito's WGSL compute pipelines.
+        #[wasm_bindgen(js_name = "create")]
+        pub async fn create() -> Result<WebGpuLigeritoProver, JsValue> {
+            let inner = WebGpuProver::new_async()
+                .await
+                .map_err(|e| JsValue::from_str(&format!("WebGPU init failed: {e}")))?;
+            Ok(Self { inner })
+        }
+
+        /// Active WebGPU adapter name.
+        pub fn adapter_name(&self) -> String {
+            self.inner.device().capabilities.adapter_name.clone()
+        }
+
+        /// Active wgpu backend name (e.g. `"BrowserWebGpu"`).
+        pub fn backend(&self) -> String {
+            self.inner.device().capabilities.backend.clone()
+        }
+
+        /// Probed `max_buffer_size` in bytes.
+        pub fn max_buffer_size(&self) -> u64 {
+            self.inner.device().capabilities.max_buffer_size
+        }
+
+        /// Probed `max_storage_buffer_binding_size` in bytes.
+        pub fn max_storage_buffer_binding_size(&self) -> u32 {
+            self.inner.device().capabilities.max_storage_buffer_binding_size
+        }
+
+        /// Prove a `BinaryElem32` polynomial on WebGPU and return bincode-serialized proof bytes
+        /// (async GPU drop-in for `prove()`).
+        pub async fn prove(
+            &self,
+            polynomial: &[u32],
+            config_size: u8,
+            transcript: Option<String>,
+        ) -> Result<Vec<u8>, JsValue> {
+            let expected_len = 1usize << (config_size as usize);
+            if polynomial.len() != expected_len {
+                return Err(JsValue::from_str(&format!(
+                    "Expected {expected_len} elements for config_size {config_size}, got {}",
+                    polynomial.len()
+                )));
+            }
+            let cfg = prover_config_for(config_size)?;
+            let fs = create_transcript(transcript.as_deref().unwrap_or("blake3"))?;
+            let poly: Vec<BinaryElem32> =
+                polynomial.iter().map(|&x| BinaryElem32::from(x)).collect();
+            let proof = self
+                .inner
+                .prove_with_transcript_async(&cfg, &poly, fs)
+                .await
+                .map_err(|e| JsValue::from_str(&format!("WebGPU prove failed: {e}")))?;
+            bincode::serialize(&proof)
+                .map_err(|e| JsValue::from_str(&format!("Serialization failed: {e}")))
+        }
+
+        /// Prove a `BinaryElem32` polynomial on WebGPU and return `postcard`-serialized proof bytes.
+        #[cfg(feature = "postcard-serde")]
+        pub async fn prove_postcard(
+            &self,
+            polynomial: &[u32],
+            config_size: u8,
+            transcript: Option<String>,
+        ) -> Result<Vec<u8>, JsValue> {
+            let expected_len = 1usize << (config_size as usize);
+            if polynomial.len() != expected_len {
+                return Err(JsValue::from_str(&format!(
+                    "Expected {expected_len} elements for config_size {config_size}, got {}",
+                    polynomial.len()
+                )));
+            }
+            let cfg = prover_config_for(config_size)?;
+            let fs = create_transcript(transcript.as_deref().unwrap_or("blake3"))?;
+            let poly: Vec<BinaryElem32> =
+                polynomial.iter().map(|&x| BinaryElem32::from(x)).collect();
+            let proof = self
+                .inner
+                .prove_with_transcript_async(&cfg, &poly, fs)
+                .await
+                .map_err(|e| JsValue::from_str(&format!("WebGPU prove failed: {e}")))?;
+            postcard::to_allocvec(&proof)
+                .map_err(|e| JsValue::from_str(&format!("Postcard serialization failed: {e}")))
+        }
+
+        /// Prove a `BinaryElem32` polynomial with explicit evaluation claims on WebGPU and return
+        /// `postcard`-serialized `FinalizedLigeritoProof` bytes.
+        #[cfg(feature = "postcard-serde")]
+        #[allow(clippy::too_many_arguments)]
+        pub async fn prove_with_evaluations_postcard(
+            &self,
+            polynomial: &[u32],
+            eval_indices: &[u32],
+            config_size: u8,
+            stmt_label: &str,
+            stmt: &[u8],
+            transcript: Option<String>,
+        ) -> Result<Vec<u8>, JsValue> {
+            use crate::Transcript;
+
+            let expected_len = 1usize << (config_size as usize);
+            if polynomial.len() != expected_len {
+                return Err(JsValue::from_str(&format!(
+                    "Expected {expected_len} elements for config_size {config_size}, got {}",
+                    polynomial.len()
+                )));
+            }
+            let cfg = prover_config_for(config_size)?;
+            let mut fs = create_transcript(transcript.as_deref().unwrap_or("blake3"))?;
+            if !stmt_label.is_empty() {
+                fs.absorb_bytes(stmt_label.as_bytes(), stmt);
+            }
+            let poly: Vec<BinaryElem32> =
+                polynomial.iter().map(|&x| BinaryElem32::from(x)).collect();
+            let mut claims = Vec::with_capacity(eval_indices.len());
+            for &idx_u32 in eval_indices {
+                let index = idx_u32 as usize;
+                if index >= poly.len() {
+                    return Err(JsValue::from_str(&format!(
+                        "eval index {index} out of bounds for len {}",
+                        poly.len()
+                    )));
+                }
+                claims.push(EvalClaim {
+                    index,
+                    value: poly[index],
+                });
+            }
+            let proof = self
+                .inner
+                .prove_with_evaluations_async(&cfg, &poly, &claims, fs)
+                .await
+                .map_err(|e| JsValue::from_str(&format!("WebGPU eval prove failed: {e}")))?;
+            postcard::to_allocvec(&proof)
+                .map_err(|e| JsValue::from_str(&format!("Postcard serialization failed: {e}")))
+        }
+
+        /// Prove an HVZK `ZkLayout` commitment with public evaluation claims on WebGPU and return
+        /// `postcard`-serialized `FinalizedLigeritoProof` bytes (matching `zkdoom` HVZK schemes).
+        #[cfg(feature = "postcard-serde")]
+        #[allow(clippy::too_many_arguments)]
+        pub async fn prove_zk_postcard(
+            &self,
+            public_words: &[u32],
+            private_witness: &[u32],
+            config_size: u8,
+            public_rows: usize,
+            stmt_label: &str,
+            stmt: &[u8],
+            transcript: Option<String>,
+        ) -> Result<Vec<u8>, JsValue> {
+            use crate::Transcript;
+
+            let cfg = prover_config_for(config_size)?;
+            let vcfg = verifier_config_for(config_size)?;
+            let layout = ZkLayout::for_config(&vcfg, public_rows)
+                .map_err(|e| JsValue::from_str(&format!("ZkLayout failed: {e:?}")))?;
+
+            let pub_elems: Vec<BinaryElem32> = public_words
+                .iter()
+                .map(|&x| BinaryElem32::from(x))
+                .collect();
+            let priv_elems: Vec<BinaryElem32> = private_witness
+                .iter()
+                .take(layout.private_capacity())
+                .map(|&x| BinaryElem32::from(x))
+                .collect();
+            let claims: Vec<EvalClaim<BinaryElem32>> = pub_elems
+                .iter()
+                .enumerate()
+                .map(|(slot, &value)| EvalClaim {
+                    index: layout.public_index(slot),
+                    value,
+                })
+                .collect();
+
+            let mut fs = create_transcript(transcript.as_deref().unwrap_or("blake3"))?;
+            if !stmt_label.is_empty() {
+                fs.absorb_bytes(stmt_label.as_bytes(), stmt);
+            }
+            let mut rng = rand::thread_rng();
+            let proof = self
+                .inner
+                .prove_zk_with_evaluations_async(
+                    &cfg,
+                    &layout,
+                    &pub_elems,
+                    &priv_elems,
+                    &claims,
+                    fs,
+                    &mut rng,
+                )
+                .await
+                .map_err(|e| JsValue::from_str(&format!("WebGPU HVZK prove failed: {e}")))?;
+            postcard::to_allocvec(&proof)
+                .map_err(|e| JsValue::from_str(&format!("Postcard serialization failed: {e}")))
+        }
+    }
+}
+
+#[cfg(feature = "webgpu")]
+pub use webgpu_bindings::{is_webgpu_available, WebGpuLigeritoProver};
+
 #[cfg(test)]
 mod tests {
     use super::*;
