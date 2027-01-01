@@ -39,6 +39,14 @@ const GKR_REDUCE_PAIRS_SHADER: &str = include_str!("shaders/gkr_reduce_pairs.wgs
 const MAX_WORKGROUPS_PER_DIM: usize = 65_535;
 const REDUCE_WG_SIZE: usize = 64;
 
+/// Default bit-matrix element count (`l1 * l2`) below which bucketed GKR runs
+/// directly on host CPU to avoid Vulkan/WebGPU fence overhead on small matrices.
+#[cfg(not(target_arch = "wasm32"))]
+pub const DEFAULT_GKR_GPU_CUTOFF: usize = 1 << 21;
+/// On single-threaded browser WASM, offload bucketed GKR layers to GPU much earlier.
+#[cfg(target_arch = "wasm32")]
+pub const DEFAULT_GKR_GPU_CUTOFF: usize = 1 << 16;
+
 /// Typed errors for the WebGPU-resident GKR prover.
 #[derive(Debug, Error)]
 pub enum GkrGpuError {
@@ -122,6 +130,8 @@ pub struct WebGpuGkrProver {
     bgl_eq62: wgpu::BindGroupLayout,
     pipe_reduce: wgpu::ComputePipeline,
     bgl_reduce: wgpu::BindGroupLayout,
+    pair_staging: wgpu::Buffer,
+    gpu_cutoff: usize,
 }
 
 impl WebGpuGkrProver {
@@ -143,6 +153,12 @@ impl WebGpuGkrProver {
         let (pipe_256, bgl_256) = build_256_pipeline(&gpu.device);
         let (pipe_eq62, bgl_eq62) = build_eq62_pipeline(&gpu.device);
         let (pipe_reduce, bgl_reduce) = build_reduce_pipeline(&gpu.device);
+        let pair_staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gkr_pair_staging"),
+            size: 32,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self {
             handle: GpuHandle::Shared(gpu),
             pipe_r0_16,
@@ -153,6 +169,8 @@ impl WebGpuGkrProver {
             bgl_eq62,
             pipe_reduce,
             bgl_reduce,
+            pair_staging,
+            gpu_cutoff: DEFAULT_GKR_GPU_CUTOFF,
         }
     }
 
@@ -166,6 +184,12 @@ impl WebGpuGkrProver {
         let (pipe_256, bgl_256) = build_256_pipeline(&device);
         let (pipe_eq62, bgl_eq62) = build_eq62_pipeline(&device);
         let (pipe_reduce, bgl_reduce) = build_reduce_pipeline(&device);
+        let pair_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gkr_pair_staging"),
+            size: 32,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self {
             handle: GpuHandle::Split {
                 device,
@@ -180,7 +204,27 @@ impl WebGpuGkrProver {
             bgl_eq62,
             pipe_reduce,
             bgl_reduce,
+            pair_staging,
+            gpu_cutoff: DEFAULT_GKR_GPU_CUTOFF,
         }
+    }
+
+    /// Override the bit-matrix element threshold (`l1 * l2`) below which GKR
+    /// delegates directly to CPU bucketing. Setting `0` forces GPU shaders on all sizes.
+    pub fn with_gpu_cutoff(mut self, cutoff: usize) -> Self {
+        self.gpu_cutoff = cutoff;
+        self
+    }
+
+    /// Current GPU dispatch threshold (`l1 * l2`) for bucketed GKR layers.
+    pub fn gpu_cutoff(&self) -> usize {
+        self.gpu_cutoff
+    }
+
+    /// Pre-upload packed `nib16` nibbles once so multiple primes sharing the same
+    /// bit matrix avoid duplicate host-to-GPU uploads.
+    pub fn upload_nib16_buffer(&self, nib16: &[u16]) -> Result<wgpu::Buffer, GkrGpuError> {
+        self.upload_nib16(nib16)
     }
 
     /// Adapter limits probed from the active WebGPU device.
@@ -230,6 +274,26 @@ impl WebGpuGkrProver {
         nib16_opt: Option<&[u16]>,
         fs: &mut FiatShamir,
     ) -> Result<(GkrGrandProductProof, GkrReduction), GkrGpuError> {
+        self.prove_batched_grand_product_with_uploaded_nibbles_async(
+            bits, y, g_mu, r1, r2, nib16_opt, None, fs,
+        )
+        .await
+    }
+
+    /// Same as [`Self::prove_batched_grand_product_with_nibbles_async`], also accepting
+    /// a pre-uploaded GPU `nib16` buffer (shared across multiple primes on the same matrix).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prove_batched_grand_product_with_uploaded_nibbles_async(
+        &self,
+        bits: &[u8],
+        y: &[F],
+        g_mu: &[F],
+        r1: usize,
+        r2: usize,
+        nib16_opt: Option<&[u16]>,
+        nib16_gpu_opt: Option<&wgpu::Buffer>,
+        fs: &mut FiatShamir,
+    ) -> Result<(GkrGrandProductProof, GkrReduction), GkrGpuError> {
         if r1 > 26 || r2 > 26 {
             return Err(GkrGpuError::InvalidInput("r1 or r2 exceeds 26"));
         }
@@ -242,6 +306,14 @@ impl WebGpuGkrProver {
         if bits.len() != l1.saturating_mul(l2) || y.len() != l1 || g_mu.len() != l2 {
             return Err(GkrGpuError::InvalidInput(
                 "bits, y, or g_mu length mismatch",
+            ));
+        }
+
+        // Hybrid cutoff: for small bit matrices, CPU bucketed GKR avoids ~6-12 blocking
+        // Vulkan/WebGPU fence round-trips and produces bit-identical proofs.
+        if l1.saturating_mul(l2) < self.gpu_cutoff {
+            return Ok(crate::gkr::prove_batched_grand_product_with_nibbles(
+                bits, y, g_mu, r1, r2, nib16_opt, fs,
             ));
         }
 
@@ -346,8 +418,15 @@ impl WebGpuGkrProver {
             &[]
         };
 
+        let owned_nib16_buf = if use_bucketing && nib16_gpu_opt.is_none() {
+            Some(self.upload_nib16(nib16)?)
+        } else {
+            None
+        };
         let gpu_resident = if use_bucketing {
-            let nib16_buf = self.upload_nib16(nib16)?;
+            let nib16_buf: &wgpu::Buffer = nib16_gpu_opt
+                .or(owned_nib16_buf.as_ref())
+                .expect("nib16 GPU buffer");
             let y_buf = self.upload_gf128_slice(y, "gkr_y")?;
             Some((nib16_buf, y_buf))
         } else {
@@ -1260,16 +1339,10 @@ impl WebGpuGkrProver {
             count = next_count;
         }
 
-        let staging = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gkr_pair_staging"),
-            size: 32,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        encoder.copy_buffer_to_buffer(&cur_buf, 0, &staging, 0, 32);
+        encoder.copy_buffer_to_buffer(&cur_buf, 0, &self.pair_staging, 0, 32);
         self.handle.queue().submit(std::iter::once(encoder.finish()));
 
-        let slice = staging.slice(..);
+        let slice = self.pair_staging.slice(..);
         let (tx, rx) = futures::channel::oneshot::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -1284,7 +1357,7 @@ impl WebGpuGkrProver {
         let t0 = u32x4_to_f([words[0], words[1], words[2], words[3]]);
         let t_inf = u32x4_to_f([words[4], words[5], words[6], words[7]]);
         drop(data);
-        staging.unmap();
+        self.pair_staging.unmap();
         drop(keep_alive_bgs);
         drop(keep_alive_bufs);
         Ok((t0, t_inf))

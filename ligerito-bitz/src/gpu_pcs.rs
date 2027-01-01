@@ -214,6 +214,19 @@ impl WebGpuBitzPcs {
                     } else {
                         None
                     };
+                    let nib16_gpu = if claims.len() > 1 && l1.saturating_mul(l2) >= gkr.gpu_cutoff()
+                    {
+                        match nib16.as_deref() {
+                            Some(n) => Some(gkr.upload_nib16_buffer(n).map_err(|e| {
+                                ligerito::LigeritoError::InvalidConfig(format!(
+                                    "gpu gkr nib16 upload: {e}"
+                                ))
+                            })?),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
 
                     let mut lin_claims: Vec<LinearClaim<F>> =
                         Vec::with_capacity(claims.len() + extra_claims.len());
@@ -297,13 +310,14 @@ impl WebGpuBitzPcs {
                         fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
 
                         let (gkr_proof, red) = gkr
-                            .prove_batched_grand_product_with_nibbles_async(
+                            .prove_batched_grand_product_with_uploaded_nibbles_async(
                                 bits_ref,
                                 &y,
                                 &g_mu,
                                 r1,
                                 r2,
                                 nib16.as_deref(),
+                                nib16_gpu.as_ref(),
                                 &mut fs,
                             )
                             .await

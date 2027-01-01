@@ -101,7 +101,7 @@ fn assert_proofs_bit_identical<T, U>(
 #[test]
 fn webgpu_prover_matches_cpu_bit_exact_config_12_and_16() {
     let prover = match WebGpuProver::new() {
-        Ok(p) => p,
+        Ok(p) => p.with_cpu_cutoff(0),
         Err(GpuError::NoAdapter) => {
             eprintln!("skipping WebGPU prover test: no WebGPU adapter available");
             return;
@@ -289,4 +289,64 @@ fn webgpu_post_commit_claims_and_hvzk_match_cpu_and_verify() {
             .expect("verify_zk_with_evaluations"),
         "WebGPU HVZK proof must verify"
     );
+}
+
+
+#[test]
+fn webgpu_hybrid_cutoffs_match_cpu_bit_exact() {
+    let prover_default = match WebGpuProver::new() {
+        Ok(p) => p,
+        Err(GpuError::NoAdapter) => {
+            eprintln!("skipping WebGPU hybrid test: no WebGPU adapter available");
+            return;
+        }
+        Err(e) => panic!("unexpected WebGPU prover init error: {e}"),
+    };
+    let prover_mid = WebGpuProver::from_device(prover_default.device_arc()).with_cpu_cutoff(32);
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0x690_0013);
+    let cfg16 = hardcoded_config_16(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
+    let vcfg16 = hardcoded_config_16_verifier();
+    let poly16: Vec<BinaryElem32> = (0..(1 << 16))
+        .map(|_| BinaryElem32::from(rng.gen::<u32>()))
+        .collect();
+    let claims = vec![
+        EvalClaim { index: 13, value: poly16[13] },
+        EvalClaim { index: 4097, value: poly16[4097] },
+        EvalClaim { index: 65535, value: poly16[65535] },
+    ];
+
+    let cpu_proof = prove_with_evaluations(
+        &cfg16,
+        &poly16,
+        &claims,
+        Blake3Transcript::new(b"hybrid-cutoff-0013"),
+    )
+    .expect("CPU prove_with_evaluations");
+
+    // 1. Default cutoff (m0 <= cpu_cutoff: GPU wtns_0 commit/open + CPU recursive sumcheck)
+    let hybrid_fast = prover_default
+        .prove_with_evaluations(&cfg16, &poly16, &claims, Blake3Transcript::new(b"hybrid-cutoff-0013"))
+        .expect("GPU hybrid default prove");
+    assert_proofs_bit_identical(&hybrid_fast, &cpu_proof);
+    assert!(verify_with_evaluations(
+        &vcfg16,
+        &hybrid_fast,
+        &claims,
+        Blake3Transcript::new(b"hybrid-cutoff-0013"),
+    )
+    .expect("verify hybrid default"));
+
+    // 2. Mid-recursion cutoff (m0 > 32: GPU partial_eval_lift + coalesced fold/sumcheck -> CPU tail)
+    let hybrid_mid = prover_mid
+        .prove_with_evaluations(&cfg16, &poly16, &claims, Blake3Transcript::new(b"hybrid-cutoff-0013"))
+        .expect("GPU hybrid mid-recursion prove");
+    assert_proofs_bit_identical(&hybrid_mid, &cpu_proof);
+    assert!(verify_with_evaluations(
+        &vcfg16,
+        &hybrid_mid,
+        &claims,
+        Blake3Transcript::new(b"hybrid-cutoff-0013"),
+    )
+    .expect("verify hybrid mid-recursion"));
 }
