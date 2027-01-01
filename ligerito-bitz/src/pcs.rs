@@ -33,7 +33,7 @@ use crate::ring_switch::{pack_bits_matrix, ring_switch_claim};
 
 pub const DEFAULT_GRIND_BITS: u32 = 12;
 const MIN_LIGERITO_LOG: u32 = 16;
-const LOG_INV_RATE: usize = 3; // narrow_r8
+pub(crate) const LOG_INV_RATE: usize = 3; // narrow_r8
 
 #[derive(Debug, Error)]
 pub enum BitzError {
@@ -236,7 +236,7 @@ fn effective_grind_bits(policy: AdmissionPolicy, grind_bits: u32) -> u32 {
     }
 }
 
-fn select_queries_for_rate(
+pub(crate) fn select_queries_for_rate(
     policy: AdmissionPolicy,
     grind_bits: u32,
     log_inv_rate: usize,
@@ -262,7 +262,7 @@ fn select_queries(policy: AdmissionPolicy, grind_bits: u32) -> Result<usize, Bit
     select_queries_for_rate(policy, grind_bits, LOG_INV_RATE)
 }
 
-fn validate_prime_no_overflow(q: u64, l1: usize) -> Result<(), BitzError> {
+pub(crate) fn validate_prime_no_overflow(q: u64, l1: usize) -> Result<(), BitzError> {
     if !is_prime_u64(q) {
         return Err(BitzError::InvalidParams(format!("modulus q={q} must be prime")));
     }
@@ -276,7 +276,7 @@ fn validate_prime_no_overflow(q: u64, l1: usize) -> Result<(), BitzError> {
     Ok(())
 }
 
-fn absorb_claim_params(fs: &mut FiatShamir, q: u64, mu: u64, v1: &[u64], v2: &[u64]) {
+pub(crate) fn absorb_claim_params(fs: &mut FiatShamir, q: u64, mu: u64, v1: &[u64], v2: &[u64]) {
     let mut buf = Vec::with_capacity(16 + (v1.len() + v2.len()) * 8);
     buf.extend_from_slice(&q.to_le_bytes());
     buf.extend_from_slice(&(mu % q).to_le_bytes());

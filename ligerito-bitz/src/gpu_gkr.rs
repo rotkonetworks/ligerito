@@ -76,11 +76,44 @@ struct ReducePairsParams {
 unsafe impl Pod for ReducePairsParams {}
 unsafe impl Zeroable for ReducePairsParams {}
 
+enum GpuHandle {
+    Shared(Arc<GpuDevice>),
+    Split {
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        limits: DeviceLimits,
+    },
+}
+
+impl GpuHandle {
+    #[inline]
+    fn device(&self) -> &wgpu::Device {
+        match self {
+            Self::Shared(gpu) => &gpu.device,
+            Self::Split { device, .. } => device,
+        }
+    }
+
+    #[inline]
+    fn queue(&self) -> &wgpu::Queue {
+        match self {
+            Self::Shared(gpu) => &gpu.queue,
+            Self::Split { queue, .. } => queue,
+        }
+    }
+
+    #[inline]
+    fn limits(&self) -> &DeviceLimits {
+        match self {
+            Self::Shared(gpu) => &gpu.limits,
+            Self::Split { limits, .. } => limits,
+        }
+    }
+}
+
 /// WebGPU-resident GKR grand-product prover with workgroup shared-memory bucketing.
 pub struct WebGpuGkrProver {
-    device: Arc<wgpu::Device>,
-    queue: Arc<wgpu::Queue>,
-    limits: DeviceLimits,
+    handle: GpuHandle,
     pipe_r0_16: wgpu::ComputePipeline,
     bgl_r0_16: wgpu::BindGroupLayout,
     pipe_256: wgpu::ComputePipeline,
@@ -94,13 +127,8 @@ pub struct WebGpuGkrProver {
 impl WebGpuGkrProver {
     /// Initialize a standalone WebGPU GKR prover asynchronously (browser `wasm32` and native).
     pub async fn new_async() -> Result<Self, GkrGpuError> {
-        let gpu = GpuDevice::new().await?;
-        let limits = gpu.limits.clone();
-        Ok(Self::from_device(
-            Arc::new(gpu.device),
-            Arc::new(gpu.queue),
-            limits,
-        ))
+        let gpu = Arc::new(GpuDevice::new().await?);
+        Ok(Self::from_gpu_device(gpu))
     }
 
     /// Synchronous native constructor.
@@ -109,7 +137,26 @@ impl WebGpuGkrProver {
         pollster::block_on(Self::new_async())
     }
 
-    /// Construct from an existing `wgpu::Device` / `wgpu::Queue` (e.g. shared with `WebGpuProver`).
+    /// Construct from a shared [`Arc<GpuDevice>`] (zero-copy sharing with `ligerito::WebGpuProver`).
+    pub fn from_gpu_device(gpu: Arc<GpuDevice>) -> Self {
+        let (pipe_r0_16, bgl_r0_16) = build_r0_16_pipeline(&gpu.device);
+        let (pipe_256, bgl_256) = build_256_pipeline(&gpu.device);
+        let (pipe_eq62, bgl_eq62) = build_eq62_pipeline(&gpu.device);
+        let (pipe_reduce, bgl_reduce) = build_reduce_pipeline(&gpu.device);
+        Self {
+            handle: GpuHandle::Shared(gpu),
+            pipe_r0_16,
+            bgl_r0_16,
+            pipe_256,
+            bgl_256,
+            pipe_eq62,
+            bgl_eq62,
+            pipe_reduce,
+            bgl_reduce,
+        }
+    }
+
+    /// Construct from an existing `wgpu::Device` / `wgpu::Queue` pair.
     pub fn from_device(
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
@@ -120,9 +167,11 @@ impl WebGpuGkrProver {
         let (pipe_eq62, bgl_eq62) = build_eq62_pipeline(&device);
         let (pipe_reduce, bgl_reduce) = build_reduce_pipeline(&device);
         Self {
-            device,
-            queue,
-            limits,
+            handle: GpuHandle::Split {
+                device,
+                queue,
+                limits,
+            },
             pipe_r0_16,
             bgl_r0_16,
             pipe_256,
@@ -136,7 +185,7 @@ impl WebGpuGkrProver {
 
     /// Adapter limits probed from the active WebGPU device.
     pub fn limits(&self) -> &DeviceLimits {
-        &self.limits
+        self.handle.limits()
     }
 
     /// Prove `prod_{i=0..l1} ((y[i] - 1) * bits[i, j] + 1) = g_mu[j]` asynchronously using
@@ -789,8 +838,8 @@ impl WebGpuGkrProver {
     }
 
     fn check_buffer_size(&self, bytes: u64) -> Result<(), GkrGpuError> {
-        let limit = (self.limits.max_storage_buffer_binding_size() as u64)
-            .min(self.limits.max_buffer_size());
+        let limit = (self.handle.limits().max_storage_buffer_binding_size() as u64)
+            .min(self.handle.limits().max_buffer_size());
         if bytes > limit {
             return Err(GkrGpuError::BufferLimitExceeded {
                 requested: bytes,
@@ -809,7 +858,7 @@ impl WebGpuGkrProver {
             packed[i >> 1] |= (w as u32) << ((i & 1) * 16);
         }
         Ok(self
-            .device
+            .handle.device()
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("gkr_nib16"),
                 contents: bytemuck::cast_slice(&packed),
@@ -834,7 +883,7 @@ impl WebGpuGkrProver {
             }
         }
         Ok(self
-            .device
+            .handle.device()
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
                 contents: bytemuck::cast_slice(&raw),
@@ -866,7 +915,7 @@ impl WebGpuGkrProver {
             }
         }
         Ok(self
-            .device
+            .handle.device()
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
                 contents: bytemuck::cast_slice(&raw),
@@ -886,7 +935,7 @@ impl WebGpuGkrProver {
         let eq_b_buf = self.upload_gf128_slice(eq_b_rest, "gkr_eq_b_rest")?;
         let out_bytes = (b_rest_rows.max(1) as u64) * 32;
         self.check_buffer_size(out_bytes)?;
-        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let out_buf = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_r0_pairs"),
             size: out_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -901,14 +950,14 @@ impl WebGpuGkrProver {
             mode: 0,
         };
         let params_buf = self
-            .device
+            .handle.device()
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("gkr_r0_params"),
                 contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bg = self.handle.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gkr_r0_bg"),
             layout: &self.bgl_r0_16,
             entries: &[
@@ -940,7 +989,7 @@ impl WebGpuGkrProver {
         });
 
         let mut encoder = self
-            .device
+            .handle.device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("gkr_r0_16_enc"),
             });
@@ -975,7 +1024,7 @@ impl WebGpuGkrProver {
         let t_p1_buf = self.upload_nested_gf128(t_p1, "gkr_t_p1")?;
         let out_bytes = (b_rest_rows.max(1) as u64) * 32;
         self.check_buffer_size(out_bytes)?;
-        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let out_buf = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_256_pairs"),
             size: out_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -990,14 +1039,14 @@ impl WebGpuGkrProver {
             mode,
         };
         let params_buf = self
-            .device
+            .handle.device()
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("gkr_256_params"),
                 contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bg = self.handle.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gkr_256_bg"),
             layout: &self.bgl_256,
             entries: &[
@@ -1033,7 +1082,7 @@ impl WebGpuGkrProver {
         });
 
         let mut encoder = self
-            .device
+            .handle.device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("gkr_256_enc"),
             });
@@ -1068,7 +1117,7 @@ impl WebGpuGkrProver {
         let t_p1_buf = self.upload_nested_gf128(t_p1, "gkr_t_p1_eq62")?;
         let out_bytes = (b_rest_rows.max(1) as u64) * 32;
         self.check_buffer_size(out_bytes)?;
-        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let out_buf = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_eq62_pairs"),
             size: out_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -1083,14 +1132,14 @@ impl WebGpuGkrProver {
             mode,
         };
         let params_buf = self
-            .device
+            .handle.device()
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("gkr_eq62_params"),
                 contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bg = self.handle.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gkr_eq62_bg"),
             layout: &self.bgl_eq62,
             entries: &[
@@ -1126,7 +1175,7 @@ impl WebGpuGkrProver {
         });
 
         let mut encoder = self
-            .device
+            .handle.device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("gkr_eq62_enc"),
             });
@@ -1157,7 +1206,7 @@ impl WebGpuGkrProver {
 
         while count > 1 {
             let next_count = count.div_ceil(REDUCE_WG_SIZE);
-            let dst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let dst_buf = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
                 label: Some("gkr_reduce_dst"),
                 size: (next_count as u64) * 32,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -1171,13 +1220,13 @@ impl WebGpuGkrProver {
                 _pad1: 0,
             };
             let params_buf = self
-                .device
+                .handle.device()
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("gkr_reduce_params"),
                     contents: bytemuck::bytes_of(&params),
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let bg = self.handle.device().create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("gkr_reduce_bg"),
                 layout: &self.bgl_reduce,
                 entries: &[
@@ -1211,21 +1260,21 @@ impl WebGpuGkrProver {
             count = next_count;
         }
 
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let staging = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_pair_staging"),
             size: 32,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         encoder.copy_buffer_to_buffer(&cur_buf, 0, &staging, 0, 32);
-        self.queue.submit(std::iter::once(encoder.finish()));
+        self.handle.queue().submit(std::iter::once(encoder.finish()));
 
         let slice = staging.slice(..);
         let (tx, rx) = futures::channel::oneshot::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        self.handle.device().poll(wgpu::Maintain::Wait);
         rx.await
             .map_err(|_| GkrGpuError::ReadbackFailed("oneshot channel dropped"))?
             .map_err(|_| GkrGpuError::ReadbackFailed("map_async failed"))?;

@@ -14,6 +14,8 @@
 pub mod gkr;
 #[cfg(feature = "webgpu")]
 pub mod gpu_gkr;
+#[cfg(feature = "webgpu")]
+pub mod gpu_pcs;
 pub mod pcs;
 pub mod prime;
 pub mod ring_switch;
@@ -21,6 +23,8 @@ pub mod snark;
 
 #[cfg(feature = "webgpu")]
 pub use gpu_gkr::{GkrGpuError, WebGpuGkrProver};
+#[cfg(feature = "webgpu")]
+pub use gpu_pcs::WebGpuBitzPcs;
 pub use ligerito::AdmissionPolicy;
 pub use pcs::{
     eval_poly_mod, negacyclic_mul_mod, select_layout, BitzClaimOpening, BitzError,

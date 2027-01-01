@@ -24,12 +24,12 @@ use wgpu::{
 
 use crate::{
     data_structures::finalize,
-    eval_proof::{absorb_claims, EvalClaim, EvalSumcheckRound},
+    eval_proof::{absorb_claims, absorb_linear_claims, EvalClaim, EvalSumcheckRound, LinearClaim},
     sumcheck_polys::{fold_lsb_in_place, precompute_alpha_powers, product_round_coeffs, tensorized_dot_product},
-    transcript::Transcript,
+    transcript::{FiatShamir, Transcript, QUERY_GRIND_DOMAIN},
     utils::{eq_table_lsb, eval_sk_at_vks},
-    FinalLigeroProof, FinalizedLigeritoProof, LigeritoError, LigeritoProof, ProverConfig,
-    RecursiveLigeroCommitment, RecursiveLigeroProof, SumcheckTranscript,
+    FinalLigeroProof, FinalizedLigeritoProof, GrindedLigeritoProof, LigeritoError, LigeritoProof,
+    ProverConfig, RecursiveLigeroCommitment, RecursiveLigeroProof, SumcheckTranscript,
 };
 
 use super::commit::WebGpuCommitBackend;
@@ -348,6 +348,12 @@ impl WebGpuProver {
         &self.gpu
     }
 
+    /// Clone the shared [`Arc<GpuDevice>`] handle (e.g. to share one WebGPU device
+    /// across `WebGpuProver` and `WebGpuGkrProver`).
+    pub fn device_arc(&self) -> Arc<GpuDevice> {
+        Arc::clone(&self.gpu)
+    }
+
     /// Prove with a caller-supplied transcript (no evaluation claims) fully on GPU.
     pub async fn prove_with_transcript_async<T, U>(
         &self,
@@ -406,6 +412,450 @@ impl WebGpuProver {
         U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
     {
         pollster::block_on(self.prove_with_evaluations_async(config, poly, claims, fs))
+    }
+
+    /// Prove a polynomial commitment with post-commit linear claims and per-phase
+    /// Fiat-Shamir grinding asynchronously on GPU.
+    ///
+    /// Commits to `poly` on GPU first, absorbs the Merkle root into `fs`, and then
+    /// awaits `select_claims(fs, root_bytes)` before running GPU-resident lifting,
+    /// sumcheck, recursive commitments, and query openings.
+    pub async fn prove_grinded_with_post_commit_linear_claims_async<T, U, S, Fut, R>(
+        &self,
+        config: &ProverConfig<T, U>,
+        poly: &[T],
+        fs: FiatShamir,
+        grind_bits: u32,
+        select_claims: S,
+    ) -> Result<(GrindedLigeritoProof<T, U>, R), GpuProverError>
+    where
+        T: BinaryFieldElement + Send + Sync + Pod + 'static,
+        U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
+        S: FnOnce(FiatShamir, [u8; 32]) -> Fut,
+        Fut: core::future::Future<Output = crate::Result<(FiatShamir, Vec<LinearClaim<U>>, R)>>,
+    {
+        let (proof, grind_nonces, aux) = self
+            .prove_post_commit_linear_claims_inner_async(
+                config,
+                poly,
+                fs,
+                grind_bits,
+                select_claims,
+            )
+            .await?;
+        Ok((
+            GrindedLigeritoProof {
+                grind_bits,
+                grind_nonces,
+                proof,
+            },
+            aux,
+        ))
+    }
+
+    /// Synchronous native wrapper around
+    /// [`Self::prove_grinded_with_post_commit_linear_claims_async`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prove_grinded_with_post_commit_linear_claims<T, U, S, R>(
+        &self,
+        config: &ProverConfig<T, U>,
+        poly: &[T],
+        fs: FiatShamir,
+        grind_bits: u32,
+        select_claims: S,
+    ) -> Result<(GrindedLigeritoProof<T, U>, R), GpuProverError>
+    where
+        T: BinaryFieldElement + Send + Sync + Pod + 'static,
+        U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
+        S: FnOnce(&mut FiatShamir, &[u8; 32]) -> crate::Result<(Vec<LinearClaim<U>>, R)>,
+    {
+        pollster::block_on(self.prove_grinded_with_post_commit_linear_claims_async(
+            config,
+            poly,
+            fs,
+            grind_bits,
+            |mut fs, root| async move {
+                let (claims, aux) = select_claims(&mut fs, &root)?;
+                Ok((fs, claims, aux))
+            },
+        ))
+    }
+
+    async fn prove_post_commit_linear_claims_inner_async<T, U, S, Fut, R>(
+        &self,
+        config: &ProverConfig<T, U>,
+        poly: &[T],
+        mut fs: FiatShamir,
+        grind_bits: u32,
+        select_claims: S,
+    ) -> Result<(FinalizedLigeritoProof<T, U>, Vec<u64>, R), GpuProverError>
+    where
+        T: BinaryFieldElement + Send + Sync + Pod + 'static,
+        U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
+        S: FnOnce(FiatShamir, [u8; 32]) -> Fut,
+        Fut: core::future::Future<Output = crate::Result<(FiatShamir, Vec<LinearClaim<U>>, R)>>,
+    {
+        if TypeId::of::<U>() != TypeId::of::<BinaryElem128>() {
+            return Err(GpuProverError::UnsupportedExtensionField {
+                bit_width: U::BIT_WIDTH,
+            });
+        }
+        let is_t_gf32 = TypeId::of::<T>() == TypeId::of::<BinaryElem32>();
+        let is_t_gf128 = TypeId::of::<T>() == TypeId::of::<BinaryElem128>();
+        if !is_t_gf32 && !is_t_gf128 {
+            return Err(GpuError::UnsupportedField {
+                bit_width: T::BIT_WIDTH,
+            }
+            .into());
+        }
+
+        config.validate_with_grind(grind_bits)?;
+        let vcfg = config.verifier_config();
+        if poly.len() != 1 << vcfg.poly_log_size() {
+            return Err(LigeritoError::InvalidProof.into());
+        }
+
+        let m0 = config.initial_dims.0;
+        let n0 = config.initial_dims.1;
+        let raw_poly_bytes = core::mem::size_of_val(poly) as u64;
+        let vec_bytes = (m0 as u64)
+            .checked_mul(GF128_BYTES as u64)
+            .ok_or(GpuError::InvalidDimensions {
+                reason: "initial folded vector byte size overflow",
+            })?;
+        self.gpu
+            .limits
+            .check_storage_buffer("raw_poly", raw_poly_bytes)?;
+        self.gpu
+            .limits
+            .check_storage_buffer("sumcheck_vector", vec_bytes)?;
+
+        vcfg.absorb_into(&mut fs);
+
+        let raw_poly_buf = self
+            .gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ligerito_raw_poly"),
+                contents: bytemuck::cast_slice(poly),
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            });
+
+        let wtns_0 = self
+            .commit_backend
+            .commit_resident_buffer_async(&raw_poly_buf, m0, n0, &config.initial_reed_solomon)
+            .await?;
+        let cm_0_root = wtns_0.root();
+        let cm_0 = RecursiveLigeroCommitment {
+            root: cm_0_root.clone(),
+        };
+        fs.absorb_root(&cm_0.root);
+        let root_bytes = cm_0_root.root.unwrap_or([0u8; 32]);
+
+        let (mut fs, claims, aux) = select_claims(fs, root_bytes).await?;
+        if claims
+            .iter()
+            .any(|c| c.weights.iter().any(|(idx, _)| *idx >= poly.len()))
+        {
+            return Err(LigeritoError::InvalidProof.into());
+        }
+        absorb_linear_claims(&mut fs, &claims);
+
+        let mut proof = LigeritoProof::<T, U>::new();
+        proof.initial_ligero_cm = Some(cm_0);
+        let mut grind_nonces = Vec::with_capacity(config.recursive_steps + 1);
+
+        let mut eval_rounds = Vec::new();
+        let (rho_0, eval_residual): (Vec<U>, Option<Vec<U>>) = if claims.is_empty() {
+            let rho: Vec<U> = (0..config.initial_k).map(|_| fs.get_challenge()).collect();
+            (rho, None)
+        } else {
+            let alphas: Vec<U> = (0..claims.len()).map(|_| fs.get_challenge()).collect();
+            let k = config.initial_k;
+            let row_width = 1usize << k;
+            let col_mask = row_width - 1;
+            let num_rows = poly.len() >> k;
+
+            let mut row_slot: Vec<Option<usize>> = vec![None; num_rows];
+            let mut active_rows: Vec<(usize, Vec<U>, Vec<U>)> = Vec::new();
+            for (claim, &alpha) in claims.iter().zip(alphas.iter()) {
+                for &(idx, w) in &claim.weights {
+                    if w == U::zero() {
+                        continue;
+                    }
+                    let contrib = alpha.mul(&w);
+                    let row_idx = idx >> k;
+                    let col_idx = idx & col_mask;
+                    if let Some(pos) = row_slot[row_idx] {
+                        active_rows[pos].2[col_idx] = active_rows[pos].2[col_idx].add(&contrib);
+                    } else {
+                        let start = row_idx << k;
+                        let v_row: Vec<U> = poly[start..start + row_width]
+                            .iter()
+                            .map(|&x| U::from(x))
+                            .collect();
+                        let mut q_row = vec![U::zero(); row_width];
+                        q_row[col_idx] = contrib;
+                        row_slot[row_idx] = Some(active_rows.len());
+                        active_rows.push((row_idx, v_row, q_row));
+                    }
+                }
+            }
+
+            let mut rho = Vec::with_capacity(k);
+            for _ in 0..k {
+                let (s0, s1, s2) = active_rows
+                    .iter()
+                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                    .fold((U::zero(), U::zero(), U::zero()), |a, b| {
+                        (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
+                    });
+                fs.absorb_elem(s0);
+                fs.absorb_elem(s1);
+                fs.absorb_elem(s2);
+                let r = fs.get_challenge::<U>();
+                eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
+                rho.push(r);
+                for (_, v_row, q_row) in &mut active_rows {
+                    fold_lsb_in_place(v_row, r);
+                    fold_lsb_in_place(q_row, r);
+                }
+            }
+
+            let mut q_residual = vec![U::zero(); num_rows];
+            for (row_idx, _, q_row) in active_rows {
+                q_residual[row_idx] = q_row[0];
+            }
+            (rho, Some(q_residual))
+        };
+
+        let make_vec_buf = |label: &'static str| {
+            self.gpu.device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size: vec_bytes,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let mut v_cur = make_vec_buf("ligerito_v_a");
+        let mut v_next = make_vec_buf("ligerito_v_b");
+        let mut b_cur = make_vec_buf("ligerito_b_a");
+        let mut b_next = make_vec_buf("ligerito_b_b");
+
+        self.dispatch_partial_eval_lift(&raw_poly_buf, &rho_0, m0, n0, is_t_gf32, &v_cur)?;
+        drop(raw_poly_buf);
+
+        let mut wtns_prev = self
+            .commit_backend
+            .commit_resident_buffer_async(
+                &v_cur,
+                config.dims[0].0,
+                config.dims[0].1,
+                &config.reed_solomon_codes[0],
+            )
+            .await?;
+        let cm_1 = RecursiveLigeroCommitment {
+            root: wtns_prev.root(),
+        };
+        proof.recursive_commitments.push(cm_1.clone());
+        fs.absorb_root(&cm_1.root);
+
+        if grind_bits > 0 {
+            grind_nonces.push(fs.grind(QUERY_GRIND_DOMAIN, grind_bits));
+        }
+        let queries_0 = fs.get_distinct_queries(wtns_0.num_rows(), config.num_queries);
+        let alpha_0 = fs.get_challenge::<U>();
+        let (opened_rows_0, merkle_proof_0) = wtns_0.open_queries_async(&queries_0).await?;
+        drop(wtns_0);
+
+        let alpha_pows_0 = precompute_alpha_powers(alpha_0, opened_rows_0.len());
+        let s_0 = opened_rows_0
+            .iter()
+            .zip(&alpha_pows_0)
+            .fold(U::zero(), |acc, (row, &ap)| {
+                acc.add(&tensorized_dot_product(row, &rho_0).mul(&ap))
+            });
+        fs.absorb_elem(s_0);
+        proof.initial_ligero_proof = Some(RecursiveLigeroProof {
+            opened_rows: opened_rows_0,
+            merkle_proof: merkle_proof_0,
+        });
+
+        let sks_vks_0: Vec<T> = eval_sk_at_vks(m0);
+        let sks_x_0: Vec<U> = compute_sks_x_lifted(vcfg.initial_dim, &sks_vks_0, &queries_0);
+        match eval_residual {
+            None => {
+                self.dispatch_induce_and_glue_basis(
+                    &sks_x_0,
+                    &alpha_pows_0,
+                    m0,
+                    vcfg.initial_dim,
+                    queries_0.len(),
+                    false,
+                    U::zero(),
+                    &b_cur,
+                )?;
+            }
+            Some(q_res) => {
+                let beta = fs.get_challenge::<U>();
+                self.gpu
+                    .queue
+                    .write_buffer(&b_cur, 0, bytemuck::cast_slice(&q_res));
+                self.dispatch_induce_and_glue_basis(
+                    &sks_x_0,
+                    &alpha_pows_0,
+                    m0,
+                    vcfg.initial_dim,
+                    queries_0.len(),
+                    true,
+                    beta,
+                    &b_cur,
+                )?;
+            }
+        }
+
+        let max_wg = ((m0 / 2) as u64).div_ceil(MIN_WORKGROUP_SIZE_X as u64).max(1);
+        let partials_bytes = max_wg * 3 * (GF128_BYTES as u64);
+        let partials_gpu = self.gpu.device.create_buffer(&BufferDescriptor {
+            label: Some("ligerito_sumcheck_partials"),
+            size: partials_bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let partials_staging = self.gpu.device.create_buffer(&BufferDescriptor {
+            label: Some("ligerito_sumcheck_partials_staging"),
+            size: partials_bytes,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut cur_len = m0;
+        let mut sumcheck_transcript = Vec::new();
+
+        for i in 0..config.recursive_steps {
+            let mut rs = Vec::with_capacity(config.ks[i]);
+            for _ in 0..config.ks[i] {
+                let half_len = cur_len / 2;
+                let coeffs = self
+                    .sumcheck_round_coeffs_async(
+                        &v_cur,
+                        &b_cur,
+                        &partials_gpu,
+                        &partials_staging,
+                        &b_next,
+                        half_len,
+                    )
+                    .await?;
+                fs.absorb_elem(coeffs.0);
+                fs.absorb_elem(coeffs.1);
+                fs.absorb_elem(coeffs.2);
+                let r = fs.get_challenge::<U>();
+                sumcheck_transcript.push(coeffs);
+                rs.push(r);
+
+                self.dispatch_fold_lsb_pair(&v_cur, &b_cur, &v_next, &b_next, half_len, r)?;
+                core::mem::swap(&mut v_cur, &mut v_next);
+                core::mem::swap(&mut b_cur, &mut b_next);
+                cur_len = half_len;
+            }
+
+            let rows = wtns_prev.num_rows();
+
+            if i == config.recursive_steps - 1 {
+                let yr_bytes = (cur_len as u64) * (GF128_BYTES as u64);
+                let yr_staging = self.gpu.device.create_buffer(&BufferDescriptor {
+                    label: Some("ligerito_yr_staging"),
+                    size: yr_bytes,
+                    usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut encoder =
+                    self.gpu
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("ligerito_read_yr_encoder"),
+                        });
+                encoder.copy_buffer_to_buffer(&v_cur, 0, &yr_staging, 0, yr_bytes);
+                self.gpu.queue.submit(Some(encoder.finish()));
+
+                let yr_raw =
+                    super::commit::read_staging_buffer(&self.gpu.device, &yr_staging, yr_bytes)
+                        .await?;
+                let yr: Vec<U> = bytemuck::cast_slice(&yr_raw).to_vec();
+
+                fs.absorb_elems(&yr);
+                if grind_bits > 0 {
+                    grind_nonces.push(fs.grind(QUERY_GRIND_DOMAIN, grind_bits));
+                }
+                let queries = fs.get_distinct_queries(rows, config.num_queries);
+                let (opened_rows, merkle_proof) = wtns_prev.open_queries_async(&queries).await?;
+                proof.final_ligero_proof = Some(FinalLigeroProof {
+                    yr,
+                    opened_rows,
+                    merkle_proof,
+                });
+                proof.sumcheck_transcript = Some(SumcheckTranscript {
+                    transcript: sumcheck_transcript,
+                });
+                let mut finalized = finalize(proof)?;
+                finalized.eval_rounds = eval_rounds;
+                return Ok((finalized, grind_nonces, aux));
+            }
+
+            let wtns_next = self
+                .commit_backend
+                .commit_resident_buffer_async(
+                    &v_cur,
+                    config.dims[i + 1].0,
+                    config.dims[i + 1].1,
+                    &config.reed_solomon_codes[i + 1],
+                )
+                .await?;
+            let cm_next = RecursiveLigeroCommitment {
+                root: wtns_next.root(),
+            };
+            proof.recursive_commitments.push(cm_next.clone());
+            fs.absorb_root(&cm_next.root);
+
+            if grind_bits > 0 {
+                grind_nonces.push(fs.grind(QUERY_GRIND_DOMAIN, grind_bits));
+            }
+            let queries = fs.get_distinct_queries(rows, config.num_queries);
+            let alpha = fs.get_challenge::<U>();
+            let (opened_rows, merkle_proof) = wtns_prev.open_queries_async(&queries).await?;
+            drop(wtns_prev);
+
+            let alpha_pows = precompute_alpha_powers(alpha, opened_rows.len());
+            let s = opened_rows
+                .iter()
+                .zip(&alpha_pows)
+                .fold(U::zero(), |acc, (row, &ap)| {
+                    acc.add(&tensorized_dot_product(row, &rs).mul(&ap))
+                });
+            fs.absorb_elem(s);
+            proof.recursive_proofs.push(RecursiveLigeroProof {
+                opened_rows,
+                merkle_proof,
+            });
+
+            let beta = fs.get_challenge::<U>();
+            let sks_vks: Vec<U> = eval_sk_at_vks(config.dims[i].0);
+            let sks_x: Vec<U> = compute_sks_x_lifted(vcfg.log_dims[i], &sks_vks, &queries);
+            self.dispatch_induce_and_glue_basis(
+                &sks_x,
+                &alpha_pows,
+                cur_len,
+                vcfg.log_dims[i],
+                queries.len(),
+                true,
+                beta,
+                &b_cur,
+            )?;
+
+            wtns_prev = wtns_next;
+        }
+
+        unreachable!("recursive_steps >= 1 is enforced by validate()")
     }
 
     async fn prove_inner_async<T, U, F>(
