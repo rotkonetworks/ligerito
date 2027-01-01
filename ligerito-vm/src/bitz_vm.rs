@@ -38,8 +38,29 @@ use crate::isa::{execute, Program, Statement, VmError, NUM_OPCODES};
 
 const MIN_L2: usize = 32;
 const LOG_INV_RATE: usize = 3; // narrow_r8
-const MIN_LOG_CM2: u32 = 16;
-const MAX_LOG_CM2: u32 = 26;
+/// Minimum log2 length of the `cm_2` `GF(2^128)` polynomial (`2^16` limbs).
+pub const MIN_LOG_CM2: u32 = 16;
+
+/// Maximum log2 length of the `cm_2` `GF(2^128)` polynomial (`2^26` limbs).
+/// Shared single source of truth used by `Statement::validate`, prover, and verifier.
+pub const MAX_LOG_CM2: u32 = 26;
+
+/// Maximum number of public RAM words accepted in a `Statement`.
+///
+/// Checked in `Statement::validate` before allocating `BTreeMap`s or computing `cm_2` layouts,
+/// rejecting oversized statements (such as `10^7` words) in O(1) time. At `2^20` words (4 MiB),
+/// public RAM still fits comfortably inside `MAX_LOG_CM2 = 26`.
+pub const MAX_PUBLIC_RAM_WORDS: usize = 1 << 20;
+
+/// Maximum number of PCS queries accepted by the verifier.
+///
+/// Derived from `select_queries` for `AdmissionPolicy::Release128` across `log_inv_rate in 1..=4`:
+/// the worst case is `log_inv_rate = 1` (`ρ = 1/2`) with `grind_bits = 0`, where
+/// `queries_for_bits_udr_grinded` yields `⌈128 / -log2(0.75)⌉ = 309` and the admission loop
+/// increments at most 8 times (`317` upper bound). `512` adds a ~1.6× margin while capping
+/// verifier work before any expensive R1CS or PCS step.
+pub const MAX_QUERIES: u32 = 512;
+
 const TWO32: i128 = 1i128 << 32;
 const TWO31: i128 = 1i128 << 31;
 
@@ -2565,25 +2586,28 @@ struct Phase2Layout {
 }
 
 impl Phase2Layout {
-    fn new(l2: usize, num_prog: usize, num_pub_ram: usize) -> Self {
-        let st_off = 0;
-        let reg_init_off = st_off + 1 + l2;
-        let reg_cyc_off = reg_init_off + 32;
-        let rom_init_off = reg_cyc_off + 3 * l2;
-        let rom_cyc_off = rom_init_off + num_prog;
-        let ram_init_off = rom_cyc_off + l2;
-        let ram_cyc_off = ram_init_off + num_pub_ram;
-        let raw_m = ram_cyc_off + l2;
-        let m = raw_m.next_power_of_two().max(64);
-        let if_off = 0;
-        let ws_f_off = NUM_IF * l2;
-        let rs_f_off = ws_f_off + m;
-        let ws_p_off = rs_f_off + m;
-        let rs_p_off = ws_p_off + m;
-        let num_f_elems = rs_p_off + m;
-        let limbs = num_f_elems * 4;
-        let log2 = limbs.next_power_of_two().trailing_zeros().max(MIN_LOG_CM2);
-        Self {
+    fn try_new(l2: usize, num_prog: usize, num_pub_ram: usize) -> Option<Self> {
+        let st_off = 0usize;
+        let reg_init_off = st_off.checked_add(1)?.checked_add(l2)?;
+        let reg_cyc_off = reg_init_off.checked_add(32)?;
+        let rom_init_off = reg_cyc_off.checked_add(l2.checked_mul(3)?)?;
+        let rom_cyc_off = rom_init_off.checked_add(num_prog)?;
+        let ram_init_off = rom_cyc_off.checked_add(l2)?;
+        let ram_cyc_off = ram_init_off.checked_add(num_pub_ram)?;
+        let raw_m = ram_cyc_off.checked_add(l2)?;
+        let m = raw_m.checked_next_power_of_two()?.max(64);
+        let if_off = 0usize;
+        let ws_f_off = NUM_IF.checked_mul(l2)?;
+        let rs_f_off = ws_f_off.checked_add(m)?;
+        let ws_p_off = rs_f_off.checked_add(m)?;
+        let rs_p_off = ws_p_off.checked_add(m)?;
+        let num_f_elems = rs_p_off.checked_add(m)?;
+        let limbs = num_f_elems.checked_mul(4)?;
+        let log2 = limbs
+            .checked_next_power_of_two()?
+            .trailing_zeros()
+            .max(MIN_LOG_CM2);
+        Some(Self {
             l2,
             m,
             num_f_elems,
@@ -2600,8 +2624,18 @@ impl Phase2Layout {
             rom_cyc_off,
             ram_init_off,
             ram_cyc_off,
-        }
+        })
     }
+}
+
+/// Compute the `cm_2` log2 size for `(num_cycles, num_prog, num_pub_ram)` using checked arithmetic.
+/// Shared single source of truth for `Statement::validate`, prover, and verifier.
+pub(crate) fn cm2_log_for_shape(
+    num_cycles: usize,
+    num_prog: usize,
+    num_pub_ram: usize,
+) -> Option<u32> {
+    Phase2Layout::try_new(num_cycles, num_prog, num_pub_ram).map(|l| l.log2)
 }
 
 fn push_elem_weights(weights: &mut Vec<(usize, F)>, f_idx: usize, coeff: F, b: &[F; 4]) {
@@ -3398,7 +3432,10 @@ pub fn prove_vm_bitz_with_rate(
     let (r1, log1) = select_layout(ROWS_F, 32, l2).map_err(|e| VmError::PcsError(e.to_string()))?;
     let l1 = 1usize << r1;
     let queries = select_queries(policy, grind_bits, log_inv_rate)?;
-    let lay = Phase2Layout::new(l2, program.instrs.len(), stmt.public_initial_ram.len());
+    let lay = Phase2Layout::try_new(l2, program.instrs.len(), stmt.public_initial_ram.len())
+        .ok_or_else(|| {
+            VmError::InvalidStatement(format!("cm2 layout overflows for num_cycles={l2}"))
+        })?;
     if lay.log2 > MAX_LOG_CM2 {
         return Err(VmError::PcsError(format!(
             "cm2 log {} exceeds MAX_LOG_CM2 ({MAX_LOG_CM2})",
@@ -3624,63 +3661,293 @@ pub fn prove_vm_bitz_with_rate(
     })
 }
 
+/// Typed error returned by [`ValidatedProofShape::parse`] and [`verify_vm_bitz`].
+///
+/// Every untrusted proof or statement rejection maps to a specific variant; the verifier
+/// never uses `Ok(false)` for malformed input and never panics on untrusted bounds.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum VerifyError {
+    #[error("invalid statement: {0}")]
+    InvalidStatement(String),
+    #[error("private advice is not supported by BitZ verifier (advice_words={advice_words})")]
+    PrivateAdviceUnsupported { advice_words: usize },
+    #[error("num_cycles mismatch: statement={statement}, proof={proof}")]
+    CycleCountMismatch { statement: usize, proof: usize },
+    #[error("invalid num_cycles {num_cycles}: must be a power of two >= {min}")]
+    InvalidCycleCount { num_cycles: usize, min: usize },
+    #[error("queries {queries} out of allowed range 1..={max}")]
+    QueriesOutOfRange { queries: u32, max: u32 },
+    #[error("grind_bits {grind_bits} exceeds MAX_GRIND_BITS ({max})")]
+    GrindBitsOutOfRange { grind_bits: u32, max: u32 },
+    #[error("grind_bits mismatch: proof={expected}, cm1={cm1}, cm2={cm2}")]
+    GrindBitsMismatch { expected: u32, cm1: u32, cm2: u32 },
+    #[error("duplicate dual-prime modulus q={q}")]
+    DuplicateR1csPrime { q: u64 },
+    #[error("if_col_claims length mismatch: expected {expected}, got {got}")]
+    InterfaceClaimsLenMismatch { expected: usize, got: usize },
+    #[error("final_reg_ts length mismatch: expected {expected}, got {got}")]
+    FinalRegTsLenMismatch { expected: usize, got: usize },
+    #[error("final_rom_ts length mismatch: expected {expected}, got {got}")]
+    FinalRomTsLenMismatch { expected: usize, got: usize },
+    #[error("pub_final_ram_ts length mismatch: expected {expected}, got {got}")]
+    FinalRamTsLenMismatch { expected: usize, got: usize },
+    #[error("final_reg_ts[{index}]={value} out of range (must be < {bound})")]
+    FinalRegTsOutOfRange { index: usize, value: u32, bound: u32 },
+    #[error("final_rom_ts[{index}]={value} out of range (must be < {bound})")]
+    FinalRomTsOutOfRange { index: usize, value: u32, bound: u32 },
+    #[error("pub_final_ram_ts[{index}]={value} out of range (must be < {bound})")]
+    FinalRamTsOutOfRange { index: usize, value: u32, bound: u32 },
+    #[error("invalid code rate log_inv_rate={log_inv_rate}: must be in 1..=4")]
+    InvalidCodeRate { log_inv_rate: u8 },
+    #[error("layout selection failed for num_cycles={num_cycles}")]
+    LayoutSelectionFailed { num_cycles: usize },
+    #[error("cm2 layout overflows for num_cycles={num_cycles}")]
+    Cm2LayoutOverflow { num_cycles: usize },
+    #[error("cm2 log {log2} exceeds MAX_LOG_CM2 ({max})")]
+    Cm2LogTooLarge { log2: u32, max: u32 },
+    #[error("log1 mismatch: expected {expected}, got {got}")]
+    Log1Mismatch { expected: u32, got: u32 },
+    #[error("log2 mismatch: expected {expected}, got {got}")]
+    Log2Mismatch { expected: u32, got: u32 },
+    #[error("bitwise zerocheck rounds length mismatch: expected {expected}, got {got}")]
+    BitwiseRoundsLenMismatch { expected: usize, got: usize },
+    #[error("bitwise zerocheck col_claims length mismatch: expected {expected}, got {got}")]
+    BitwiseColClaimsLenMismatch { expected: usize, got: usize },
+    #[error("grand-product rounds length mismatch: expected {expected}, got {got}")]
+    GrandProductRoundsLenMismatch { expected: usize, got: usize },
+    #[error("cm2 configuration rejected by admission policy")]
+    PolicyRejected,
+    #[error("PCS verification failed")]
+    PcsVerificationFailed,
+    #[error("proof rejected by verifier checks")]
+    ProofRejected,
+}
+
+/// Proof shape validated in the verifier prologue before any R1CS construction,
+/// transcript hashing, or PCS verification.
+///
+/// Private fields enforce parse-don't-validate: downstream verifier functions can only
+/// receive a `ValidatedProofShape` produced by [`ValidatedProofShape::parse`].
+pub struct ValidatedProofShape {
+    l1: usize,
+    l2: usize,
+    r2: usize,
+    log_inv_rate: usize,
+    lay: Phase2Layout,
+    vcfg2: ligerito::VerifierConfig,
+}
+
+impl ValidatedProofShape {
+    /// Validate all statement, length, timestamp, code-rate, query, layout, and admission
+    /// bounds in O(|ROM| + |public_RAM|) without constructing the R1CS or touching PCS data.
+    pub fn parse(
+        program: &Program,
+        stmt: &Statement,
+        proof: &BitzVmProof,
+        policy: AdmissionPolicy,
+    ) -> Result<Self, VerifyError> {
+        stmt.validate(program)
+            .map_err(|e| VerifyError::InvalidStatement(e.to_string()))?;
+        if stmt.advice_words != 0 {
+            return Err(VerifyError::PrivateAdviceUnsupported {
+                advice_words: stmt.advice_words,
+            });
+        }
+        let l2 = stmt.num_cycles;
+        if proof.num_cycles != l2 {
+            return Err(VerifyError::CycleCountMismatch {
+                statement: l2,
+                proof: proof.num_cycles,
+            });
+        }
+        if l2 < MIN_L2 || !l2.is_power_of_two() {
+            return Err(VerifyError::InvalidCycleCount {
+                num_cycles: l2,
+                min: MIN_L2,
+            });
+        }
+        if proof.queries == 0 || proof.queries > MAX_QUERIES {
+            return Err(VerifyError::QueriesOutOfRange {
+                queries: proof.queries,
+                max: MAX_QUERIES,
+            });
+        }
+        if proof.grind_bits > MAX_GRIND_BITS {
+            return Err(VerifyError::GrindBitsOutOfRange {
+                grind_bits: proof.grind_bits,
+                max: MAX_GRIND_BITS,
+            });
+        }
+        if proof.cm1_proof.grind_bits != proof.grind_bits
+            || proof.cm2_proof.grind_bits != proof.grind_bits
+        {
+            return Err(VerifyError::GrindBitsMismatch {
+                expected: proof.grind_bits,
+                cm1: proof.cm1_proof.grind_bits,
+                cm2: proof.cm2_proof.grind_bits,
+            });
+        }
+        if proof.sub_proofs[0].q == proof.sub_proofs[1].q {
+            return Err(VerifyError::DuplicateR1csPrime {
+                q: proof.sub_proofs[0].q,
+            });
+        }
+        if proof.if_col_claims.len() != l2 {
+            return Err(VerifyError::InterfaceClaimsLenMismatch {
+                expected: l2,
+                got: proof.if_col_claims.len(),
+            });
+        }
+        if proof.final_reg_ts.len() != 32 {
+            return Err(VerifyError::FinalRegTsLenMismatch {
+                expected: 32,
+                got: proof.final_reg_ts.len(),
+            });
+        }
+        if proof.final_rom_ts.len() != program.instrs.len() {
+            return Err(VerifyError::FinalRomTsLenMismatch {
+                expected: program.instrs.len(),
+                got: proof.final_rom_ts.len(),
+            });
+        }
+        if proof.pub_final_ram_ts.len() != stmt.expected_public_final_ram.len() {
+            return Err(VerifyError::FinalRamTsLenMismatch {
+                expected: stmt.expected_public_final_ram.len(),
+                got: proof.pub_final_ram_ts.len(),
+            });
+        }
+        let reg_ts_bound = l2
+            .checked_mul(3)
+            .and_then(|v| v.checked_add(1))
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or(VerifyError::Cm2LayoutOverflow { num_cycles: l2 })?;
+        let ram_rom_bound = l2
+            .checked_add(1)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or(VerifyError::Cm2LayoutOverflow { num_cycles: l2 })?;
+        if let Some((index, &value)) = proof
+            .final_reg_ts
+            .iter()
+            .enumerate()
+            .find(|(_, &ts)| ts >= reg_ts_bound)
+        {
+            return Err(VerifyError::FinalRegTsOutOfRange {
+                index,
+                value,
+                bound: reg_ts_bound,
+            });
+        }
+        if let Some((index, &value)) = proof
+            .final_rom_ts
+            .iter()
+            .enumerate()
+            .find(|(_, &ts)| ts >= ram_rom_bound)
+        {
+            return Err(VerifyError::FinalRomTsOutOfRange {
+                index,
+                value,
+                bound: ram_rom_bound,
+            });
+        }
+        if let Some((index, &value)) = proof
+            .pub_final_ram_ts
+            .iter()
+            .enumerate()
+            .find(|(_, &ts)| ts >= ram_rom_bound)
+        {
+            return Err(VerifyError::FinalRamTsOutOfRange {
+                index,
+                value,
+                bound: ram_rom_bound,
+            });
+        }
+
+        let log_inv_rate = proof.log_inv_rate as usize;
+        if !(1..=4).contains(&log_inv_rate) {
+            return Err(VerifyError::InvalidCodeRate {
+                log_inv_rate: proof.log_inv_rate,
+            });
+        }
+        let r2 = l2.trailing_zeros() as usize;
+        let (r1, log1) = select_layout(ROWS_F, 32, l2)
+            .map_err(|_| VerifyError::LayoutSelectionFailed { num_cycles: l2 })?;
+        let l1 = 1usize << r1;
+        let lay = Phase2Layout::try_new(l2, program.instrs.len(), stmt.public_initial_ram.len())
+            .ok_or(VerifyError::Cm2LayoutOverflow { num_cycles: l2 })?;
+        if lay.log2 > MAX_LOG_CM2 {
+            return Err(VerifyError::Cm2LogTooLarge {
+                log2: lay.log2,
+                max: MAX_LOG_CM2,
+            });
+        }
+        if proof.log1 != log1 {
+            return Err(VerifyError::Log1Mismatch {
+                expected: log1,
+                got: proof.log1,
+            });
+        }
+        if proof.log2 != lay.log2 {
+            return Err(VerifyError::Log2Mismatch {
+                expected: lay.log2,
+                got: proof.log2,
+            });
+        }
+        let expected_bw_rounds = 5 + r2;
+        if proof.bitwise_zc.rounds.len() != expected_bw_rounds {
+            return Err(VerifyError::BitwiseRoundsLenMismatch {
+                expected: expected_bw_rounds,
+                got: proof.bitwise_zc.rounds.len(),
+            });
+        }
+        if proof.bitwise_zc.col_claims.len() != l2 {
+            return Err(VerifyError::BitwiseColClaimsLenMismatch {
+                expected: l2,
+                got: proof.bitwise_zc.col_claims.len(),
+            });
+        }
+        let expected_gp_rounds = (2 * lay.m).trailing_zeros() as usize;
+        if proof.gp_proof.rounds.len() != expected_gp_rounds {
+            return Err(VerifyError::GrandProductRoundsLenMismatch {
+                expected: expected_gp_rounds,
+                got: proof.gp_proof.rounds.len(),
+            });
+        }
+        let vcfg2 =
+            verifier_config_narrow_with_rate(lay.log2, log_inv_rate, proof.queries as usize);
+        admit(&vcfg2, proof.grind_bits, policy).map_err(|_| VerifyError::PolicyRejected)?;
+
+        Ok(Self {
+            l1,
+            l2,
+            r2,
+            log_inv_rate,
+            lay,
+            vcfg2,
+        })
+    }
+}
+
 /// Verify a [`BitzVmProof`] against `(program, stmt)` under `policy`.
+///
+/// Runs [`ValidatedProofShape::parse`] before any R1CS construction, transcript hashing,
+/// or PCS verification. Returns `Ok(())` iff the proof is valid, or a specific [`VerifyError`].
 pub fn verify_vm_bitz(
     program: &Program,
     stmt: &Statement,
     proof: &BitzVmProof,
     policy: AdmissionPolicy,
-) -> Result<bool, VmError> {
-    stmt.validate(program)?;
-    if stmt.advice_words != 0 {
-        return Ok(false);
-    }
-    let l2 = stmt.num_cycles;
-    if proof.num_cycles != l2 || l2 < MIN_L2 || !l2.is_power_of_two() {
-        return Ok(false);
-    }
-    if proof.sub_proofs[0].q == proof.sub_proofs[1].q
-        || proof.grind_bits > MAX_GRIND_BITS
-        || proof.cm2_proof.grind_bits != proof.grind_bits
-        || proof.cm1_proof.grind_bits != proof.grind_bits
-        || proof.if_col_claims.len() != l2
-    {
-        return Ok(false);
-    }
-    // Strict final timestamp range checks (zero wraparound possible!).
-    let reg_ts_bound = (3 * l2 + 1) as u32;
-    let ram_rom_bound = (l2 + 1) as u32;
-    if proof.final_reg_ts.len() != 32
-        || proof.final_rom_ts.len() != program.instrs.len()
-        || proof.pub_final_ram_ts.len() != stmt.expected_public_final_ram.len()
-    {
-        return Ok(false);
-    }
-    if proof.final_reg_ts.iter().any(|&ts| ts >= reg_ts_bound)
-        || proof.final_rom_ts.iter().any(|&ts| ts >= ram_rom_bound)
-        || proof.pub_final_ram_ts.iter().any(|&ts| ts >= ram_rom_bound)
-    {
-        return Ok(false);
-    }
+) -> Result<(), VerifyError> {
+    let shape = ValidatedProofShape::parse(program, stmt, proof, policy)?;
+    verify_vm_bitz_with_shape(&shape, program, stmt, proof, policy)
+}
 
-    let log_inv_rate = proof.log_inv_rate as usize;
-    if !(1..=4).contains(&log_inv_rate) {
-        return Ok(false);
-    }
-    let r2 = l2.trailing_zeros() as usize;
-    let Ok((r1, log1)) = select_layout(ROWS_F, 32, l2) else {
-        return Ok(false);
-    };
-    let l1 = 1usize << r1;
-    let lay = Phase2Layout::new(l2, program.instrs.len(), stmt.public_initial_ram.len());
-    if proof.log1 != log1 || proof.log2 != lay.log2 || lay.log2 > MAX_LOG_CM2 {
-        return Ok(false);
-    }
-    let vcfg2 = verifier_config_narrow_with_rate(lay.log2, log_inv_rate, proof.queries as usize);
-    if admit(&vcfg2, proof.grind_bits, policy).is_err() {
-        return Ok(false);
-    }
-
+fn verify_vm_bitz_with_shape(
+    shape: &ValidatedProofShape,
+    program: &Program,
+    stmt: &Statement,
+    proof: &BitzVmProof,
+    policy: AdmissionPolicy,
+) -> Result<(), VerifyError> {
     let ctx = bitz_context(
         stmt,
         proof.final_pc,
@@ -3688,16 +3955,16 @@ pub fn verify_vm_bitz(
         &proof.final_rom_ts,
         &proof.pub_final_ram_ts,
     );
-    let r1cs = build_rv32im_r1cs(l2, stmt);
+    let r1cs = build_rv32im_r1cs(shape.l2, stmt);
     let inst_digest = r1cs.instance_digest();
     let b_basis = beta();
 
     let ok = BitzPcs::verify_post_commit_hybrid_claims_with_rate(
         &proof.cm1_proof,
         ROWS_F,
-        l2,
+        shape.l2,
         32,
-        log_inv_rate,
+        shape.log_inv_rate,
         &ctx,
         policy,
         |lig_fs, root1| {
@@ -3706,13 +3973,14 @@ pub fn verify_vm_bitz(
             let mut pfs = PrimeFs::from_seed(*root1);
             pfs.absorb(b"ctx", &ctx);
             pfs.absorb(b"instance", &inst_digest);
-            let (q1, q2) = r1cs.derive_dual_primes(root1, &ctx, &inst_digest, l1);
+            let (q1, q2) = r1cs.derive_dual_primes(root1, &ctx, &inst_digest, shape.l1);
             let cl1 = r1cs.verify_one_prime(&proof.sub_proofs[0], q1, &mut pfs)?;
             let cl2 = r1cs.verify_one_prime(&proof.sub_proofs[1], q2, &mut pfs)?;
             lig_fs.absorb_bytes(b"bitz-r1cs-dual-fs", &pfs.state);
 
             // 2. GF(2) bitwise zerocheck.
-            let bw_lin = verify_bitwise_zerocheck(&proof.bitwise_zc, l1, l2, r2, lig_fs)?;
+            let bw_lin =
+                verify_bitwise_zerocheck(&proof.bitwise_zc, shape.l1, shape.l2, shape.r2, lig_fs)?;
 
             // 3. Phase-2 challenges.
             let alpha = chal(lig_fs);
@@ -3725,7 +3993,7 @@ pub fn verify_vm_bitz(
             let mut captured_batch_if = F::zero();
             let mut captured_root2 = [0u8; 32];
             let cm2_ok = verify_grinded_with_post_commit_linear_claims(
-                &vcfg2,
+                &shape.vcfg2,
                 &proof.cm2_proof,
                 fs2,
                 policy,
@@ -3734,7 +4002,7 @@ pub fn verify_vm_bitz(
                     fs2.absorb_bytes(b"bitz-vm-cm2-root", root2);
                     let chi = chal(fs2);
                     let (fac_cl, _) = build_factor_consistency_claim(
-                        &lay,
+                        &shape.lay,
                         None,
                         program,
                         stmt,
@@ -3749,13 +4017,23 @@ pub fn verify_vm_bitz(
                         &b_basis,
                     );
                     let mut eq_prod_w = Vec::new();
-                    push_elem_weights(&mut eq_prod_w, lay.ws_p_off + lay.m - 1, F::one(), &b_basis);
-                    push_elem_weights(&mut eq_prod_w, lay.rs_p_off + lay.m - 1, F::one(), &b_basis);
+                    push_elem_weights(
+                        &mut eq_prod_w,
+                        shape.lay.ws_p_off + shape.lay.m - 1,
+                        F::one(),
+                        &b_basis,
+                    );
+                    push_elem_weights(
+                        &mut eq_prod_w,
+                        shape.lay.rs_p_off + shape.lay.m - 1,
+                        F::one(),
+                        &b_basis,
+                    );
                     let eq_prod_cl = LinearClaim {
                         weights: eq_prod_w,
                         value: F::zero(),
                     };
-                    let gp_cl = verify_gp_steps(&lay, &proof.gp_proof, fs2)?;
+                    let gp_cl = verify_gp_steps(&shape.lay, &proof.gp_proof, fs2)?;
 
                     let batch_if = chal(fs2);
                     captured_batch_if = batch_if;
@@ -3763,22 +4041,23 @@ pub fn verify_vm_bitz(
                     for i in 1..NUM_IF {
                         b_pows[i] = b_pows[i - 1].mul(&batch_if);
                     }
-                    let if_col_claims: Vec<F> = proof.if_col_claims.iter().map(|&x| fe(x)).collect();
+                    let if_col_claims: Vec<F> =
+                        proof.if_col_claims.iter().map(|&x| fe(x)).collect();
                     absorb_f(fs2, b"bitz-vm-if-cc", &if_col_claims);
-                    let r_if_lane: Vec<F> = (0..r2).map(|_| chal(fs2)).collect();
+                    let r_if_lane: Vec<F> = (0..shape.r2).map(|_| chal(fs2)).collect();
                     let eq_if = eq_table(&r_if_lane);
                     let mut if_w = Vec::new();
                     for s in 0..NUM_IF {
-                        for t in 0..l2 {
+                        for t in 0..shape.l2 {
                             push_elem_weights(
                                 &mut if_w,
-                                lay.if_off + s * l2 + t,
+                                shape.lay.if_off + s * shape.l2 + t,
                                 b_pows[s].mul(&eq_if[t]),
                                 &b_basis,
                             );
                         }
                     }
-                    let if_val = (0..l2)
+                    let if_val = (0..shape.l2)
                         .fold(F::zero(), |acc, t| acc.add(&eq_if[t].mul(&if_col_claims[t])));
                     let if_cm2_cl = LinearClaim {
                         weights: if_w,
@@ -3797,7 +4076,7 @@ pub fn verify_vm_bitz(
             let if_rs_alpha = chal(lig_fs);
             let if_rs_gamma = chal(lig_fs);
 
-            let mut z_if = vec![F::zero(); l1];
+            let mut z_if = vec![F::zero(); shape.l1];
             let mut bp = F::one();
             for s in 0..NUM_IF {
                 let row_base = if_col(s) * 32;
@@ -3806,15 +4085,25 @@ pub fn verify_vm_bitz(
                 }
                 bp = bp.mul(&captured_batch_if);
             }
-            let if_cm1_cl =
-                ring_switch_claim(&z_if, &if_col_claims, l1, l2, if_rs_alpha, if_rs_gamma);
+            let if_cm1_cl = ring_switch_claim(
+                &z_if,
+                &if_col_claims,
+                shape.l1,
+                shape.l2,
+                if_rs_alpha,
+                if_rs_gamma,
+            );
 
             Some((vec![cl1, cl2], vec![bw_lin, if_cm1_cl]))
         },
     )
-    .map_err(|e| VmError::PcsError(format!("{e}")))?;
+    .map_err(|_| VerifyError::PcsVerificationFailed)?;
 
-    Ok(ok)
+    if ok {
+        Ok(())
+    } else {
+        Err(VerifyError::ProofRejected)
+    }
 }
 
 #[cfg(test)]
@@ -3906,31 +4195,37 @@ mod tests {
         let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();
-        let ok = verify_vm_bitz(&prog, &stmt, &proof, AdmissionPolicy::Release128)
+        verify_vm_bitz(&prog, &stmt, &proof, AdmissionPolicy::Release128)
             .expect("verify_vm_bitz");
         let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "[bitz-vm-rv32im-64 Release128] log=({},{}) prove={prove_ms:.1}ms verify={verify_ms:.1}ms size={:.1} KiB ok={ok}",
+            "[bitz-vm-rv32im-64 Release128] log=({},{}) prove={prove_ms:.1}ms verify={verify_ms:.1}ms size={:.1} KiB ok=true",
             proof.log1,
             proof.log2,
             proof.approx_byte_size() as f64 / 1024.0
         );
-        assert!(ok);
 
         // Forgery: tampered final register MUST be rejected.
         let mut bad_stmt = stmt.clone();
         bad_stmt.expected_final_regs[28] = bad_stmt.expected_final_regs[28].wrapping_add(1);
-        assert!(!verify_vm_bitz(&prog, &bad_stmt, &proof, AdmissionPolicy::Release128).unwrap());
+        assert!(verify_vm_bitz(&prog, &bad_stmt, &proof, AdmissionPolicy::Release128).is_err());
 
         // Forgery: tampered gas_used MUST be rejected.
         let mut bad_gas = stmt.clone();
         bad_gas.expected_gas_used -= 1;
-        assert!(!verify_vm_bitz(&prog, &bad_gas, &proof, AdmissionPolicy::Release128).unwrap());
+        assert!(verify_vm_bitz(&prog, &bad_gas, &proof, AdmissionPolicy::Release128).is_err());
 
         // Forgery: tampered ROM timestamp out of range MUST be rejected.
         let mut bad_ts = proof.clone();
         bad_ts.final_rom_ts[0] = 65;
-        assert!(!verify_vm_bitz(&prog, &stmt, &bad_ts, AdmissionPolicy::Release128).unwrap());
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad_ts, AdmissionPolicy::Release128),
+            Err(VerifyError::FinalRomTsOutOfRange {
+                index: 0,
+                value: 65,
+                bound: 65,
+            })
+        );
     }
 
     #[test]
@@ -3948,7 +4243,7 @@ mod tests {
         assert_eq!(stmt.expected_final_regs[3], 0);
         let proof = prove_vm_bitz(&prog, &stmt, AdmissionPolicy::Release128, DEFAULT_GRIND_BITS)
             .expect("oog bitz prove");
-        assert!(verify_vm_bitz(&prog, &stmt, &proof, AdmissionPolicy::Release128).unwrap());
+        verify_vm_bitz(&prog, &stmt, &proof, AdmissionPolicy::Release128).expect("oog verify");
     }
 
     #[test]
@@ -3973,10 +4268,341 @@ mod tests {
             )
             .expect("rate prove");
             assert_eq!(proof.log_inv_rate, rate as u8);
-            assert!(verify_vm_bitz(&prog, &stmt, &proof, AdmissionPolicy::Release128).unwrap());
+            verify_vm_bitz(&prog, &stmt, &proof, AdmissionPolicy::Release128)
+                .expect("rate verify");
             let mut bad = proof.clone();
             bad.log_inv_rate = (rate + 1) as u8;
-            assert!(!verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128).unwrap());
+            assert!(verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128).is_err());
         }
+    }
+
+    fn small_bitz_fixture() -> (Program, Statement, BitzVmProof) {
+        let prog = Program::new(vec![
+            Instr::Addi {
+                rd: 1,
+                rs1: 0,
+                imm: 5,
+            },
+            Instr::Halt,
+        ])
+        .unwrap();
+        let (stmt, _) = simulate(&prog, 32, [0u32; 32], vec![], 0x2000, &[], u32::MAX).unwrap();
+        let proof = prove_vm_bitz(&prog, &stmt, AdmissionPolicy::Release128, DEFAULT_GRIND_BITS)
+            .expect("fixture prove");
+        (prog, stmt, proof)
+    }
+
+    #[test]
+    fn max_queries_covers_all_release128_rates_and_grind_bits() {
+        let mut worst = 0usize;
+        for rate in 1..=4usize {
+            for grind_bits in 0..=MAX_GRIND_BITS {
+                let q = select_queries(AdmissionPolicy::Release128, grind_bits, rate)
+                    .expect("select_queries");
+                if q > worst {
+                    worst = q;
+                }
+            }
+        }
+        assert!(
+            worst <= MAX_QUERIES as usize,
+            "worst legitimate Release128 query count {worst} exceeds MAX_QUERIES ({MAX_QUERIES})"
+        );
+    }
+
+    #[test]
+    fn statement_validate_rejects_oversized_cycles_and_public_ram() {
+        let prog = Program::new(vec![Instr::Halt]).unwrap();
+        let (base_stmt, _) =
+            simulate(&prog, 32, [0u32; 32], vec![], 0x2000, &[], u32::MAX).unwrap();
+
+        // 2^29 cycles exceeds MAX_LOG_CM2.
+        let mut too_many_cycles = base_stmt.clone();
+        too_many_cycles.num_cycles = 1usize << 29;
+        let err = too_many_cycles.validate(&prog).unwrap_err();
+        assert!(
+            matches!(err, VmError::InvalidStatement(ref m) if m.contains("MAX_LOG_CM2")),
+            "unexpected error for 2^29 cycles: {err:?}"
+        );
+
+        // 10^7 public RAM words exceeds MAX_PUBLIC_RAM_WORDS.
+        let mut too_many_ram = base_stmt.clone();
+        too_many_ram.public_initial_ram = vec![(0x1000, 0); 10_000_000];
+        let err = too_many_ram.validate(&prog).unwrap_err();
+        assert!(
+            matches!(err, VmError::InvalidStatement(ref m) if m.contains("MAX_PUBLIC_RAM_WORDS")),
+            "unexpected error for 10^7 public RAM words: {err:?}"
+        );
+    }
+
+    #[test]
+    fn verifier_rejects_hostile_queries_u32_max_under_1ms() {
+        let (prog, stmt, mut proof) = small_bitz_fixture();
+        proof.queries = u32::MAX;
+        let t0 = Instant::now();
+        let err = verify_vm_bitz(&prog, &stmt, &proof, AdmissionPolicy::Release128).unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(
+            err,
+            VerifyError::QueriesOutOfRange {
+                queries: u32::MAX,
+                max: MAX_QUERIES,
+            }
+        );
+        assert!(
+            elapsed.as_millis() < 1 || elapsed.as_secs_f64() < 0.005,
+            "hostile queries=u32::MAX took {elapsed:?} (expected < 1 ms)"
+        );
+    }
+
+    #[test]
+    fn verifier_shape_checks_all_error_variants() {
+        let (prog, stmt, proof) = small_bitz_fixture();
+
+        // Happy-path regression test.
+        verify_vm_bitz(&prog, &stmt, &proof, AdmissionPolicy::Release128)
+            .expect("honest fixture proof must verify");
+
+        // InvalidStatement
+        let mut bad_stmt = stmt.clone();
+        bad_stmt.num_cycles = 1usize << 29;
+        assert!(matches!(
+            verify_vm_bitz(&prog, &bad_stmt, &proof, AdmissionPolicy::Release128),
+            Err(VerifyError::InvalidStatement(_))
+        ));
+
+        // PrivateAdviceUnsupported
+        let mut adv_stmt = stmt.clone();
+        adv_stmt.advice_words = 1;
+        assert_eq!(
+            verify_vm_bitz(&prog, &adv_stmt, &proof, AdmissionPolicy::Release128),
+            Err(VerifyError::PrivateAdviceUnsupported { advice_words: 1 })
+        );
+
+        // CycleCountMismatch
+        let mut bad = proof.clone();
+        bad.num_cycles = 64;
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::CycleCountMismatch {
+                statement: 32,
+                proof: 64,
+            })
+        );
+
+        // InvalidCycleCount
+        let (small_stmt, _) =
+            simulate(&prog, 16, [0u32; 32], vec![], 0x2000, &[], u32::MAX).unwrap();
+        let mut small_proof = proof.clone();
+        small_proof.num_cycles = 16;
+        assert_eq!(
+            verify_vm_bitz(&prog, &small_stmt, &small_proof, AdmissionPolicy::Release128),
+            Err(VerifyError::InvalidCycleCount {
+                num_cycles: 16,
+                min: MIN_L2,
+            })
+        );
+
+        // QueriesOutOfRange (0)
+        let mut bad = proof.clone();
+        bad.queries = 0;
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::QueriesOutOfRange {
+                queries: 0,
+                max: MAX_QUERIES,
+            })
+        );
+
+        // GrindBitsOutOfRange
+        let mut bad = proof.clone();
+        bad.grind_bits = MAX_GRIND_BITS + 1;
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::GrindBitsOutOfRange {
+                grind_bits: MAX_GRIND_BITS + 1,
+                max: MAX_GRIND_BITS,
+            })
+        );
+
+        // GrindBitsMismatch
+        let mut bad = proof.clone();
+        bad.cm1_proof.grind_bits = proof.grind_bits + 1;
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::GrindBitsMismatch {
+                expected: proof.grind_bits,
+                cm1: proof.grind_bits + 1,
+                cm2: proof.grind_bits,
+            })
+        );
+
+        // DuplicateR1csPrime
+        let mut bad = proof.clone();
+        bad.sub_proofs[1].q = bad.sub_proofs[0].q;
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::DuplicateR1csPrime {
+                q: bad.sub_proofs[0].q,
+            })
+        );
+
+        // InterfaceClaimsLenMismatch
+        let mut bad = proof.clone();
+        bad.if_col_claims.pop();
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::InterfaceClaimsLenMismatch {
+                expected: 32,
+                got: 31,
+            })
+        );
+
+        // FinalRegTsLenMismatch
+        let mut bad = proof.clone();
+        bad.final_reg_ts.pop();
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::FinalRegTsLenMismatch {
+                expected: 32,
+                got: 31,
+            })
+        );
+
+        // FinalRomTsLenMismatch
+        let mut bad = proof.clone();
+        bad.final_rom_ts.pop();
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::FinalRomTsLenMismatch {
+                expected: prog.instrs.len(),
+                got: prog.instrs.len() - 1,
+            })
+        );
+
+        // FinalRamTsLenMismatch
+        let mut bad = proof.clone();
+        bad.pub_final_ram_ts.push(0);
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::FinalRamTsLenMismatch {
+                expected: 0,
+                got: 1,
+            })
+        );
+
+        // FinalRegTsOutOfRange
+        let mut bad = proof.clone();
+        bad.final_reg_ts[3] = (3 * 32 + 1) as u32;
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::FinalRegTsOutOfRange {
+                index: 3,
+                value: 97,
+                bound: 97,
+            })
+        );
+
+        // FinalRomTsOutOfRange
+        let mut bad = proof.clone();
+        bad.final_rom_ts[0] = 33;
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::FinalRomTsOutOfRange {
+                index: 0,
+                value: 33,
+                bound: 33,
+            })
+        );
+
+        // FinalRamTsOutOfRange (with a program/statement that has 1 public RAM word)
+        let ram_prog = Program::new(vec![Instr::Halt]).unwrap();
+        let (ram_stmt, _) =
+            simulate(&ram_prog, 32, [0u32; 32], vec![(0x1000, 7)], 0x2000, &[], u32::MAX).unwrap();
+        let mut ram_proof =
+            prove_vm_bitz(&ram_prog, &ram_stmt, AdmissionPolicy::Release128, DEFAULT_GRIND_BITS)
+                .unwrap();
+        ram_proof.pub_final_ram_ts[0] = 33;
+        assert_eq!(
+            verify_vm_bitz(&ram_prog, &ram_stmt, &ram_proof, AdmissionPolicy::Release128),
+            Err(VerifyError::FinalRamTsOutOfRange {
+                index: 0,
+                value: 33,
+                bound: 33,
+            })
+        );
+
+        // InvalidCodeRate
+        let mut bad = proof.clone();
+        bad.log_inv_rate = 5;
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::InvalidCodeRate { log_inv_rate: 5 })
+        );
+
+        // Log1Mismatch
+        let mut bad = proof.clone();
+        bad.log1 = proof.log1 + 1;
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::Log1Mismatch {
+                expected: proof.log1,
+                got: proof.log1 + 1,
+            })
+        );
+
+        // Log2Mismatch
+        let mut bad = proof.clone();
+        bad.log2 = proof.log2 + 1;
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::Log2Mismatch {
+                expected: proof.log2,
+                got: proof.log2 + 1,
+            })
+        );
+
+        // BitwiseRoundsLenMismatch
+        let mut bad = proof.clone();
+        let expected_bw = bad.bitwise_zc.rounds.len();
+        bad.bitwise_zc.rounds.pop();
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::BitwiseRoundsLenMismatch {
+                expected: expected_bw,
+                got: expected_bw - 1,
+            })
+        );
+
+        // BitwiseColClaimsLenMismatch
+        let mut bad = proof.clone();
+        bad.bitwise_zc.col_claims.pop();
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::BitwiseColClaimsLenMismatch {
+                expected: 32,
+                got: 31,
+            })
+        );
+
+        // GrandProductRoundsLenMismatch
+        let mut bad = proof.clone();
+        let expected_gp = bad.gp_proof.rounds.len();
+        bad.gp_proof.rounds.pop();
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::GrandProductRoundsLenMismatch {
+                expected: expected_gp,
+                got: expected_gp - 1,
+            })
+        );
+
+        // PolicyRejected (valid shape, too few queries for Release128)
+        let mut bad = proof.clone();
+        bad.queries = 1;
+        assert_eq!(
+            verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
+            Err(VerifyError::PolicyRejected)
+        );
     }
 }

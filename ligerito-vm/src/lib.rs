@@ -19,7 +19,10 @@ pub mod fast;
 pub mod isa;
 pub mod prover;
 
-pub use bitz_vm::{prove_vm_bitz, prove_vm_bitz_with_rate, verify_vm_bitz, BitzVmProof};
+pub use bitz_vm::{
+    prove_vm_bitz, prove_vm_bitz_with_rate, verify_vm_bitz, BitzVmProof, ValidatedProofShape,
+    VerifyError, MAX_LOG_CM2, MAX_PUBLIC_RAM_WORDS, MAX_QUERIES, MIN_LOG_CM2,
+};
 pub use elf::{build_minimal_rv32i_elf, decode_rv32i_word, encode_rv32i_word, ElfDataSegment};
 pub use fast::{FastMachine, FastRunResult};
 pub use isa::{execute, simulate, CycleRecord, ExecutionTrace, Instr, Program, Statement, VmError};

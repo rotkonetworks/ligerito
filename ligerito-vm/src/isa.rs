@@ -355,10 +355,41 @@ impl Statement {
         if self.program_digest != program.program_digest() {
             return Err(VmError::ProgramDigestMismatch);
         }
-        if self.num_cycles == 0 || !self.num_cycles.is_power_of_two() || self.num_cycles > (1 << 29) {
+        if self.public_initial_ram.len() > crate::bitz_vm::MAX_PUBLIC_RAM_WORDS {
+            return Err(VmError::InvalidStatement(format!(
+                "public_initial_ram length {} exceeds MAX_PUBLIC_RAM_WORDS ({})",
+                self.public_initial_ram.len(),
+                crate::bitz_vm::MAX_PUBLIC_RAM_WORDS
+            )));
+        }
+        if self.expected_public_final_ram.len() > crate::bitz_vm::MAX_PUBLIC_RAM_WORDS {
+            return Err(VmError::InvalidStatement(format!(
+                "expected_public_final_ram length {} exceeds MAX_PUBLIC_RAM_WORDS ({})",
+                self.expected_public_final_ram.len(),
+                crate::bitz_vm::MAX_PUBLIC_RAM_WORDS
+            )));
+        }
+        if self.num_cycles == 0 || !self.num_cycles.is_power_of_two() {
             return Err(VmError::InvalidStatement(
-                "num_cycles must be a positive power of two <= 2^29".into(),
+                "num_cycles must be a positive power of two".into(),
             ));
+        }
+        let cm2_log = crate::bitz_vm::cm2_log_for_shape(
+            self.num_cycles,
+            program.instrs.len(),
+            self.public_initial_ram.len(),
+        )
+        .ok_or_else(|| {
+            VmError::InvalidStatement(format!(
+                "cm2 layout overflows for num_cycles={}",
+                self.num_cycles
+            ))
+        })?;
+        if cm2_log > crate::bitz_vm::MAX_LOG_CM2 {
+            return Err(VmError::InvalidStatement(format!(
+                "cm2 log {cm2_log} exceeds MAX_LOG_CM2 ({})",
+                crate::bitz_vm::MAX_LOG_CM2
+            )));
         }
         if self.initial_regs[0] != 0 || self.expected_final_regs[0] != 0 {
             return Err(VmError::InvalidStatement("x0 must be 0".into()));
