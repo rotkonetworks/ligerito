@@ -30,10 +30,10 @@
 use crate::reed_solomon::ReedSolomon;
 use binary_fields::BinaryFieldElement;
 
-#[cfg(feature = "webgpu")]
+#[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "webgpu")]
+#[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
 use crate::gpu::{fft::GpuFft, GpuDevice};
 
 /// Compute backend selection strategy
@@ -111,7 +111,7 @@ impl Backend for CpuBackend {
 }
 
 /// GPU-accelerated backend (WebGPU)
-#[cfg(feature = "webgpu")]
+#[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
 pub struct GpuBackend {
     fft: Arc<Mutex<GpuFft>>,
     /// Fallback to CPU if GPU operations fail
@@ -120,7 +120,7 @@ pub struct GpuBackend {
     enabled: Arc<Mutex<bool>>,
 }
 
-#[cfg(feature = "webgpu")]
+#[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
 impl GpuBackend {
     /// Try to initialize GPU backend
     pub fn new() -> crate::Result<Self> {
@@ -146,7 +146,7 @@ impl GpuBackend {
     }
 }
 
-#[cfg(feature = "webgpu")]
+#[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
 impl Backend for GpuBackend {
     fn fft_inplace<F>(&self, data: &mut [F], twiddles: &[F], parallel: bool) -> crate::Result<()>
     where
@@ -195,7 +195,7 @@ impl Backend for GpuBackend {
 /// Backend implementation enum (avoids dyn trait object issues)
 pub enum BackendImpl {
     Cpu(CpuBackend),
-    #[cfg(feature = "webgpu")]
+    #[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
     Gpu(GpuBackend),
 }
 
@@ -206,7 +206,7 @@ impl Backend for BackendImpl {
     {
         match self {
             BackendImpl::Cpu(cpu) => cpu.fft_inplace(data, twiddles, parallel),
-            #[cfg(feature = "webgpu")]
+            #[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
             BackendImpl::Gpu(gpu) => gpu.fft_inplace(data, twiddles, parallel),
         }
     }
@@ -222,7 +222,7 @@ impl Backend for BackendImpl {
     {
         match self {
             BackendImpl::Cpu(cpu) => cpu.encode_cols(poly_mat, rs, parallel),
-            #[cfg(feature = "webgpu")]
+            #[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
             BackendImpl::Gpu(gpu) => gpu.encode_cols(poly_mat, rs, parallel),
         }
     }
@@ -230,7 +230,7 @@ impl Backend for BackendImpl {
     fn name(&self) -> &'static str {
         match self {
             BackendImpl::Cpu(cpu) => cpu.name(),
-            #[cfg(feature = "webgpu")]
+            #[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
             BackendImpl::Gpu(gpu) => gpu.name(),
         }
     }
@@ -264,7 +264,7 @@ impl BackendSelector {
         match hint {
             BackendHint::Cpu => BackendImpl::Cpu(CpuBackend),
             BackendHint::Gpu => {
-                #[cfg(feature = "webgpu")]
+                #[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
                 {
                     match GpuBackend::new() {
                         Ok(gpu) => {
@@ -287,7 +287,7 @@ impl BackendSelector {
             }
             BackendHint::Auto => {
                 // Auto selection logic: use GPU for n >= 20 if available
-                #[cfg(feature = "webgpu")]
+                #[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
                 {
                     match GpuBackend::new() {
                         Ok(gpu) => {

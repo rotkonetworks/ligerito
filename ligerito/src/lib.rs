@@ -125,6 +125,10 @@ pub mod prover;
 #[cfg(feature = "prover")]
 pub mod backend;
 
+// Static-dispatch resident commitment backend (CPU default, WebGPU optional)
+#[cfg(feature = "prover")]
+pub mod commit_backend;
+
 // WASM bindings (full - with serde/bincode for proof serialization)
 #[cfg(feature = "wasm")]
 pub mod wasm;
@@ -204,6 +208,10 @@ pub use prover::{
     prove_sha256, prove_with_evaluations, prove_with_post_commit_claims,
     prove_with_post_commit_linear_claims, prove_with_transcript,
 };
+#[cfg(feature = "prover")]
+pub use commit_backend::{CommitBackend, CpuCommitBackend, ResidentCommitment};
+#[cfg(feature = "webgpu")]
+pub use gpu::{CommitBufferPlan, DeviceLimits, GpuCommitment, GpuError, WebGpuCommitBackend};
 
 // Verifier exports (always available)
 pub use sumcheck_verifier::SumcheckError;

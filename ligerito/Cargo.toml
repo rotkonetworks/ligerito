@@ -122,13 +122,20 @@ wasm-raw = [
     "getrandom/custom",         # Custom random provider (seeded from JS)
 ]
 
-# WebGPU acceleration (optional, falls back to WASM if unavailable)
+# WebGPU acceleration (native Vulkan/Metal/DX12 and wasm32 WebGPU)
 webgpu = [
-    "wasm",
+    "std",
+    "prover",
     "wgpu",                     # WebGPU API
-    "pollster",                 # Async executor for WASM
-    "web-sys",                  # For console logging in WASM
-    "futures",                  # Async utilities
+    "pollster",                 # Synchronous native wrapper over async wgpu calls
+    "futures",                  # Async oneshot channels for buffer readback
+]
+
+# Browser WebGPU (wasm32 + wasm-bindgen bindings + WebGPU)
+webgpu-wasm = [
+    "webgpu",
+    "wasm",
+    "web-sys",
 ]
 
 # PolkaVM integration - not available in published crate

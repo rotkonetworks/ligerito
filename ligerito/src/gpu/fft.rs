@@ -364,8 +364,9 @@ mod tests {
     use super::*;
     use ligerito_binary_fields::{BinaryElem128, BinaryFieldElement};
 
-    #[tokio::test]
-    async fn test_gpu_fft_basic() {
+    #[test]
+    fn test_gpu_fft_basic() {
+        pollster::block_on(async {
         // Initialize GPU device
         let device = match GpuDevice::new().await {
             Ok(d) => d,
@@ -406,10 +407,12 @@ mod tests {
         // In binary fields, sum of n ones = n (if n is odd) or 0 (if n is even)
         // Since n=8 (even), first element should be 0
         // But this depends on the FFT implementation details
+        });
     }
 
-    #[tokio::test]
-    async fn test_gpu_fft_vs_cpu() {
+    #[test]
+    fn test_gpu_fft_vs_cpu() {
+        pollster::block_on(async {
         // Initialize GPU device
         let device = match GpuDevice::new().await {
             Ok(d) => d,
@@ -436,5 +439,6 @@ mod tests {
 
         // TODO: Compare with CPU FFT when available
         // For now, just verify it runs without crashing
+        });
     }
 }
