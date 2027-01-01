@@ -37,3 +37,10 @@ cargo run --offline --release -p ligerito-vm --example subword_byte_codec
 # 4. SectorLambda 8-bit BLC Krivine VM running reverse.Blc & John Tromp's 112-byte bf.Blc Brainfuck interpreter
 cargo run --offline --release -p ligerito-vm --example blc_brainfuck_vm
 ```
+
+## Differential Fuzzer (`simulate()` vs BitZ circuit)
+
+```bash
+VM_FUZZ_CASES=32 cargo test --release -p ligerito-vm --test differential
+```
+Generates random well-formed RV32IM programs (16..=256 instructions covering all 45 `Instr` variants), verifies `prove_vm_bitz_with_rate` / `verify_vm_bitz` at rates 1 and 3, and asserts mutated statements/proofs reject without panicking. Failures persist under `ligerito-vm/proptest-regressions/`.
