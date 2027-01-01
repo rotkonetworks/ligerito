@@ -23,6 +23,38 @@ pub fn get_fft_shader_source() -> String {
     format!("{}\n\n{}", BINARY_FIELD_SHADER, FFT_SHADER)
 }
 
+/// Partial evaluation + lift kernel body for GF(2^32) -> GF(2^128).
+pub const PROVER_LIFT_GF32_BODY: &str = include_str!("shaders/prover_lift_gf32.wgsl");
+
+/// Partial evaluation kernel body for GF(2^128) -> GF(2^128).
+pub const PROVER_LIFT_GF128_BODY: &str = include_str!("shaders/prover_lift_gf128.wgsl");
+
+/// Basis induction and gluing kernel body for GF(2^128).
+pub const PROVER_INDUCE_BASIS_BODY: &str = include_str!("shaders/prover_induce_basis.wgsl");
+
+/// Product sumcheck round reduction and LSB folding kernel body for GF(2^128).
+pub const PROVER_SUMCHECK_BODY: &str = include_str!("shaders/prover_sumcheck.wgsl");
+
+/// Combined shader (GF(2^128) field ops + GF32->GF128 partial_eval_lift).
+pub fn get_prover_lift_gf32_shader_source() -> String {
+    format!("{}\n\n{}", BINARY_FIELD_SHADER, PROVER_LIFT_GF32_BODY)
+}
+
+/// Combined shader (GF(2^128) field ops + GF128->GF128 partial_eval_lift).
+pub fn get_prover_lift_gf128_shader_source() -> String {
+    format!("{}\n\n{}", BINARY_FIELD_SHADER, PROVER_LIFT_GF128_BODY)
+}
+
+/// Combined shader (GF(2^128) field ops + basis induction and gluing).
+pub fn get_prover_induce_basis_shader_source() -> String {
+    format!("{}\n\n{}", BINARY_FIELD_SHADER, PROVER_INDUCE_BASIS_BODY)
+}
+
+/// Combined shader (GF(2^128) field ops + sumcheck reduce & fold).
+pub fn get_prover_sumcheck_shader_source() -> String {
+    format!("{}\n\n{}", BINARY_FIELD_SHADER, PROVER_SUMCHECK_BODY)
+}
+
 /// Combined shader (GF(2^128) field ops + non-systematic RS encoder).
 pub fn get_rs_encode_gf128_shader_source() -> String {
     format!("{}\n\n{}", BINARY_FIELD_SHADER, RS_ENCODE_GF128_BODY)

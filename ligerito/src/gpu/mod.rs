@@ -13,6 +13,9 @@ pub mod device;
 pub mod commit;
 
 #[cfg(feature = "webgpu")]
+pub mod prover;
+
+#[cfg(feature = "webgpu")]
 pub mod fft;
 
 #[cfg(feature = "webgpu")]
@@ -26,6 +29,9 @@ pub mod shaders;
 
 #[cfg(feature = "webgpu")]
 pub use commit::{GpuCommitment, WebGpuCommitBackend};
+
+#[cfg(feature = "webgpu")]
+pub use prover::{GpuProverError, WebGpuProver};
 
 #[cfg(feature = "webgpu")]
 pub use device::{CommitBufferPlan, DeviceLimits, GpuCapabilities, GpuDevice, GpuError};

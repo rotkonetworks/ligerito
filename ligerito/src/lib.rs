@@ -211,7 +211,7 @@ pub use prover::{
 #[cfg(feature = "prover")]
 pub use commit_backend::{CommitBackend, CpuCommitBackend, ResidentCommitment};
 #[cfg(feature = "webgpu")]
-pub use gpu::{CommitBufferPlan, DeviceLimits, GpuCommitment, GpuError, WebGpuCommitBackend};
+pub use gpu::{CommitBufferPlan, DeviceLimits, GpuCommitment, GpuError, GpuProverError, WebGpuCommitBackend, WebGpuProver};
 
 // Verifier exports (always available)
 pub use sumcheck_verifier::SumcheckError;

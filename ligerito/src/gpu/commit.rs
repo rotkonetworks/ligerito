@@ -200,7 +200,7 @@ pub(crate) fn collect_batch_sibling_flat_indices(
 /// Read back a `MAP_READ | COPY_DST` staging buffer asynchronously.
 ///
 /// Works on both native (`wgpu::Maintain::Wait`) and `wasm32` (browser microtask).
-async fn read_staging_buffer(
+pub(crate) async fn read_staging_buffer(
     device: &wgpu::Device,
     staging: &Buffer,
     size: u64,
@@ -553,6 +553,42 @@ impl WebGpuCommitBackend {
     where
         F: BinaryFieldElement + Send + Sync + Pod + 'static,
     {
+        if poly.len() != m.saturating_mul(n) {
+            return Err(GpuError::InvalidDimensions {
+                reason: "poly length does not equal m * n",
+            });
+        }
+        self.commit_inner_async(Some(bytemuck::cast_slice(poly)), None, m, n, rs)
+            .await
+    }
+
+    /// Commit to a polynomial that is **already resident** in a GPU buffer
+    /// (`src_buf[0 .. m * n * sizeof(F)]`), performing a GPU-to-GPU copy with
+    /// zero host/WASM round-trip.
+    pub async fn commit_resident_buffer_async<F>(
+        &self,
+        src_buf: &Buffer,
+        m: usize,
+        n: usize,
+        rs: &ReedSolomon<F>,
+    ) -> Result<GpuCommitment<F>, GpuError>
+    where
+        F: BinaryFieldElement + Send + Sync + Pod + 'static,
+    {
+        self.commit_inner_async(None, Some(src_buf), m, n, rs).await
+    }
+
+    async fn commit_inner_async<F>(
+        &self,
+        host_bytes: Option<&[u8]>,
+        gpu_src: Option<&Buffer>,
+        m: usize,
+        n: usize,
+        rs: &ReedSolomon<F>,
+    ) -> Result<GpuCommitment<F>, GpuError>
+    where
+        F: BinaryFieldElement + Send + Sync + Pod + 'static,
+    {
         let field = FieldKind::from_type::<F>()?;
         let block = rs.block_length();
 
@@ -566,15 +602,11 @@ impl WebGpuCommitBackend {
                 reason: "reed-solomon message_length/block_length mismatch",
             });
         }
-        if poly.len() != m.saturating_mul(n) {
-            return Err(GpuError::InvalidDimensions {
-                reason: "poly length does not equal m * n",
-            });
-        }
 
         let elem_bytes = field.elem_bytes();
         let plan = self.gpu.limits.plan_commit_buffers(block, n, elem_bytes)?;
         let log_block = block.trailing_zeros() as usize;
+        let msg_bytes = (m as u64) * (n as u64) * (elem_bytes as u64);
 
         // Allocate resident encoded matrix (WebGPU guarantees zero-initialization,
         // so parity rows `m..block` start at zero without uploading zeros).
@@ -584,9 +616,9 @@ impl WebGpuCommitBackend {
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        self.gpu
-            .queue
-            .write_buffer(&matrix_buf, 0, bytemuck::cast_slice(poly));
+        if let Some(bytes) = host_bytes {
+            self.gpu.queue.write_buffer(&matrix_buf, 0, bytes);
+        }
 
         // Allocate resident complete Merkle tree buffer (`2 * block - 1` nodes × 32 bytes).
         let merkle_buf = self.gpu.device.create_buffer(&BufferDescriptor {
@@ -806,6 +838,11 @@ impl WebGpuCommitBackend {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ligerito_resident_commit_encoder"),
             });
+
+        // Optional GPU-to-GPU copy from resident polynomial buffer.
+        if let Some(src) = gpu_src {
+            encoder.copy_buffer_to_buffer(src, 0, &matrix_buf, 0, msg_bytes);
+        }
 
         // Pass 1: pi_scale over message rows `0..m`.
         let (pi_wx, pi_wy) = self.gpu.limits.dispatch_2d((m as u64) * (n as u64))?;
