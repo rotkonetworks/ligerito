@@ -17,9 +17,34 @@ use binary_fields::BinaryFieldElement;
 use crate::sumcheck_polys::induce_sumcheck_poly_parallel_fast as induce_sumcheck_poly_auto;
 #[cfg(not(feature = "parallel"))]
 use crate::sumcheck_polys::induce_sumcheck_poly as induce_sumcheck_poly_auto;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 /// One sumcheck round on `Σ_x f(x)·g(x)`: absorb the round message, draw the
 /// challenge, bind the lsb variable of both tables.
+/// Optional per-stage wall-clock timing (`--features profile`, native only); compiles to nothing otherwise.
+#[cfg(all(feature = "profile", not(target_arch = "wasm32")))]
+mod prof {
+    use std::time::Instant;
+    pub struct Phase(Instant, &'static str);
+    pub fn start(name: &'static str) -> Phase {
+        Phase(Instant::now(), name)
+    }
+    impl Drop for Phase {
+        fn drop(&mut self) {
+            eprintln!("[profile]     lig: {:<34} {:>9.1} ms", self.1, self.0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+}
+#[cfg(not(all(feature = "profile", not(target_arch = "wasm32"))))]
+mod prof {
+    pub struct Phase;
+    #[inline(always)]
+    pub fn start(_: &'static str) -> Phase {
+        Phase
+    }
+}
+
 fn product_sumcheck_round<U: BinaryFieldElement>(
     f: &mut Vec<U>,
     g: &mut Vec<U>,
@@ -125,19 +150,49 @@ where
 
         let mut rho = Vec::with_capacity(k);
         for _ in 0..k {
-            let (mut s0, mut s1, mut s2) = (U::zero(), U::zero(), U::zero());
-            for (_, v_row, q_row) in &active_rows {
-                let (c0, c1, c2) = product_round_coeffs(v_row, q_row);
-                s0 = s0.add(&c0);
-                s1 = s1.add(&c1);
-                s2 = s2.add(&c2);
-            }
+            #[cfg(feature = "parallel")]
+            let (s0, s1, s2) = if active_rows.len() >= 16 {
+                active_rows
+                    .par_iter()
+                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                    .reduce(
+                        || (U::zero(), U::zero(), U::zero()),
+                        |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
+                    )
+            } else {
+                active_rows
+                    .iter()
+                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                    .fold((U::zero(), U::zero(), U::zero()), |a, b| {
+                        (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
+                    })
+            };
+            #[cfg(not(feature = "parallel"))]
+            let (s0, s1, s2) = active_rows
+                .iter()
+                .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                .fold((U::zero(), U::zero(), U::zero()), |a, b| {
+                    (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
+                });
             fs.absorb_elem(s0);
             fs.absorb_elem(s1);
             fs.absorb_elem(s2);
             let r = fs.get_challenge::<U>();
             eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
             rho.push(r);
+            #[cfg(feature = "parallel")]
+            if active_rows.len() >= 16 {
+                active_rows.par_iter_mut().for_each(|(_, v_row, q_row)| {
+                    fold_lsb_in_place(v_row, r);
+                    fold_lsb_in_place(q_row, r);
+                });
+            } else {
+                for (_, v_row, q_row) in &mut active_rows {
+                    fold_lsb_in_place(v_row, r);
+                    fold_lsb_in_place(q_row, r);
+                }
+            }
+            #[cfg(not(feature = "parallel"))]
             for (_, v_row, q_row) in &mut active_rows {
                 fold_lsb_in_place(v_row, r);
                 fold_lsb_in_place(q_row, r);
@@ -400,19 +455,49 @@ where
 
         let mut rho = Vec::with_capacity(k);
         for _ in 0..k {
-            let (mut s0, mut s1, mut s2) = (U::zero(), U::zero(), U::zero());
-            for (_, v_row, q_row) in &active_rows {
-                let (c0, c1, c2) = product_round_coeffs(v_row, q_row);
-                s0 = s0.add(&c0);
-                s1 = s1.add(&c1);
-                s2 = s2.add(&c2);
-            }
+            #[cfg(feature = "parallel")]
+            let (s0, s1, s2) = if active_rows.len() >= 16 {
+                active_rows
+                    .par_iter()
+                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                    .reduce(
+                        || (U::zero(), U::zero(), U::zero()),
+                        |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
+                    )
+            } else {
+                active_rows
+                    .iter()
+                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                    .fold((U::zero(), U::zero(), U::zero()), |a, b| {
+                        (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
+                    })
+            };
+            #[cfg(not(feature = "parallel"))]
+            let (s0, s1, s2) = active_rows
+                .iter()
+                .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                .fold((U::zero(), U::zero(), U::zero()), |a, b| {
+                    (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
+                });
             fs.absorb_elem(s0);
             fs.absorb_elem(s1);
             fs.absorb_elem(s2);
             let r = fs.get_challenge::<U>();
             eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
             rho.push(r);
+            #[cfg(feature = "parallel")]
+            if active_rows.len() >= 16 {
+                active_rows.par_iter_mut().for_each(|(_, v_row, q_row)| {
+                    fold_lsb_in_place(v_row, r);
+                    fold_lsb_in_place(q_row, r);
+                });
+            } else {
+                for (_, v_row, q_row) in &mut active_rows {
+                    fold_lsb_in_place(v_row, r);
+                    fold_lsb_in_place(q_row, r);
+                }
+            }
+            #[cfg(not(feature = "parallel"))]
             for (_, v_row, q_row) in &mut active_rows {
                 fold_lsb_in_place(v_row, r);
                 fold_lsb_in_place(q_row, r);
@@ -559,19 +644,23 @@ where
     }
 
     vcfg.absorb_into(&mut fs);
+    let p = prof::start("commit L0 (RS encode + merkle)");
     let wtns_0 = ligero_commit(
         poly,
         config.initial_dims.0,
         config.initial_dims.1,
         &config.initial_reed_solomon,
     );
+    drop(p);
     let cm_0_root = wtns_0.tree.get_root();
     let cm_0 = RecursiveLigeroCommitment {
         root: cm_0_root.clone(),
     };
     fs.absorb_root(&cm_0.root);
     let root_bytes = cm_0_root.root.unwrap_or([0u8; 32]);
+    let p = prof::start("select_claims (caller)");
     let (claims, aux) = select_claims(&mut fs, &root_bytes)?;
+    drop(p);
     if claims
         .iter()
         .any(|c| c.weights.iter().any(|(idx, _)| *idx >= poly.len()))
@@ -593,6 +682,7 @@ where
         let rho: Vec<U> = (0..config.initial_k).map(|_| fs.get_challenge()).collect();
         (partial_eval_lift(poly, &rho), rho, None)
     } else {
+        let _p_init = prof::start("initial sumcheck rounds+lift");
         let alphas: Vec<U> = (0..claims.len()).map(|_| fs.get_challenge()).collect();
         let k = config.initial_k;
         let row_width = 1usize << k;
@@ -627,19 +717,49 @@ where
 
         let mut rho = Vec::with_capacity(k);
         for _ in 0..k {
-            let (mut s0, mut s1, mut s2) = (U::zero(), U::zero(), U::zero());
-            for (_, v_row, q_row) in &active_rows {
-                let (c0, c1, c2) = product_round_coeffs(v_row, q_row);
-                s0 = s0.add(&c0);
-                s1 = s1.add(&c1);
-                s2 = s2.add(&c2);
-            }
+            #[cfg(feature = "parallel")]
+            let (s0, s1, s2) = if active_rows.len() >= 16 {
+                active_rows
+                    .par_iter()
+                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                    .reduce(
+                        || (U::zero(), U::zero(), U::zero()),
+                        |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
+                    )
+            } else {
+                active_rows
+                    .iter()
+                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                    .fold((U::zero(), U::zero(), U::zero()), |a, b| {
+                        (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
+                    })
+            };
+            #[cfg(not(feature = "parallel"))]
+            let (s0, s1, s2) = active_rows
+                .iter()
+                .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                .fold((U::zero(), U::zero(), U::zero()), |a, b| {
+                    (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
+                });
             fs.absorb_elem(s0);
             fs.absorb_elem(s1);
             fs.absorb_elem(s2);
             let r = fs.get_challenge::<U>();
             eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
             rho.push(r);
+            #[cfg(feature = "parallel")]
+            if active_rows.len() >= 16 {
+                active_rows.par_iter_mut().for_each(|(_, v_row, q_row)| {
+                    fold_lsb_in_place(v_row, r);
+                    fold_lsb_in_place(q_row, r);
+                });
+            } else {
+                for (_, v_row, q_row) in &mut active_rows {
+                    fold_lsb_in_place(v_row, r);
+                    fold_lsb_in_place(q_row, r);
+                }
+            }
+            #[cfg(not(feature = "parallel"))]
             for (_, v_row, q_row) in &mut active_rows {
                 fold_lsb_in_place(v_row, r);
                 fold_lsb_in_place(q_row, r);
@@ -654,12 +774,14 @@ where
         (v, rho, Some(q_residual))
     };
 
+    let p = prof::start("commit L1 (RS encode + merkle)");
     let wtns_1 = ligero_commit(
         &v,
         config.dims[0].0,
         config.dims[0].1,
         &config.reed_solomon_codes[0],
     );
+    drop(p);
     let cm_1 = RecursiveLigeroCommitment {
         root: wtns_1.tree.get_root(),
     };
@@ -672,6 +794,7 @@ where
     let queries = fs.get_distinct_queries(wtns_0.num_rows(), config.num_queries);
     let alpha = fs.get_challenge::<U>();
     let opened_rows: Vec<Vec<T>> = queries.iter().map(|&q| wtns_0.row(q)).collect();
+    let p = prof::start("induce sumcheck poly L0");
     let sks_vks: Vec<T> = eval_sk_at_vks(config.initial_dims.0);
     let (b_0, s_0) = induce_sumcheck_poly_auto(
         vcfg.initial_dim,
@@ -681,11 +804,14 @@ where
         &queries,
         alpha,
     );
+    drop(p);
     fs.absorb_elem(s_0);
+    let p = prof::start("merkle open L0");
     proof.initial_ligero_proof = Some(RecursiveLigeroProof {
         opened_rows,
         merkle_proof: wtns_0.tree.prove(&queries),
     });
+    drop(p);
 
     let mut basis = match eval_residual {
         None => b_0,
@@ -703,11 +829,13 @@ where
 
     for i in 0..config.recursive_steps {
         let mut rs = Vec::with_capacity(config.ks[i]);
+        let p = prof::start("recursive sumcheck rounds");
         for _ in 0..config.ks[i] {
             let (coeffs, r) = product_sumcheck_round(&mut v, &mut basis, &mut fs);
             sumcheck_transcript.push(coeffs);
             rs.push(r);
         }
+        drop(p);
 
         let rows = wtns_prev.num_rows();
 
@@ -730,12 +858,14 @@ where
             return Ok((proof, grind_nonces, aux));
         }
 
+        let p = prof::start("commit Lk (RS encode + merkle)");
         let wtns_next = ligero_commit(
             &v,
             config.dims[i + 1].0,
             config.dims[i + 1].1,
             &config.reed_solomon_codes[i + 1],
         );
+        drop(p);
         let cm_next = RecursiveLigeroCommitment {
             root: wtns_next.tree.get_root(),
         };

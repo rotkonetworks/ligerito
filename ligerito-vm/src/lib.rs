@@ -12,12 +12,16 @@
 //! - Unaudited engineering code. Not yet externally audited for high-value production custody.
 
 pub mod arith;
+pub mod bitz_vm;
 pub mod cs;
 pub mod elf;
+pub mod fast;
 pub mod isa;
 pub mod prover;
 
-pub use elf::{build_minimal_rv32i_elf, decode_rv32i_word, encode_rv32i_word};
+pub use bitz_vm::{prove_vm_bitz, prove_vm_bitz_with_rate, verify_vm_bitz, BitzVmProof};
+pub use elf::{build_minimal_rv32i_elf, decode_rv32i_word, encode_rv32i_word, ElfDataSegment};
+pub use fast::{FastMachine, FastRunResult};
 pub use isa::{execute, simulate, CycleRecord, ExecutionTrace, Instr, Program, Statement, VmError};
 pub use ligerito::AdmissionPolicy;
 pub use prover::{prove_vm, verify_vm, VmProof, ZkMode};
@@ -217,6 +221,7 @@ mod tests {
                     halted = true;
                     npc = pc;
                 }
+                _ => unreachable!("RV32M test helper should use simulate()"),
             }
             if ins.writes_rd() && d.rd != 0 {
                 regs[d.rd as usize] = wval;

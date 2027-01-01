@@ -94,6 +94,82 @@ pub fn is_prime_u64(n: u64) -> bool {
     true
 }
 
+/// Fast Barrett-reduction helper for a fixed prime `q >= 2`.
+///
+/// Assumes inputs to `add`, `sub`, and `mul` are already canonically reduced into `[0, q)`.
+#[derive(Clone, Copy, Debug)]
+pub struct FastMod64 {
+    pub q: u64,
+    shift: u32,
+    mu: u128,
+    use_barrett: bool,
+}
+
+impl FastMod64 {
+    pub fn new(q: u64) -> Self {
+        assert!(q >= 2, "modulus must be >= 2");
+        let shift = 64 - q.leading_zeros();
+        let (use_barrett, mu) = if shift <= 62 {
+            (true, (1u128 << (2 * shift)) / (q as u128))
+        } else {
+            (false, 0)
+        };
+        Self {
+            q,
+            shift,
+            mu,
+            use_barrett,
+        }
+    }
+
+    #[inline(always)]
+    pub fn add(&self, a: u64, b: u64) -> u64 {
+        debug_assert!(a < self.q && b < self.q);
+        let (s, ov) = a.overflowing_add(b);
+        if ov || s >= self.q {
+            s.wrapping_sub(self.q)
+        } else {
+            s
+        }
+    }
+
+    #[inline(always)]
+    pub fn sub(&self, a: u64, b: u64) -> u64 {
+        debug_assert!(a < self.q && b < self.q);
+        if a >= b {
+            a - b
+        } else {
+            a + (self.q - b)
+        }
+    }
+
+    #[inline(always)]
+    pub fn mul(&self, a: u64, b: u64) -> u64 {
+        debug_assert!(a < self.q && b < self.q);
+        if self.use_barrett {
+            let x = (a as u128) * (b as u128);
+            let q_est = ((x >> self.shift) * self.mu) >> self.shift;
+            let q128 = self.q as u128;
+            let mut rem = x - q_est * q128;
+            while rem >= q128 {
+                rem -= q128;
+            }
+            rem as u64
+        } else {
+            (((a as u128) * (b as u128)) % (self.q as u128)) as u64
+        }
+    }
+
+    #[inline(always)]
+    pub fn reduce_u64(&self, x: u64) -> u64 {
+        if x < self.q {
+            x
+        } else {
+            x % self.q
+        }
+    }
+}
+
 /// Deterministically sample a prime `q` from `seed` with `q <= max_q`, preferring `[2^61, min(2^62, max_q)]`.
 /// Guarantees `q * l1 < 2^128 - 1` whenever `max_q < (u128::MAX / l1)` (for `l1 <= 2^65`).
 pub fn sample_prime_below(seed: &[u8; 32], max_q: u64) -> u64 {
@@ -120,4 +196,41 @@ pub fn sample_prime_below(seed: &[u8; 32], max_q: u64) -> u64 {
         }
     }
     panic!("failed to sample prime in [{lower}, {upper}]");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_mod64_matches_reference() {
+        let primes = [3u64, 17, 65537, (1u64 << 61) - 1, (1u64 << 62) - 57];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for &q in &primes {
+            let fm = FastMod64::new(q);
+            let edges = [0u64, 1, 2 % q, (q - 2) % q, q - 1];
+            for &a in &edges {
+                for &b in &edges {
+                    assert_eq!(fm.add(a, b), mod_add(a, b, q));
+                    assert_eq!(fm.sub(a, b), mod_sub(a, b, q));
+                    assert_eq!(fm.mul(a, b), mod_mul(a, b, q));
+                }
+            }
+            for _ in 0..2000 {
+                let a = next() % q;
+                let b = next() % q;
+                assert_eq!(fm.add(a, b), mod_add(a, b, q));
+                assert_eq!(fm.sub(a, b), mod_sub(a, b, q));
+                assert_eq!(fm.mul(a, b), mod_mul(a, b, q));
+                let raw = next();
+                assert_eq!(fm.reduce_u64(raw), raw % q);
+            }
+        }
+    }
 }

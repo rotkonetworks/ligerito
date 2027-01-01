@@ -13,7 +13,10 @@
 use ligerito_binary_fields::{BinaryElem128 as F, BinaryFieldElement};
 
 use crate::cs::{fe, Cs, Lin, Var, ONE};
-use crate::isa::{ExecutionTrace, Program, Statement, VmError, NUM_OPCODES};
+use crate::isa::{ExecutionTrace, Program, Statement, VmError};
+
+// Legacy RV32I-only opcode selector width (RV32M uses the BitZ-native `bitz_vm` prover).
+const NUM_RV32I_OPCODES: usize = 37;
 
 // Opcode indices matching `isa::Instr::decode`.
 const OP_ADD: usize = 0;
@@ -345,7 +348,7 @@ fn alloc_is_zero(cs: &mut Cs, x: Var) -> Var {
 
 /// Sum of one-hot opcode selectors (linear combination with coefficient 1 each).
 #[inline]
-fn op_sum(sel_op: &[Var; NUM_OPCODES], ops: &[usize]) -> Lin {
+fn op_sum(sel_op: &[Var; NUM_RV32I_OPCODES], ops: &[usize]) -> Lin {
     let mut l = Lin::zero();
     for &op in ops {
         l = l.add_var(sel_op[op]);
@@ -369,6 +372,11 @@ pub fn synthesize_phase1(
     }
     let ts_bits = ts_bit_width(stmt.num_cycles);
     let num_prog = program.instrs.len();
+    if program.instrs.iter().any(|ins| ins.is_muldiv()) {
+        return Err(VmError::InvalidInstruction(
+            "RV32M programs require prove_vm_bitz / verify_vm_bitz".into(),
+        ));
+    }
     let mut prev_next_pc_var: Option<Var> = None;
     let mut prev_gas_bits: Option<[Var; 32]> = None;
     let mut prev_halted_var: Option<Var> = None;
@@ -383,6 +391,13 @@ pub fn synthesize_phase1(
 
     for t in 0..stmt.num_cycles {
         let rec = trace.map(|tr| &tr.cycles[t]);
+        if let Some(r) = rec {
+            if r.instr.is_muldiv() {
+                return Err(VmError::InvalidInstruction(
+                    "RV32M instructions require the BitZ-native prover (prove_vm_bitz)".into(),
+                ));
+            }
+        }
 
         // 1. PC and ROM fetch
         let pc_val = rec.map_or(program.entry_pc, |r| r.pc);
@@ -420,9 +435,9 @@ pub fn synthesize_phase1(
         let rs2_u8 = decoded.map_or(0, |d| d.rs2);
         let imm_u32 = decoded.map_or(0, |d| d.imm);
 
-        let mut sel_op = [0usize; NUM_OPCODES];
+        let mut sel_op = [0usize; NUM_RV32I_OPCODES];
         let mut op_enc_lin = Lin::zero();
-        for k in 0..NUM_OPCODES {
+        for k in 0..NUM_RV32I_OPCODES {
             let s = cs.alloc_bit(rec.is_some() && op_idx == k);
             sel_op[k] = s;
             op_enc_lin = op_enc_lin.add_scaled(s, fe(k as u128));

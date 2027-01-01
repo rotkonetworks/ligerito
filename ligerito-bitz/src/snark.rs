@@ -11,11 +11,13 @@
 //!    [`IntegerR1cs::public_bindings`] binds `(var, per_lane_values)` directly inside the zerocheck!
 
 use ligerito::{AdmissionPolicy, Transcript};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::pcs::{BitzError, BitzMultiClaimProof, BitzPcs, PostCommitClaim};
-use crate::prime::{i128_to_mod, mod_add, mod_inv, mod_mul, mod_sub, sample_prime_below};
+use crate::prime::{i128_to_mod, mod_add, mod_inv, mod_mul, mod_sub, sample_prime_below, FastMod64};
 
 /// Sparse row constraint over the `rows_f` witness variables of one SIMD lane:
 /// `(const_a + sum a_i * f[i]) * (const_b + sum b_j * f[j]) = (const_c + sum c_k * f[k])`.
@@ -76,16 +78,16 @@ impl IntegerR1csProof {
     }
 }
 
-struct PrimeFs {
-    state: [u8; 32],
+pub struct PrimeFs {
+    pub state: [u8; 32],
 }
 
 impl PrimeFs {
-    fn from_seed(seed: [u8; 32]) -> Self {
+    pub fn from_seed(seed: [u8; 32]) -> Self {
         Self { state: seed }
     }
 
-    fn absorb(&mut self, label: &[u8], data: &[u8]) {
+    pub fn absorb(&mut self, label: &[u8], data: &[u8]) {
         let mut h = Sha256::new();
         h.update(self.state);
         h.update(label);
@@ -93,7 +95,7 @@ impl PrimeFs {
         self.state = h.finalize().into();
     }
 
-    fn challenge_u64(&mut self, q: u64) -> u64 {
+    pub fn challenge_u64(&mut self, q: u64) -> u64 {
         let mut h = Sha256::new();
         h.update(b"chal");
         h.update(self.state);
@@ -146,25 +148,24 @@ fn interp_deg3_q(evals: &[u64; 4], r: u64, q: u64) -> u64 {
     out
 }
 
-fn fold_q(arr: &[u64], r: u64, q: u64) -> Vec<u64> {
-    let half = arr.len() / 2;
-    let one_m = mod_sub(1, r, q);
-    let mut out = Vec::with_capacity(half);
-    for i in 0..half {
-        out.push(mod_add(
-            mod_mul(arr[2 * i], one_m, q),
-            mod_mul(arr[2 * i + 1], r, q),
-            q,
-        ));
+fn fold_q_fast(arr: &[u64], r: u64, fm: &FastMod64) -> Vec<u64> {
+    let one_m = fm.sub(1, r);
+    #[cfg(feature = "parallel")]
+    if arr.len() / 2 >= 2048 {
+        return arr
+            .par_chunks_exact(2)
+            .map(|p| fm.add(fm.mul(p[0], one_m), fm.mul(p[1], r)))
+            .collect();
     }
-    out
+    arr.chunks_exact(2)
+        .map(|p| fm.add(fm.mul(p[0], one_m), fm.mul(p[1], r)))
+        .collect()
 }
 
-fn eval_lc(const_term: i128, lc: &[(usize, i128)], lane_f: impl Fn(usize) -> u64, q: u64) -> u64 {
-    let mut acc = i128_to_mod(const_term, q);
-    for &(var, coeff) in lc {
-        let c = i128_to_mod(coeff, q);
-        acc = mod_add(acc, mod_mul(c, lane_f(var), q), q);
+fn eval_lc_fast(const_mod: u64, lc: &[(usize, u64)], lane_f: impl Fn(usize) -> u64, fm: &FastMod64) -> u64 {
+    let mut acc = const_mod;
+    for &(var, c) in lc {
+        acc = fm.add(acc, fm.mul(c, lane_f(var)));
     }
     acc
 }
@@ -186,7 +187,7 @@ impl IntegerR1cs {
         self.total_constraints().max(1).next_power_of_two()
     }
 
-    fn instance_digest(&self) -> [u8; 32] {
+    pub fn instance_digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(b"bitz-r1cs-instance-v2");
         h.update((self.rows_f as u64).to_le_bytes());
@@ -224,7 +225,7 @@ impl IntegerR1cs {
         h.finalize().into()
     }
 
-    fn derive_dual_primes(
+    pub fn derive_dual_primes(
         &self,
         root: &[u8; 32],
         context: &[u8],
@@ -323,7 +324,7 @@ impl IntegerR1cs {
         }
     }
 
-    fn prove_one_prime(
+    pub fn prove_one_prime(
         &self,
         f: &[u64],
         q: u64,
@@ -334,11 +335,17 @@ impl IntegerR1cs {
         let log_c = m_c.trailing_zeros() as usize;
         let log_l = l2.trailing_zeros() as usize;
 
+        let fm = FastMod64::new(q);
         let mut az = vec![0u64; m_c * l2];
         let mut bz = vec![0u64; m_c * l2];
         let mut cz = vec![0u64; m_c * l2];
 
-        for (r, row) in self.rows.iter().enumerate() {
+        let num_rows = self.rows.len();
+        let eval_row = |((r, row), (az_r, (bz_r, cz_r))): (
+            (usize, &R1csRow),
+            (&mut [u64], (&mut [u64], &mut [u64])),
+        )|
+         -> Result<(), BitzError> {
             for &(var, _) in row.a.iter().chain(row.b.iter()).chain(row.c.iter()) {
                 if var >= self.rows_f {
                     return Err(BitzError::InvalidParams(format!(
@@ -347,28 +354,68 @@ impl IntegerR1cs {
                     )));
                 }
             }
+            let ca = i128_to_mod(row.const_a, q);
+            let cb = i128_to_mod(row.const_b, q);
+            let cc = i128_to_mod(row.const_c, q);
+            let la: Vec<(usize, u64)> = row.a.iter().map(|&(v, k)| (v, i128_to_mod(k, q))).collect();
+            let lb: Vec<(usize, u64)> = row.b.iter().map(|&(v, k)| (v, i128_to_mod(k, q))).collect();
+            let lc: Vec<(usize, u64)> = row.c.iter().map(|&(v, k)| (v, i128_to_mod(k, q))).collect();
             for c in 0..l2 {
-                let a = eval_lc(row.const_a, &row.a, |v| f[v * l2 + c] % q, q);
-                let b = eval_lc(row.const_b, &row.b, |v| f[v * l2 + c] % q, q);
-                let cv = eval_lc(row.const_c, &row.c, |v| f[v * l2 + c] % q, q);
-                if mod_mul(a, b, q) != cv {
+                let a = eval_lc_fast(ca, &la, |v| fm.reduce_u64(f[v * l2 + c]), &fm);
+                let b = eval_lc_fast(cb, &lb, |v| fm.reduce_u64(f[v * l2 + c]), &fm);
+                let cv = eval_lc_fast(cc, &lc, |v| fm.reduce_u64(f[v * l2 + c]), &fm);
+                if fm.mul(a, b) != cv {
                     return Err(BitzError::InvalidParams(format!(
                         "constraint {r} unsatisfied in lane {c} (mod {q})"
                     )));
                 }
-                az[r * l2 + c] = a;
-                bz[r * l2 + c] = b;
-                cz[r * l2 + c] = cv;
+                az_r[c] = a;
+                bz_r[c] = b;
+                cz_r[c] = cv;
             }
+            Ok(())
+        };
+        #[cfg(feature = "parallel")]
+        if num_rows >= 8 {
+            self.rows
+                .par_iter()
+                .enumerate()
+                .zip(
+                    az[..num_rows * l2]
+                        .par_chunks_mut(l2)
+                        .zip(bz[..num_rows * l2].par_chunks_mut(l2).zip(cz[..num_rows * l2].par_chunks_mut(l2))),
+                )
+                .try_for_each(eval_row)?;
+        } else {
+            self.rows
+                .iter()
+                .enumerate()
+                .zip(
+                    az[..num_rows * l2]
+                        .chunks_mut(l2)
+                        .zip(bz[..num_rows * l2].chunks_mut(l2).zip(cz[..num_rows * l2].chunks_mut(l2))),
+                )
+                .try_for_each(eval_row)?;
         }
+        #[cfg(not(feature = "parallel"))]
+        self.rows
+            .iter()
+            .enumerate()
+            .zip(
+                az[..num_rows * l2]
+                    .chunks_mut(l2)
+                    .zip(bz[..num_rows * l2].chunks_mut(l2).zip(cz[..num_rows * l2].chunks_mut(l2))),
+            )
+            .try_for_each(eval_row)?;
+
         for (k, pb) in self.public_bindings.iter().enumerate() {
             if pb.values.len() != l2 || pb.var >= self.rows_f {
                 return Err(BitzError::InvalidParams("invalid public binding".into()));
             }
-            let r = self.rows.len() + k;
+            let r = num_rows + k;
             for c in 0..l2 {
-                let got = f[pb.var * l2 + c] % q;
-                let exp = pb.values[c] % q;
+                let got = fm.reduce_u64(f[pb.var * l2 + c]);
+                let exp = fm.reduce_u64(pb.values[c]);
                 if got != exp {
                     return Err(BitzError::InvalidParams(format!(
                         "public binding var {} unsatisfied in lane {c}: got {got}, expected {exp}",
@@ -391,8 +438,7 @@ impl IntegerR1cs {
 
         for _ in 0..n_vars {
             let half = eq.len() / 2;
-            let mut evals = [0u64; 4];
-            for i in 0..half {
+            let eval_pair = |i: usize| -> [u64; 3] {
                 let a0 = az[2 * i];
                 let a1 = az[2 * i + 1];
                 let b0 = bz[2 * i];
@@ -401,21 +447,42 @@ impl IntegerR1cs {
                 let c1 = cz[2 * i + 1];
                 let e0 = eq[2 * i];
                 let e1 = eq[2 * i + 1];
-                let da = mod_sub(a1, a0, q);
-                let db = mod_sub(b1, b0, q);
-                let dc = mod_sub(c1, c0, q);
-                let de = mod_sub(e1, e0, q);
-                let (mut a, mut b, mut c, mut e) = (a0, b0, c0, e0);
-                for x in 0..4 {
-                    let term = mod_mul(e, mod_sub(mod_mul(a, b, q), c, q), q);
-                    evals[x] = mod_add(evals[x], term, q);
-                    a = mod_add(a, da, q);
-                    b = mod_add(b, db, q);
-                    c = mod_add(c, dc, q);
-                    e = mod_add(e, de, q);
-                }
-            }
-            debug_assert_eq!(mod_add(evals[0], evals[1], q), claim);
+                let da = fm.sub(a1, a0);
+                let db = fm.sub(b1, b0);
+                let dc = fm.sub(c1, c0);
+                let de = fm.sub(e1, e0);
+                let t0 = fm.mul(e0, fm.sub(fm.mul(a0, b0), c0));
+                let a2 = fm.add(a1, da);
+                let b2 = fm.add(b1, db);
+                let c2 = fm.add(c1, dc);
+                let e2 = fm.add(e1, de);
+                let t2 = fm.mul(e2, fm.sub(fm.mul(a2, b2), c2));
+                let a3 = fm.add(a2, da);
+                let b3 = fm.add(b2, db);
+                let c3 = fm.add(c2, dc);
+                let e3 = fm.add(e2, de);
+                let t3 = fm.mul(e3, fm.sub(fm.mul(a3, b3), c3));
+                [t0, t2, t3]
+            };
+            #[cfg(feature = "parallel")]
+            let acc3 = if half >= 1024 {
+                (0..half).into_par_iter().map(eval_pair).reduce(
+                    || [0u64; 3],
+                    |x, y| [fm.add(x[0], y[0]), fm.add(x[1], y[1]), fm.add(x[2], y[2])],
+                )
+            } else {
+                (0..half).map(eval_pair).fold(
+                    [0u64; 3],
+                    |x, y| [fm.add(x[0], y[0]), fm.add(x[1], y[1]), fm.add(x[2], y[2])],
+                )
+            };
+            #[cfg(not(feature = "parallel"))]
+            let acc3 = (0..half).map(eval_pair).fold(
+                [0u64; 3],
+                |x, y| [fm.add(x[0], y[0]), fm.add(x[1], y[1]), fm.add(x[2], y[2])],
+            );
+            let evals = [acc3[0], fm.sub(claim, acc3[0]), acc3[1], acc3[2]];
+            debug_assert_eq!(fm.add(evals[0], evals[1]), claim);
             for &ev in &evals {
                 fs.absorb(b"sc-round", &ev.to_le_bytes());
             }
@@ -424,10 +491,10 @@ impl IntegerR1cs {
             rounds.push(evals);
             r_pts.push(rj);
 
-            az = fold_q(&az, rj, q);
-            bz = fold_q(&bz, rj, q);
-            cz = fold_q(&cz, rj, q);
-            eq = fold_q(&eq, rj, q);
+            az = fold_q_fast(&az, rj, &fm);
+            bz = fold_q_fast(&bz, rj, &fm);
+            cz = fold_q_fast(&cz, rj, &fm);
+            eq = fold_q_fast(&eq, rj, &fm);
         }
 
         let a_val = az[0];
@@ -458,7 +525,7 @@ impl IntegerR1cs {
         ))
     }
 
-    fn verify_one_prime(
+    pub fn verify_one_prime(
         &self,
         sp: &ZerocheckSubProof,
         expected_q: u64,

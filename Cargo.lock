@@ -1634,10 +1634,12 @@ dependencies = [
 name = "ligerito-bitz"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.2.17",
  "hex",
  "ligerito",
  "ligerito-binary-fields",
  "rand 0.8.8",
+ "rayon",
  "serde",
  "sha2",
  "thiserror 1.0.69",
@@ -1677,10 +1679,13 @@ dependencies = [
 name = "ligerito-vm"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.2.17",
  "hex",
  "ligerito",
  "ligerito-binary-fields",
+ "ligerito-bitz",
  "rand 0.8.8",
+ "rayon",
  "serde",
  "sha2",
  "thiserror 1.0.69",

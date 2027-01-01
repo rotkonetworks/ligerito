@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 
 use ligerito::LinearClaim;
 use ligerito_binary_fields::{BinaryElem128 as F, BinaryElem32 as T, BinaryFieldElement};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 #[inline]
 pub fn fe(v: u128) -> F {
@@ -54,18 +56,38 @@ fn echelon() -> &'static Vec<(u128, u128, u32)> {
     })
 }
 
+fn decomp_table() -> &'static [[u128; 256]; 16] {
+    static TBL: OnceLock<[[u128; 256]; 16]> = OnceLock::new();
+    TBL.get_or_init(|| {
+        let ech = echelon();
+        let mut tbl = [[0u128; 256]; 16];
+        for byte_idx in 0..16 {
+            for v in 0..256 {
+                let mut cur = (v as u128) << (8 * byte_idx);
+                let mut c = 0u128;
+                for &(rv, rc, pivot) in ech {
+                    let bit = (cur >> pivot) & 1;
+                    let mask = 0u128.wrapping_sub(bit);
+                    cur ^= rv & mask;
+                    c ^= rc & mask;
+                }
+                debug_assert_eq!(cur, 0);
+                tbl[byte_idx][v] = c;
+            }
+        }
+        tbl
+    })
+}
+
 /// Decompose `x in GF(2^128)` into 4 `u32` words representing the 128 bits `c_{d, u}`
 /// such that `x = sum_{d=0..4} sum_{u=0..32} c_{d, u} * lift(e_u) * beta_d`.
 pub fn decompose_bits_128(x: F) -> [u32; 4] {
-    let mut v = val(x);
+    let tbl = decomp_table();
+    let bytes = val(x).to_le_bytes();
     let mut c = 0u128;
-    for &(rv, rc, pivot) in echelon() {
-        let bit = (v >> pivot) & 1;
-        let mask = 0u128.wrapping_sub(bit);
-        v ^= rv & mask;
-        c ^= rc & mask;
+    for i in 0..16 {
+        c ^= tbl[i][bytes[i] as usize];
     }
-    debug_assert_eq!(v, 0);
     [c as u32, (c >> 32) as u32, (c >> 64) as u32, (c >> 96) as u32]
 }
 
@@ -79,15 +101,26 @@ pub fn pack_bits_matrix(bits: &[u8], l1: usize, l2: usize, target_len: usize) ->
     let used = l1 * cols_packed;
     assert!(target_len >= used && target_len.is_power_of_two());
     let mut out = vec![T::zero(); target_len];
-    for i in 0..l1 {
+    let pack_row = |i: usize, dst: &mut [T]| {
         let row = &bits[i * l2..(i + 1) * l2];
         for k in 0..cols_packed {
             let mut word = 0u32;
             for b in 0..32 {
                 word |= ((row[k * 32 + b] & 1) as u32) << b;
             }
-            out[i * cols_packed + k] = T::from(word);
+            dst[k] = T::from(word);
         }
+    };
+    #[cfg(feature = "parallel")]
+    if l1 >= 64 {
+        out[..used]
+            .par_chunks_mut(cols_packed)
+            .enumerate()
+            .for_each(|(i, dst)| pack_row(i, dst));
+        return out;
+    }
+    for (i, dst) in out[..used].chunks_mut(cols_packed).enumerate() {
+        pack_row(i, dst);
     }
     out
 }
@@ -127,8 +160,10 @@ pub fn ring_switch_claim(
     }
 
     // Row weights from bit-decomposed `z`.
-    let mut row_w = Vec::with_capacity(l1);
-    for &zi in z {
+    let compute_row_w = |&zi: &F| -> F {
+        if zi == F::zero() {
+            return F::zero();
+        }
         let words = decompose_bits_128(zi);
         let mut acc = F::zero();
         for d in 0..4 {
@@ -139,12 +174,23 @@ pub fn ring_switch_claim(
                 w &= w - 1;
             }
         }
-        row_w.push(acc);
-    }
+        acc
+    };
+    #[cfg(feature = "parallel")]
+    let row_w: Vec<F> = if l1 >= 1024 {
+        z.par_iter().map(compute_row_w).collect()
+    } else {
+        z.iter().map(compute_row_w).collect()
+    };
+    #[cfg(not(feature = "parallel"))]
+    let row_w: Vec<F> = z.iter().map(compute_row_w).collect();
 
     // Combined claim weights over packed `P[i * cols_packed + k]`.
     let mut weights = Vec::with_capacity(l1 * cols_packed);
     for (i, &rw) in row_w.iter().enumerate() {
+        if rw == F::zero() {
+            continue;
+        }
         for (k, &ak) in a_pows.iter().enumerate() {
             let w = rw.mul(&ak);
             if w != F::zero() {
@@ -178,4 +224,31 @@ pub fn ring_switch_claim(
     }
 
     LinearClaim { weights, value }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decompose_table_roundtrips() {
+        let b = beta();
+        let mut s = 0x1234_5678_9abc_def0_fedc_ba98_7654_3210u128;
+        let mut samples = vec![0u128, 1, 2, 3, u128::MAX, 1u128 << 64, 1u128 << 127];
+        for _ in 0..500 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            samples.push(s);
+        }
+        for raw in samples {
+            let x = fe(raw);
+            let words = decompose_bits_128(x);
+            let mut recon = F::zero();
+            for d in 0..4 {
+                recon = recon.add(&F::from(T::from(words[d])).mul(&b[d]));
+            }
+            assert_eq!(recon, x, "mismatch for {raw:#x}");
+        }
+    }
 }

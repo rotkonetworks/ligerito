@@ -13,17 +13,19 @@
 //!   claims in **1 single `GrindedLigeritoProof`**!
 
 use ligerito::{
-    admit, prove_grinded_with_post_commit_linear_claims, prover_config_narrow_r8,
-    queries_for_bits_udr_grinded, verifier_config_narrow_r8,
+    admit, prove_grinded_with_post_commit_linear_claims, prover_config_narrow_with_rate,
+    queries_for_bits_udr_grinded, verifier_config_narrow_with_rate,
     verify_grinded_with_post_commit_linear_claims, AdmissionPolicy, FiatShamir,
     GrindedLigeritoProof, LinearClaim, Transcript,
 };
 use ligerito_binary_fields::{BinaryElem128 as F, BinaryElem32 as T};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::gkr::{
-    absorb_f, challenge, generator, pow_u128, prove_batched_grand_product,
+    absorb_f, build_nibbles_16, challenge, pow_g, prove_batched_grand_product_with_nibbles,
     verify_batched_grand_product, GkrGrandProductProof,
 };
 use crate::prime::{is_prime_u64, mod_add, mod_mul};
@@ -71,10 +73,34 @@ pub struct BitzMultiClaimProof {
     pub r1: usize,
     pub r2: usize,
     pub log_poly: u32,
+    pub log_inv_rate: u8,
     pub queries: u32,
     pub grind_bits: u32,
     pub openings: Vec<BitzClaimOpening>,
     pub pcs: GrindedLigeritoProof<T, F>,
+}
+
+/// Optional per-phase wall-clock timing (`--features profile`, native only); compiles to nothing otherwise.
+#[cfg(all(feature = "profile", not(target_arch = "wasm32")))]
+pub(crate) mod prof {
+    use std::time::Instant;
+    pub struct Phase(Instant, &'static str);
+    pub fn start(name: &'static str) -> Phase {
+        Phase(Instant::now(), name)
+    }
+    impl Drop for Phase {
+        fn drop(&mut self) {
+            eprintln!("[profile]   pcs: {:<26} {:>9.1} ms", self.1, self.0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+}
+#[cfg(not(all(feature = "profile", not(target_arch = "wasm32"))))]
+pub(crate) mod prof {
+    pub struct Phase;
+    #[inline(always)]
+    pub fn start(_: &'static str) -> Phase {
+        Phase
+    }
 }
 
 impl BitzMultiClaimProof {
@@ -98,6 +124,7 @@ pub struct BitzTensorIpProof {
     pub r1: usize,
     pub r2: usize,
     pub log_poly: u32,
+    pub log_inv_rate: u8,
     pub queries: u32,
     pub grind_bits: u32,
     pub col_mu: Vec<u128>,
@@ -154,9 +181,11 @@ pub fn bitify_matrix(
     }
     let limit = 1u64 << bits_per_elem;
     let mut bits = vec![0u8; l1 * l2];
-    for r in 0..rows_f {
+    let chunk_size = bits_per_elem * l2;
+    let fill_row = |(r, dst): (usize, &mut [u8])| -> Result<(), BitzError> {
+        let src = &f[r * l2..(r + 1) * l2];
         for c in 0..l2 {
-            let v = f[r * l2 + c];
+            let v = src[c];
             if v >= limit {
                 return Err(BitzError::RangeViolation {
                     value: v,
@@ -164,9 +193,24 @@ pub fn bitify_matrix(
                 });
             }
             for b in 0..bits_per_elem {
-                bits[(r * bits_per_elem + b) * l2 + c] = ((v >> b) & 1) as u8;
+                dst[b * l2 + c] = ((v >> b) & 1) as u8;
             }
         }
+        Ok(())
+    };
+    #[cfg(feature = "parallel")]
+    if rows_f >= 16 {
+        bits[..rows_f * chunk_size]
+            .par_chunks_mut(chunk_size)
+            .enumerate()
+            .try_for_each(fill_row)?;
+        return Ok(bits);
+    }
+    for (r, dst) in bits[..rows_f * chunk_size]
+        .chunks_mut(chunk_size)
+        .enumerate()
+    {
+        fill_row((r, dst))?;
     }
     Ok(bits)
 }
@@ -192,16 +236,30 @@ fn effective_grind_bits(policy: AdmissionPolicy, grind_bits: u32) -> u32 {
     }
 }
 
-fn select_queries(policy: AdmissionPolicy, grind_bits: u32) -> Result<usize, BitzError> {
+fn select_queries_for_rate(
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+    log_inv_rate: usize,
+) -> Result<usize, BitzError> {
+    if !(1..=4).contains(&log_inv_rate) {
+        return Err(BitzError::InvalidParams(format!(
+            "log_inv_rate {log_inv_rate} must be in 1..=4"
+        )));
+    }
     let target = match policy {
         AdmissionPolicy::Release128 => 128.0,
         AdmissionPolicy::Release100 => 101.0,
         AdmissionPolicy::Experimental => 80.0,
     };
     let eff_grind = effective_grind_bits(policy, grind_bits);
-    let q = queries_for_bits_udr_grinded(LOG_INV_RATE, target, eff_grind)
+    let q = queries_for_bits_udr_grinded(log_inv_rate, target, eff_grind)
         .ok_or_else(|| BitzError::InvalidParams("cannot satisfy security target with grind_bits".into()))?;
     Ok(q.max(1))
+}
+
+#[cfg(test)]
+fn select_queries(policy: AdmissionPolicy, grind_bits: u32) -> Result<usize, BitzError> {
+    select_queries_for_rate(policy, grind_bits, LOG_INV_RATE)
 }
 
 fn validate_prime_no_overflow(q: u64, l1: usize) -> Result<(), BitzError> {
@@ -235,6 +293,258 @@ fn absorb_claim_params(fs: &mut FiatShamir, q: u64, mu: u64, v1: &[u64], v2: &[u
 pub struct BitzPcs;
 
 impl BitzPcs {
+    /// Commit to `f` (`rows_f x l2` `B`-bit integers) via Ligerito **FIRST** using a configurable
+    /// code rate `2^-log_inv_rate` (`log_inv_rate in 1..=4`), absorb the Merkle `root`, invoke
+    /// `make_claims(bits, fs, root)`, and close all claims in **1 single `GrindedLigeritoProof`**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_post_commit_hybrid_claims_with_rate<S, A>(
+        f: &[u64],
+        rows_f: usize,
+        l2: usize,
+        bits_per_elem: usize,
+        context: &[u8],
+        policy: AdmissionPolicy,
+        grind_bits: u32,
+        log_inv_rate: usize,
+        make_claims: S,
+    ) -> Result<(BitzMultiClaimProof, A), BitzError>
+    where
+        S: FnOnce(
+            &[u8],
+            &mut FiatShamir,
+            &[u8; 32],
+        ) -> Result<(Vec<PostCommitClaim>, Vec<LinearClaim<F>>, A), BitzError>,
+    {
+        if !(1..=4).contains(&log_inv_rate) {
+            return Err(BitzError::InvalidParams(format!(
+                "log_inv_rate {log_inv_rate} must be in 1..=4"
+            )));
+        }
+        let (r1, log_poly) = select_layout(rows_f, bits_per_elem, l2)?;
+        let l1 = 1usize << r1;
+        let r2 = l2.trailing_zeros() as usize;
+
+        let p = prof::start("bitify");
+        let bits = bitify_matrix(f, rows_f, l2, bits_per_elem, l1)?;
+        drop(p);
+        let p = prof::start("pack bits");
+        let poly = pack_bits_matrix(&bits, l1, l2, 1usize << log_poly);
+        drop(p);
+
+        let queries = select_queries_for_rate(policy, grind_bits, log_inv_rate)?;
+        let vcfg = verifier_config_narrow_with_rate(log_poly, log_inv_rate, queries);
+        admit(&vcfg, grind_bits, policy)
+            .map_err(|e| BitzError::InvalidParams(format!("cm1 rejected by policy: {e:?}")))?;
+        let pcfg = prover_config_narrow_with_rate::<T, F>(log_poly, log_inv_rate, queries);
+
+        let mut fs = FiatShamir::new_sha256(0);
+        fs.absorb_bytes(b"ligerito-bitz-post-commit-v2", context);
+        let mut shape = Vec::with_capacity(13);
+        shape.extend_from_slice(&[
+            bits_per_elem as u8,
+            r1 as u8,
+            r2 as u8,
+            log_poly as u8,
+            log_inv_rate as u8,
+        ]);
+        shape.extend_from_slice(&(rows_f as u64).to_le_bytes());
+        fs.absorb_bytes(b"bitz-shape", &shape);
+
+        let _p_core = prof::start("ligerito prove (commit+sumcheck+open+claims)");
+        let (pcs, (openings, aux)) = prove_grinded_with_post_commit_linear_claims(
+            &pcfg,
+            &poly,
+            fs,
+            grind_bits,
+            |fs, root| {
+                fs.absorb_bytes(b"bitz-root", root);
+                let p_mc = prof::start("make_claims (caller closure)");
+                let (claims, extra_claims, aux) = make_claims(&bits, fs, root)
+                    .map_err(|e| ligerito::LigeritoError::InvalidConfig(format!("make_claims: {e}")))?;
+                drop(p_mc);
+                if claims.is_empty() && extra_claims.is_empty() {
+                    return Err(ligerito::LigeritoError::InvalidProof);
+                }
+
+                let nib16 = if !claims.is_empty() && l1 >= 16 && r1 >= 4 {
+                    let _p = prof::start("claim: build_nibbles_16");
+                    Some(build_nibbles_16(&bits, l1, l2))
+                } else {
+                    None
+                };
+
+                let mut lin_claims: Vec<LinearClaim<F>> =
+                    Vec::with_capacity(claims.len() + extra_claims.len());
+                let mut openings: Vec<BitzClaimOpening> = Vec::with_capacity(claims.len());
+                let active_rows = rows_f * bits_per_elem;
+
+                for cl in &claims {
+                    if cl.v1.len() != rows_f || cl.v2.len() != l2 {
+                        return Err(ligerito::LigeritoError::InvalidProof);
+                    }
+                    if validate_prime_no_overflow(cl.q, l1).is_err() {
+                        return Err(ligerito::LigeritoError::InvalidProof);
+                    }
+                    absorb_claim_params(fs, cl.q, cl.mu, &cl.v1, &cl.v2);
+
+                    let p = prof::start("claim: expand_u1");
+                    let u1 = expand_u1(&cl.v1, bits_per_elem, l1, cl.q);
+                    drop(p);
+                    let p = prof::start("claim: pow_g(u1)");
+                    #[cfg(feature = "parallel")]
+                    let y: Vec<F> = if l1 >= 512 {
+                        u1.par_iter().map(|&ui| pow_g(ui as u128)).collect()
+                    } else {
+                        u1.iter().map(|&ui| pow_g(ui as u128)).collect()
+                    };
+                    #[cfg(not(feature = "parallel"))]
+                    let y: Vec<F> = u1.iter().map(|&ui| pow_g(ui as u128)).collect();
+
+                    drop(p);
+                    let fold_mu_row = |mut acc: Vec<u128>, i: usize| {
+                        let ui = u1[i] as u128;
+                        if ui != 0 {
+                            let row = &bits[i * l2..(i + 1) * l2];
+                            for j in 0..l2 {
+                                if row[j] & 1 == 1 {
+                                    acc[j] += ui;
+                                }
+                            }
+                        }
+                        acc
+                    };
+                    let p = prof::start("claim: col_mu fold");
+                    #[cfg(feature = "parallel")]
+                    let col_mu = if active_rows * l2 >= 8192 {
+                        (0..active_rows)
+                            .into_par_iter()
+                            .fold(|| vec![0u128; l2], fold_mu_row)
+                            .reduce(
+                                || vec![0u128; l2],
+                                |mut a, b| {
+                                    for j in 0..l2 {
+                                        a[j] += b[j];
+                                    }
+                                    a
+                                },
+                            )
+                    } else {
+                        (0..active_rows).fold(vec![0u128; l2], fold_mu_row)
+                    };
+                    #[cfg(not(feature = "parallel"))]
+                    let col_mu = (0..active_rows).fold(vec![0u128; l2], fold_mu_row);
+
+                    drop(p);
+                    let p = prof::start("claim: check_mu");
+                    let mut check_mu = 0u64;
+                    for j in 0..l2 {
+                        let s_mod = (col_mu[j] % (cl.q as u128)) as u64;
+                        check_mu = mod_add(check_mu, mod_mul(s_mod, cl.v2[j] % cl.q, cl.q), cl.q);
+                    }
+                    if check_mu != cl.mu % cl.q {
+                        return Err(ligerito::LigeritoError::InvalidProof);
+                    }
+                    drop(p);
+                    let p = prof::start("claim: pow_g(col_mu)");
+                    #[cfg(feature = "parallel")]
+                    let g_mu: Vec<F> = if l2 >= 128 {
+                        col_mu.par_iter().map(|&m| pow_g(m)).collect()
+                    } else {
+                        col_mu.iter().map(|&m| pow_g(m)).collect()
+                    };
+                    #[cfg(not(feature = "parallel"))]
+                    let g_mu: Vec<F> = col_mu.iter().map(|&m| pow_g(m)).collect();
+
+                    let mut mu_buf = Vec::with_capacity(col_mu.len() * 16);
+                    for &m in &col_mu {
+                        mu_buf.extend_from_slice(&m.to_le_bytes());
+                    }
+                    fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
+
+                    drop(p);
+                    let p = prof::start("claim: batched grand product (gkr)");
+                    let (gkr_proof, red) = prove_batched_grand_product_with_nibbles(
+                        &bits,
+                        &y,
+                        &g_mu,
+                        r1,
+                        r2,
+                        nib16.as_deref(),
+                        fs,
+                    );
+
+                    drop(p);
+                    let p = prof::start("claim: ring_switch_claim");
+                    let alpha = challenge(fs);
+                    let gamma = challenge(fs);
+                    let lin = ring_switch_claim(&red.z, &red.col_claims, l1, l2, alpha, gamma);
+                    drop(p);
+                    absorb_f(fs, b"bitz-rs-val", &[lin.value]);
+                    lin_claims.push(lin);
+                    openings.push(BitzClaimOpening {
+                        col_mu,
+                        gkr: gkr_proof,
+                    });
+                }
+                lin_claims.extend(extra_claims);
+
+                Ok((lin_claims, (openings, aux)))
+            },
+        )
+        .map_err(|e| BitzError::PcsError(format!("{e:?}")))?;
+
+        Ok((
+            BitzMultiClaimProof {
+                bits_per_elem,
+                rows_f,
+                l2,
+                r1,
+                r2,
+                log_poly,
+                log_inv_rate: log_inv_rate as u8,
+                queries: queries as u32,
+                grind_bits,
+                openings,
+                pcs,
+            },
+            aux,
+        ))
+    }
+
+    /// Commit to `f` (`rows_f x l2` `B`-bit integers) via Ligerito (rate `1/8`) **FIRST**,
+    /// absorb the Merkle `root`, invoke `make_claims(bits, fs, root)`, and close all claims in
+    /// **1 single `GrindedLigeritoProof`**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_post_commit_hybrid_claims<S, A>(
+        f: &[u64],
+        rows_f: usize,
+        l2: usize,
+        bits_per_elem: usize,
+        context: &[u8],
+        policy: AdmissionPolicy,
+        grind_bits: u32,
+        make_claims: S,
+    ) -> Result<(BitzMultiClaimProof, A), BitzError>
+    where
+        S: FnOnce(
+            &[u8],
+            &mut FiatShamir,
+            &[u8; 32],
+        ) -> Result<(Vec<PostCommitClaim>, Vec<LinearClaim<F>>, A), BitzError>,
+    {
+        Self::prove_post_commit_hybrid_claims_with_rate(
+            f,
+            rows_f,
+            l2,
+            bits_per_elem,
+            context,
+            policy,
+            grind_bits,
+            LOG_INV_RATE,
+            make_claims,
+        )
+    }
+
     /// Commit to `f` (`rows_f x l2` `B`-bit integers) via Ligerito **FIRST**, absorb the Merkle
     /// `root` into Fiat-Shamir, invoke `make_claims(fs, root)` to sample fingerprinting primes
     /// `(q_1, ..., q_k)` or evaluation points `alpha_i` **strictly post-commit**, and open all `k`
@@ -253,129 +563,39 @@ impl BitzPcs {
     where
         S: FnOnce(&mut FiatShamir, &[u8; 32]) -> Result<(Vec<PostCommitClaim>, A), BitzError>,
     {
-        let (r1, log_poly) = select_layout(rows_f, bits_per_elem, l2)?;
-        let l1 = 1usize << r1;
-        let r2 = l2.trailing_zeros() as usize;
-
-        let bits = bitify_matrix(f, rows_f, l2, bits_per_elem, l1)?;
-        let poly = pack_bits_matrix(&bits, l1, l2, 1usize << log_poly);
-
-        let queries = select_queries(policy, grind_bits)?;
-        let pcfg = prover_config_narrow_r8::<T, F>(log_poly, queries);
-
-        let mut fs = FiatShamir::new_sha256(0);
-        fs.absorb_bytes(b"ligerito-bitz-post-commit-v2", context);
-        let mut shape = Vec::with_capacity(12);
-        shape.extend_from_slice(&[bits_per_elem as u8, r1 as u8, r2 as u8, log_poly as u8]);
-        shape.extend_from_slice(&(rows_f as u64).to_le_bytes());
-        fs.absorb_bytes(b"bitz-shape", &shape);
-
-        let g = generator();
-        let (pcs, (openings, aux)) = prove_grinded_with_post_commit_linear_claims(
-            &pcfg,
-            &poly,
-            fs,
+        Self::prove_post_commit_hybrid_claims(
+            f,
+            rows_f,
+            l2,
+            bits_per_elem,
+            context,
+            policy,
             grind_bits,
-            |fs, root| {
-                fs.absorb_bytes(b"bitz-root", root);
-                let (claims, aux) = make_claims(fs, root)
-                    .map_err(|_| ligerito::LigeritoError::InvalidProof)?;
-                if claims.is_empty() {
-                    return Err(ligerito::LigeritoError::InvalidProof);
-                }
-
-                let mut lin_claims: Vec<LinearClaim<F>> = Vec::with_capacity(claims.len());
-                let mut openings: Vec<BitzClaimOpening> = Vec::with_capacity(claims.len());
-
-                for cl in &claims {
-                    if cl.v1.len() != rows_f || cl.v2.len() != l2 {
-                        return Err(ligerito::LigeritoError::InvalidProof);
-                    }
-                    if validate_prime_no_overflow(cl.q, l1).is_err() {
-                        return Err(ligerito::LigeritoError::InvalidProof);
-                    }
-                    absorb_claim_params(fs, cl.q, cl.mu, &cl.v1, &cl.v2);
-
-                    let u1 = expand_u1(&cl.v1, bits_per_elem, l1, cl.q);
-                    let y: Vec<F> = u1.iter().map(|&ui| pow_u128(g, ui as u128)).collect();
-
-                    let mut col_mu = Vec::with_capacity(l2);
-                    let mut check_mu = 0u64;
-                    for j in 0..l2 {
-                        let mut s = 0u128;
-                        for i in 0..l1 {
-                            if bits[i * l2 + j] & 1 == 1 {
-                                s += u1[i] as u128;
-                            }
-                        }
-                        col_mu.push(s);
-                        let s_mod = (s % (cl.q as u128)) as u64;
-                        check_mu = mod_add(check_mu, mod_mul(s_mod, cl.v2[j] % cl.q, cl.q), cl.q);
-                    }
-                    if check_mu != cl.mu % cl.q {
-                        return Err(ligerito::LigeritoError::InvalidProof);
-                    }
-                    let g_mu: Vec<F> = col_mu.iter().map(|&m| pow_u128(g, m)).collect();
-
-                    let mut mu_buf = Vec::with_capacity(col_mu.len() * 16);
-                    for &m in &col_mu {
-                        mu_buf.extend_from_slice(&m.to_le_bytes());
-                    }
-                    fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
-
-                    let (gkr_proof, red) =
-                        prove_batched_grand_product(&bits, &y, &g_mu, r1, r2, fs);
-
-                    let alpha = challenge(fs);
-                    let gamma = challenge(fs);
-                    let lin = ring_switch_claim(&red.z, &red.col_claims, l1, l2, alpha, gamma);
-                    absorb_f(fs, b"bitz-rs-val", &[lin.value]);
-                    lin_claims.push(lin);
-                    openings.push(BitzClaimOpening {
-                        col_mu,
-                        gkr: gkr_proof,
-                    });
-                }
-
-                Ok((lin_claims, (openings, aux)))
+            |_bits, fs, root| {
+                let (claims, aux) = make_claims(fs, root)?;
+                Ok((claims, Vec::new(), aux))
             },
         )
-        .map_err(|e| BitzError::PcsError(format!("{e:?}")))?;
-
-        Ok((
-            BitzMultiClaimProof {
-                bits_per_elem,
-                rows_f,
-                l2,
-                r1,
-                r2,
-                log_poly,
-                queries: queries as u32,
-                grind_bits,
-                openings,
-                pcs,
-            },
-            aux,
-        ))
     }
 
-    /// Verify a [`BitzMultiClaimProof`] whose claim parameters are derived strictly post-commit.
-    /// Callers MUST supply the expected witness shape `(expected_rows_f, expected_l2, expected_bits_per_elem)`
-    /// so committed bit-width range checks cannot be relaxed by an untrusted proof header.
+    /// Verify a hybrid [`BitzMultiClaimProof`] with explicit `expected_log_inv_rate` (`1..=4`).
     #[allow(clippy::too_many_arguments)]
-    pub fn verify_post_commit_claims<S>(
+    pub fn verify_post_commit_hybrid_claims_with_rate<S>(
         proof: &BitzMultiClaimProof,
         expected_rows_f: usize,
         expected_l2: usize,
         expected_bits_per_elem: usize,
+        expected_log_inv_rate: usize,
         context: &[u8],
         policy: AdmissionPolicy,
         recover_claims: S,
     ) -> Result<bool, BitzError>
     where
-        S: FnOnce(&mut FiatShamir, &[u8; 32]) -> Option<Vec<PostCommitClaim>>,
+        S: FnOnce(&mut FiatShamir, &[u8; 32]) -> Option<(Vec<PostCommitClaim>, Vec<LinearClaim<F>>)>,
     {
-        if proof.rows_f != expected_rows_f
+        if !(1..=4).contains(&expected_log_inv_rate)
+            || proof.log_inv_rate as usize != expected_log_inv_rate
+            || proof.rows_f != expected_rows_f
             || proof.l2 != expected_l2
             || proof.bits_per_elem != expected_bits_per_elem
         {
@@ -389,30 +609,33 @@ impl BitzPcs {
         if proof.r1 != expected_r1
             || proof.r2 != (proof.l2.trailing_zeros() as usize)
             || proof.log_poly != expected_log
-            || proof.openings.is_empty()
             || proof.pcs.grind_bits != proof.grind_bits
         {
             return Ok(false);
         }
         let l1 = 1usize << proof.r1;
-        let vcfg = verifier_config_narrow_r8(proof.log_poly, proof.queries as usize);
+        let vcfg = verifier_config_narrow_with_rate(
+            proof.log_poly,
+            expected_log_inv_rate,
+            proof.queries as usize,
+        );
         if admit(&vcfg, proof.grind_bits, policy).is_err() {
             return Ok(false);
         }
 
         let mut fs = FiatShamir::new_sha256(0);
         fs.absorb_bytes(b"ligerito-bitz-post-commit-v2", context);
-        let mut shape = Vec::with_capacity(12);
+        let mut shape = Vec::with_capacity(13);
         shape.extend_from_slice(&[
             proof.bits_per_elem as u8,
             proof.r1 as u8,
             proof.r2 as u8,
             proof.log_poly as u8,
+            proof.log_inv_rate,
         ]);
         shape.extend_from_slice(&(proof.rows_f as u64).to_le_bytes());
         fs.absorb_bytes(b"bitz-shape", &shape);
 
-        let g = generator();
         let ok = verify_grinded_with_post_commit_linear_claims(
             &vcfg,
             &proof.pcs,
@@ -420,11 +643,13 @@ impl BitzPcs {
             policy,
             |fs, root| {
                 fs.absorb_bytes(b"bitz-root", root);
-                let claims = recover_claims(fs, root)?;
-                if claims.len() != proof.openings.len() {
+                let (claims, extra_claims) = recover_claims(fs, root)?;
+                if claims.len() != proof.openings.len()
+                    || (claims.is_empty() && extra_claims.is_empty())
+                {
                     return None;
                 }
-                let mut lin_claims = Vec::with_capacity(claims.len());
+                let mut lin_claims = Vec::with_capacity(claims.len() + extra_claims.len());
                 for (cl, op) in claims.iter().zip(&proof.openings) {
                     if cl.v1.len() != proof.rows_f
                         || cl.v2.len() != proof.l2
@@ -448,8 +673,22 @@ impl BitzPcs {
                     absorb_claim_params(fs, cl.q, cl.mu, &cl.v1, &cl.v2);
 
                     let u1 = expand_u1(&cl.v1, proof.bits_per_elem, l1, cl.q);
-                    let y: Vec<F> = u1.iter().map(|&ui| pow_u128(g, ui as u128)).collect();
-                    let g_mu: Vec<F> = op.col_mu.iter().map(|&m| pow_u128(g, m)).collect();
+                    #[cfg(feature = "parallel")]
+                    let y: Vec<F> = if l1 >= 512 {
+                        u1.par_iter().map(|&ui| pow_g(ui as u128)).collect()
+                    } else {
+                        u1.iter().map(|&ui| pow_g(ui as u128)).collect()
+                    };
+                    #[cfg(not(feature = "parallel"))]
+                    let y: Vec<F> = u1.iter().map(|&ui| pow_g(ui as u128)).collect();
+                    #[cfg(feature = "parallel")]
+                    let g_mu: Vec<F> = if proof.l2 >= 128 {
+                        op.col_mu.par_iter().map(|&m| pow_g(m)).collect()
+                    } else {
+                        op.col_mu.iter().map(|&m| pow_g(m)).collect()
+                    };
+                    #[cfg(not(feature = "parallel"))]
+                    let g_mu: Vec<F> = op.col_mu.iter().map(|&m| pow_g(m)).collect();
 
                     let mut mu_buf = Vec::with_capacity(op.col_mu.len() * 16);
                     for &m in &op.col_mu {
@@ -467,10 +706,65 @@ impl BitzPcs {
                     absorb_f(fs, b"bitz-rs-val", &[lin.value]);
                     lin_claims.push(lin);
                 }
+                lin_claims.extend(extra_claims);
                 Some(lin_claims)
             },
         );
         Ok(matches!(ok, Ok(true)))
+    }
+
+    /// Verify a hybrid [`BitzMultiClaimProof`] carrying both BitZ GKR tensor-IP openings and
+    /// direct `GF(2^128)` [`LinearClaim`]s over the same `Pack32(bits(f))` commitment (rate `1/8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_post_commit_hybrid_claims<S>(
+        proof: &BitzMultiClaimProof,
+        expected_rows_f: usize,
+        expected_l2: usize,
+        expected_bits_per_elem: usize,
+        context: &[u8],
+        policy: AdmissionPolicy,
+        recover_claims: S,
+    ) -> Result<bool, BitzError>
+    where
+        S: FnOnce(&mut FiatShamir, &[u8; 32]) -> Option<(Vec<PostCommitClaim>, Vec<LinearClaim<F>>)>,
+    {
+        Self::verify_post_commit_hybrid_claims_with_rate(
+            proof,
+            expected_rows_f,
+            expected_l2,
+            expected_bits_per_elem,
+            LOG_INV_RATE,
+            context,
+            policy,
+            recover_claims,
+        )
+    }
+
+    /// Verify a [`BitzMultiClaimProof`] whose claim parameters are derived strictly post-commit.
+    /// Callers MUST supply the expected witness shape `(expected_rows_f, expected_l2, expected_bits_per_elem)`
+    /// so committed bit-width range checks cannot be relaxed by an untrusted proof header.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_post_commit_claims<S>(
+        proof: &BitzMultiClaimProof,
+        expected_rows_f: usize,
+        expected_l2: usize,
+        expected_bits_per_elem: usize,
+        context: &[u8],
+        policy: AdmissionPolicy,
+        recover_claims: S,
+    ) -> Result<bool, BitzError>
+    where
+        S: FnOnce(&mut FiatShamir, &[u8; 32]) -> Option<Vec<PostCommitClaim>>,
+    {
+        Self::verify_post_commit_hybrid_claims(
+            proof,
+            expected_rows_f,
+            expected_l2,
+            expected_bits_per_elem,
+            context,
+            policy,
+            |fs, root| recover_claims(fs, root).map(|c| (c, Vec::new())),
+        )
     }
 
     /// Prove a standalone tensor-IP claim `<f, v1 ⊗ v2> ≡ mu (mod q)` with `(v1, v2)` bound into
@@ -519,6 +813,7 @@ impl BitzPcs {
             r1: multi.r1,
             r2: multi.r2,
             log_poly: multi.log_poly,
+            log_inv_rate: multi.log_inv_rate,
             queries: multi.queries,
             grind_bits: multi.grind_bits,
             col_mu: op.col_mu,
@@ -546,6 +841,7 @@ impl BitzPcs {
             r1: proof.r1,
             r2: proof.r2,
             log_poly: proof.log_poly,
+            log_inv_rate: proof.log_inv_rate,
             queries: proof.queries,
             grind_bits: proof.grind_bits,
             openings: vec![BitzClaimOpening {
@@ -620,9 +916,9 @@ mod tests {
             q_halved > q_unhalved,
             "Release128 must halve grind_bits (got q_halved={q_halved}, q_unhalved={q_unhalved})"
         );
-        let vcfg_bad = verifier_config_narrow_r8(14, q_unhalved);
+        let vcfg_bad = verifier_config_narrow_with_rate(14, LOG_INV_RATE, q_unhalved);
         assert!(admit(&vcfg_bad, 12, AdmissionPolicy::Release128).is_err());
-        let vcfg_ok = verifier_config_narrow_r8(14, q_halved);
+        let vcfg_ok = verifier_config_narrow_with_rate(14, LOG_INV_RATE, q_halved);
         assert!(admit(&vcfg_ok, 12, AdmissionPolicy::Release128).is_ok());
     }
 }

@@ -11,11 +11,21 @@ categories = ["cryptography"]
 readme = "README.md"
 exclude = ["examples/guest/target", "examples/blc-guest/target"]
 
+[features]
+default = ["parallel"]
+profile = ["ligerito-bitz/profile"]
+parallel = ["ligerito/parallel", "ligerito-bitz/parallel", "dep:rayon"]
+
 [dependencies]
-ligerito = { workspace = true, features = ["std", "prover", "postcard-serde", "serde"] }
+ligerito = { version = "0.11.0", path = "../ligerito", default-features = false, features = ["std", "prover", "hardware-accel", "postcard-serde", "serde"] }
+ligerito-bitz = { version = "0.1.0", path = "../ligerito-bitz", default-features = false }
 ligerito-binary-fields = { workspace = true, features = ["std"] }
 rand = { workspace = true }
+rayon = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std", "derive"] }
 sha2 = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
 hex = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

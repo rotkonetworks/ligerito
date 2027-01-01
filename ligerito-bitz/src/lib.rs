@@ -19,11 +19,13 @@ pub mod snark;
 
 pub use ligerito::AdmissionPolicy;
 pub use pcs::{
-    eval_poly_mod, negacyclic_mul_mod, BitzClaimOpening, BitzError, BitzMultiClaimProof, BitzPcs,
-    BitzTensorIpProof, PostCommitClaim, DEFAULT_GRIND_BITS,
+    eval_poly_mod, negacyclic_mul_mod, select_layout, BitzClaimOpening, BitzError,
+    BitzMultiClaimProof, BitzPcs, BitzTensorIpProof, PostCommitClaim, DEFAULT_GRIND_BITS,
 };
 pub use prime::{is_prime_u64, mod_add, mod_inv, mod_mul, mod_pow, mod_sub, sample_prime_below};
-pub use snark::{IntegerR1cs, IntegerR1csProof, PublicBinding, R1csRow, ZerocheckSubProof};
+pub use snark::{
+    IntegerR1cs, IntegerR1csProof, PrimeFs, PublicBinding, R1csRow, ZerocheckSubProof,
+};
 
 #[cfg(test)]
 mod tests {

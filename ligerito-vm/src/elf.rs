@@ -160,7 +160,7 @@ pub fn decode_rv32i_word(word: u32, pc: u32) -> Result<Instr, VmError> {
                 ))),
             }
         }
-        // OP (R-type, base RV32I only)
+        // OP (R-type, base RV32I + RV32M)
         0x33 => match (funct3, funct7) {
             (0, 0x00) => Ok(Instr::Add { rd, rs1, rs2 }),
             (0, 0x20) => Ok(Instr::Sub { rd, rs1, rs2 }),
@@ -172,6 +172,14 @@ pub fn decode_rv32i_word(word: u32, pc: u32) -> Result<Instr, VmError> {
             (5, 0x20) => Ok(Instr::Sra { rd, rs1, rs2 }),
             (6, 0x00) => Ok(Instr::Or { rd, rs1, rs2 }),
             (7, 0x00) => Ok(Instr::And { rd, rs1, rs2 }),
+            (0, 0x01) => Ok(Instr::Mul { rd, rs1, rs2 }),
+            (1, 0x01) => Ok(Instr::Mulh { rd, rs1, rs2 }),
+            (2, 0x01) => Ok(Instr::Mulhsu { rd, rs1, rs2 }),
+            (3, 0x01) => Ok(Instr::Mulhu { rd, rs1, rs2 }),
+            (4, 0x01) => Ok(Instr::Div { rd, rs1, rs2 }),
+            (5, 0x01) => Ok(Instr::Divu { rd, rs1, rs2 }),
+            (6, 0x01) => Ok(Instr::Rem { rd, rs1, rs2 }),
+            (7, 0x01) => Ok(Instr::Remu { rd, rs1, rs2 }),
             _ => Err(VmError::InvalidInstruction(format!(
                 "unsupported OP funct3={funct3} funct7={funct7:#x} at pc={pc:#x}"
             ))),
@@ -244,6 +252,14 @@ pub fn encode_rv32i_word(instr: Instr) -> Result<u32, VmError> {
         Instr::Sra { rd, rs1, rs2 } => Ok(encode_r(0x20, rs2, rs1, 5, rd)),
         Instr::Or { rd, rs1, rs2 } => Ok(encode_r(0x00, rs2, rs1, 6, rd)),
         Instr::And { rd, rs1, rs2 } => Ok(encode_r(0x00, rs2, rs1, 7, rd)),
+        Instr::Mul { rd, rs1, rs2 } => Ok(encode_r(0x01, rs2, rs1, 0, rd)),
+        Instr::Mulh { rd, rs1, rs2 } => Ok(encode_r(0x01, rs2, rs1, 1, rd)),
+        Instr::Mulhsu { rd, rs1, rs2 } => Ok(encode_r(0x01, rs2, rs1, 2, rd)),
+        Instr::Mulhu { rd, rs1, rs2 } => Ok(encode_r(0x01, rs2, rs1, 3, rd)),
+        Instr::Div { rd, rs1, rs2 } => Ok(encode_r(0x01, rs2, rs1, 4, rd)),
+        Instr::Divu { rd, rs1, rs2 } => Ok(encode_r(0x01, rs2, rs1, 5, rd)),
+        Instr::Rem { rd, rs1, rs2 } => Ok(encode_r(0x01, rs2, rs1, 6, rd)),
+        Instr::Remu { rd, rs1, rs2 } => Ok(encode_r(0x01, rs2, rs1, 7, rd)),
         Instr::Addi { rd, rs1, imm } => encode_i(0x13, rd, 0, rs1, imm),
         Instr::Slti { rd, rs1, imm } => encode_i(0x13, rd, 2, rs1, imm),
         Instr::Sltiu { rd, rs1, imm } => encode_i(0x13, rd, 3, rs1, imm),
@@ -385,6 +401,15 @@ pub fn build_minimal_rv32i_elf(words: &[u32]) -> Vec<u8> {
     out
 }
 
+/// Raw non-executable `PT_LOAD` data segment extracted from an RV32I ELF32 binary.
+/// `data` holds the `p_filesz` initialized bytes; bytes in `data.len()..memsz` are zero-filled `.bss`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElfDataSegment {
+    pub vaddr: u32,
+    pub memsz: usize,
+    pub data: Vec<u8>,
+}
+
 impl Program {
     /// Decode a slice of little-endian RV32I instruction words into a [`Program`].
     pub fn from_rv32i_words(words: &[u32]) -> Result<Self, VmError> {
@@ -403,19 +428,62 @@ impl Program {
     /// are never silently dropped or allocated.
     /// Use [`Program::from_elf_with_ram`] when the binary carries initialized data segments.
     pub fn from_elf(elf_bytes: &[u8]) -> Result<Self, VmError> {
-        let (prog, _) = Self::from_elf_inner(elf_bytes, false)?;
+        let (prog, _) = Self::from_elf_inner(elf_bytes, false, 0, 0)?;
         Ok(prog)
     }
 
     /// Load a standard little-endian RV32I `ET_EXEC` ELF32 binary's executable `PT_LOAD` segment
     /// plus any non-executable `PT_LOAD` data segments (4-byte aligned, zero-filling `.bss`).
     pub fn from_elf_with_ram(elf_bytes: &[u8]) -> Result<(Self, Vec<(u32, u32)>), VmError> {
-        Self::from_elf_inner(elf_bytes, true)
+        const MAX_PER_SEG_MEMSZ: usize = 1024 * 1024;
+        const MAX_TOTAL_DATA_MEMSZ: usize = 2 * 1024 * 1024;
+        let (prog, segs) =
+            Self::from_elf_inner(elf_bytes, true, MAX_PER_SEG_MEMSZ, MAX_TOTAL_DATA_MEMSZ)?;
+        let mut ram_map = std::collections::BTreeMap::<u32, u32>::new();
+        for seg in segs {
+            let padded_words = seg.memsz.div_ceil(4);
+            for w_idx in 0..padded_words {
+                let addr = seg
+                    .vaddr
+                    .checked_add((w_idx as u32).checked_mul(4).ok_or_else(|| {
+                        VmError::InvalidProgram("ELF data vaddr overflow".into())
+                    })?)
+                    .ok_or_else(|| VmError::InvalidProgram("ELF data vaddr overflow".into()))?;
+                let mut wb = [0u8; 4];
+                let byte_off = w_idx * 4;
+                for j in 0..4 {
+                    if let Some(&b) = seg.data.get(byte_off + j) {
+                        wb[j] = b;
+                    }
+                }
+                if ram_map.insert(addr, u32::from_le_bytes(wb)).is_some() {
+                    return Err(VmError::InvalidProgram(format!(
+                        "overlapping data segment address {addr:#x}"
+                    )));
+                }
+            }
+        }
+        let ram: Vec<(u32, u32)> = ram_map.into_iter().collect();
+        Ok((prog, ram))
     }
 
-    fn from_elf_inner(elf_bytes: &[u8], allow_ram: bool) -> Result<(Self, Vec<(u32, u32)>), VmError> {
+    /// Load a standard little-endian RV32I `ET_EXEC` ELF32 binary's executable `PT_LOAD` segment
+    /// plus raw non-executable `PT_LOAD` data segments up to `max_total_data_memsz` bytes total.
+    /// Avoids allocating a `BTreeMap` for large binaries (e.g. games loaded into [`crate::FastMachine`]).
+    pub fn from_elf_segments(
+        elf_bytes: &[u8],
+        max_total_data_memsz: usize,
+    ) -> Result<(Self, Vec<ElfDataSegment>), VmError> {
+        Self::from_elf_inner(elf_bytes, true, max_total_data_memsz, max_total_data_memsz)
+    }
+
+    fn from_elf_inner(
+        elf_bytes: &[u8],
+        allow_ram: bool,
+        max_per_seg_memsz: usize,
+        max_total_data_memsz: usize,
+    ) -> Result<(Self, Vec<ElfDataSegment>), VmError> {
         const MAX_DATA_SEGMENTS: usize = 16;
-        const MAX_TOTAL_DATA_MEMSZ: usize = 2 * 1024 * 1024;
         if elf_bytes.len() < 52 {
             return Err(VmError::InvalidProgram("ELF32 header shorter than 52 bytes".into()));
         }
@@ -493,11 +561,11 @@ impl Program {
                     }
                     total_dmemsz = total_dmemsz
                         .checked_add(p_memsz)
-                        .filter(|&tot| tot <= MAX_TOTAL_DATA_MEMSZ)
+                        .filter(|&tot| tot <= max_total_data_memsz)
                         .ok_or_else(|| {
-                            VmError::InvalidProgram(
-                                "ELF total data/BSS size exceeds 2 MiB loader limit".into(),
-                            )
+                            VmError::InvalidProgram(format!(
+                                "ELF total data/BSS size exceeds {max_total_data_memsz} byte loader limit"
+                            ))
                         })?;
                     data_segs.push((p_vaddr, p_offset, p_filesz, p_memsz));
                 }
@@ -549,7 +617,8 @@ impl Program {
             instrs.push(decode_rv32i_word(word, linked_vaddr)?);
         }
 
-        let mut ram_map = std::collections::BTreeMap::<u32, u32>::new();
+        let mut parsed_segs: Vec<ElfDataSegment> = Vec::with_capacity(data_segs.len());
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(data_segs.len());
         for (dvaddr, doff, dfilesz, dmemsz) in data_segs {
             if (dvaddr & 3) != 0 {
                 return Err(VmError::InvalidProgram(format!(
@@ -561,40 +630,37 @@ impl Program {
                     "data segment p_filesz exceeds p_memsz".into(),
                 ));
             }
-            if dmemsz > 1024 * 1024 {
-                return Err(VmError::InvalidProgram(
-                    "data segment exceeds 1 MiB loader limit".into(),
-                ));
+            if dmemsz > max_per_seg_memsz {
+                return Err(VmError::InvalidProgram(format!(
+                    "data segment exceeds {max_per_seg_memsz} byte loader limit"
+                )));
             }
+            let end_u64 = (dvaddr as u64)
+                .checked_add((dmemsz.div_ceil(4) as u64) * 4)
+                .filter(|&e| e <= (u32::MAX as u64) + 1)
+                .ok_or_else(|| VmError::InvalidProgram("ELF data vaddr overflow".into()))?;
+            let start_u64 = dvaddr as u64;
+            for &(rs, re) in &ranges {
+                if start_u64 < re && rs < end_u64 {
+                    return Err(VmError::InvalidProgram(format!(
+                        "overlapping data segment at {dvaddr:#x}"
+                    )));
+                }
+            }
+            ranges.push((start_u64, end_u64));
             let dend = doff
                 .checked_add(dfilesz)
                 .ok_or_else(|| VmError::InvalidProgram("ELF data segment offset overflow".into()))?;
             let dbytes = elf_bytes
                 .get(doff..dend)
                 .ok_or_else(|| VmError::InvalidProgram("ELF data segment out of bounds".into()))?;
-            let padded_words = dmemsz.div_ceil(4);
-            for w_idx in 0..padded_words {
-                let addr = dvaddr
-                    .checked_add((w_idx as u32).checked_mul(4).ok_or_else(|| {
-                        VmError::InvalidProgram("ELF data vaddr overflow".into())
-                    })?)
-                    .ok_or_else(|| VmError::InvalidProgram("ELF data vaddr overflow".into()))?;
-                let mut wb = [0u8; 4];
-                let byte_off = w_idx * 4;
-                for j in 0..4 {
-                    if let Some(&b) = dbytes.get(byte_off + j) {
-                        wb[j] = b;
-                    }
-                }
-                if ram_map.insert(addr, u32::from_le_bytes(wb)).is_some() {
-                    return Err(VmError::InvalidProgram(format!(
-                        "overlapping data segment address {addr:#x}"
-                    )));
-                }
-            }
+            parsed_segs.push(ElfDataSegment {
+                vaddr: dvaddr,
+                memsz: dmemsz,
+                data: dbytes.to_vec(),
+            });
         }
-        let ram: Vec<(u32, u32)> = ram_map.into_iter().collect();
-        Ok((Self::with_base_and_entry(p_vaddr, e_entry, instrs)?, ram))
+        Ok((Self::with_base_and_entry(p_vaddr, e_entry, instrs)?, parsed_segs))
     }
 }
 
@@ -644,6 +710,14 @@ mod tests {
             Instr::Lhu { rd: 9, rs1: 2, offset: -2 },
             Instr::Sb { rs1: 2, rs2: 6, offset: 5 },
             Instr::Sh { rs1: 2, rs2: 7, offset: -6 },
+            Instr::Mul { rd: 1, rs1: 2, rs2: 3 },
+            Instr::Mulh { rd: 4, rs1: 5, rs2: 6 },
+            Instr::Mulhsu { rd: 7, rs1: 8, rs2: 9 },
+            Instr::Mulhu { rd: 10, rs1: 11, rs2: 12 },
+            Instr::Div { rd: 13, rs1: 14, rs2: 15 },
+            Instr::Divu { rd: 16, rs1: 17, rs2: 18 },
+            Instr::Rem { rd: 19, rs1: 20, rs2: 21 },
+            Instr::Remu { rd: 22, rs1: 23, rs2: 24 },
             Instr::Halt,
         ];
         for (i, ins) in samples.into_iter().enumerate() {
@@ -686,10 +760,10 @@ mod tests {
         let bad_load = build_minimal_rv32i_elf(&[ld_word, 0x0000_0073]);
         assert!(Program::from_elf(&bad_load).is_err());
 
-        // M-extension MUL (funct7=0x01, funct3=0, opcode=0x33) must be rejected.
-        let mul_word = (0x01u32 << 25) | (2 << 20) | (1 << 15) | (0 << 12) | (3 << 7) | 0x33;
-        let bad_mul = build_minimal_rv32i_elf(&[mul_word, 0x0000_0073]);
-        assert!(Program::from_elf(&bad_mul).is_err());
+        // A-extension AMOADD.W (opcode=0x2f) must be rejected.
+        let amo_word = (2u32 << 20) | (1 << 15) | (2 << 12) | (3 << 7) | 0x2f;
+        let bad_amo = build_minimal_rv32i_elf(&[amo_word, 0x0000_0073]);
+        assert!(Program::from_elf(&bad_amo).is_err());
 
         // Non-ET_EXEC must be rejected.
         let mut bad_type = build_minimal_rv32i_elf(&[0x0000_0073]);

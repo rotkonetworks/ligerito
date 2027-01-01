@@ -60,10 +60,20 @@ pub enum Instr {
     Lhu { rd: u8, rs1: u8, offset: i32 },
     Sb { rs1: u8, rs2: u8, offset: i32 },
     Sh { rs1: u8, rs2: u8, offset: i32 },
+
+    // RV32M integer multiply/divide extension (proven natively over Z by ligerito-bitz)
+    Mul { rd: u8, rs1: u8, rs2: u8 },
+    Mulh { rd: u8, rs1: u8, rs2: u8 },
+    Mulhsu { rd: u8, rs1: u8, rs2: u8 },
+    Mulhu { rd: u8, rs1: u8, rs2: u8 },
+    Div { rd: u8, rs1: u8, rs2: u8 },
+    Divu { rd: u8, rs1: u8, rs2: u8 },
+    Rem { rd: u8, rs1: u8, rs2: u8 },
+    Remu { rd: u8, rs1: u8, rs2: u8 },
 }
 
-/// Total number of opcode variants (one-hot selector width).
-pub const NUM_OPCODES: usize = 37;
+/// Total number of opcode variants (RV32I + RV32M = 45).
+pub const NUM_OPCODES: usize = 45;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodedFields {
@@ -114,6 +124,14 @@ impl Instr {
             Instr::Lhu { rd, rs1, offset } => (34, rd, rs1, 0, offset),
             Instr::Sb { rs1, rs2, offset } => (35, 0, rs1, rs2, offset),
             Instr::Sh { rs1, rs2, offset } => (36, 0, rs1, rs2, offset),
+            Instr::Mul { rd, rs1, rs2 } => (37, rd, rs1, rs2, 0),
+            Instr::Mulh { rd, rs1, rs2 } => (38, rd, rs1, rs2, 0),
+            Instr::Mulhsu { rd, rs1, rs2 } => (39, rd, rs1, rs2, 0),
+            Instr::Mulhu { rd, rs1, rs2 } => (40, rd, rs1, rs2, 0),
+            Instr::Div { rd, rs1, rs2 } => (41, rd, rs1, rs2, 0),
+            Instr::Divu { rd, rs1, rs2 } => (42, rd, rs1, rs2, 0),
+            Instr::Rem { rd, rs1, rs2 } => (43, rd, rs1, rs2, 0),
+            Instr::Remu { rd, rs1, rs2 } => (44, rd, rs1, rs2, 0),
         };
         DecodedFields {
             op,
@@ -152,11 +170,26 @@ impl Instr {
         )
     }
 
+    /// True if the instruction is part of the RV32M multiply/divide extension.
+    pub const fn is_muldiv(self) -> bool {
+        matches!(
+            self,
+            Instr::Mul { .. }
+                | Instr::Mulh { .. }
+                | Instr::Mulhsu { .. }
+                | Instr::Mulhu { .. }
+                | Instr::Div { .. }
+                | Instr::Divu { .. }
+                | Instr::Rem { .. }
+                | Instr::Remu { .. }
+        )
+    }
+
     /// Deterministic weighted gas cost (2-bit schedule: `0..=3`, matching the VM circuit).
     /// - `Halt`: `0`
     /// - ALU / shifts / compares / `Lui`: `1`
     /// - Branches / `Jal` / `Jalr`: `2`
-    /// - RAM loads & stores (`Lw`/`Lb`/`Lh`/`Lbu`/`Lhu`/`Sw`/`Sb`/`Sh`): `3`
+    /// - RAM loads & stores and RV32M mul/div/rem: `3`
     pub const fn gas_cost(self) -> u32 {
         match self {
             Instr::Halt => 0,
@@ -167,7 +200,15 @@ impl Instr {
             | Instr::Lbu { .. }
             | Instr::Lhu { .. }
             | Instr::Sb { .. }
-            | Instr::Sh { .. } => 3,
+            | Instr::Sh { .. }
+            | Instr::Mul { .. }
+            | Instr::Mulh { .. }
+            | Instr::Mulhsu { .. }
+            | Instr::Mulhu { .. }
+            | Instr::Div { .. }
+            | Instr::Divu { .. }
+            | Instr::Rem { .. }
+            | Instr::Remu { .. } => 3,
             Instr::Beq { .. }
             | Instr::Bne { .. }
             | Instr::Blt { .. }
@@ -420,6 +461,7 @@ pub struct CycleRecord {
     pub mem_old_val: u32,
     pub mem_new_val: u32,
     pub mem_prev_ts: u32,
+    pub rom_prev_ts: u32,
     pub gas_before: u32,
     pub gas_after: u32,
     pub halted_before: bool,
@@ -438,6 +480,8 @@ pub struct ExecutionTrace {
     pub initial_advice: Vec<u32>,
     /// Final RAM state and last-touch timestamp for every initialized word address.
     pub final_ram: BTreeMap<u32, (u32, u32)>,
+    /// Final last-read timestamp for every ROM slot (used by offline ROM checking).
+    pub final_rom_ts: Vec<u32>,
     pub final_gas_used: u32,
     pub out_of_gas: bool,
 }
@@ -491,6 +535,7 @@ pub fn execute(
     let mut regs = stmt.initial_regs;
     regs[0] = 0;
     let mut reg_ts = [0u32; 32];
+    let mut rom_ts = vec![0u32; program.instrs.len()];
 
     let mut ram: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     for &(addr, val) in &stmt.public_initial_ram {
@@ -515,8 +560,10 @@ pub fn execute(
         if pc_idx >= program.instrs.len() {
             return Err(VmError::PcOutOfBounds { cycle: t, pc });
         }
-        // Always fetch the ROM word at `pc` even during halt/OOG stalls to match the R1CS circuit.
+        // Always fetch the ROM word at `pc` even during halt/OOG stalls to match the circuit.
         let instr = program.instrs[pc_idx];
+        let rom_prev_ts = rom_ts[pc_idx];
+        rom_ts[pc_idx] = (t + 1) as u32;
         let d = instr.decode();
         let rs1_idx = d.rs1 as usize;
         let rs2_idx = d.rs2 as usize;
@@ -729,6 +776,55 @@ pub fn execute(
                     mem_prev_ts = prev;
                     ram.insert(aligned, (new_val, (t + 1) as u32));
                 }
+                Instr::Mul { .. } => rd_write_val = rs1_val.wrapping_mul(rs2_val),
+                Instr::Mulh { .. } => {
+                    let prod = (rs1_val as i32 as i64).wrapping_mul(rs2_val as i32 as i64);
+                    rd_write_val = ((prod as u64) >> 32) as u32;
+                }
+                Instr::Mulhsu { .. } => {
+                    let prod = (rs1_val as i32 as i128).wrapping_mul(rs2_val as u64 as i128);
+                    rd_write_val = ((prod as u128) >> 32) as u32;
+                }
+                Instr::Mulhu { .. } => {
+                    let prod = (rs1_val as u64).wrapping_mul(rs2_val as u64);
+                    rd_write_val = (prod >> 32) as u32;
+                }
+                Instr::Div { .. } => {
+                    let a = rs1_val as i32;
+                    let b = rs2_val as i32;
+                    rd_write_val = if b == 0 {
+                        u32::MAX
+                    } else if a == i32::MIN && b == -1 {
+                        i32::MIN as u32
+                    } else {
+                        a.wrapping_div(b) as u32
+                    };
+                }
+                Instr::Divu { .. } => {
+                    rd_write_val = if rs2_val == 0 {
+                        u32::MAX
+                    } else {
+                        rs1_val / rs2_val
+                    };
+                }
+                Instr::Rem { .. } => {
+                    let a = rs1_val as i32;
+                    let b = rs2_val as i32;
+                    rd_write_val = if b == 0 {
+                        rs1_val
+                    } else if a == i32::MIN && b == -1 {
+                        0
+                    } else {
+                        a.wrapping_rem(b) as u32
+                    };
+                }
+                Instr::Remu { .. } => {
+                    rd_write_val = if rs2_val == 0 {
+                        rs1_val
+                    } else {
+                        rs1_val % rs2_val
+                    };
+                }
                 Instr::Halt => {
                     halted_after = true;
                     next_pc = pc;
@@ -768,6 +864,7 @@ pub fn execute(
             mem_old_val,
             mem_new_val,
             mem_prev_ts,
+            rom_prev_ts,
             gas_before,
             gas_after,
             halted_before,
@@ -813,6 +910,7 @@ pub fn execute(
         final_reg_ts: reg_ts,
         initial_advice: private_advice.to_vec(),
         final_ram: ram,
+        final_rom_ts: rom_ts,
         final_gas_used: gas_used,
         out_of_gas,
     })
@@ -1000,6 +1098,55 @@ pub fn simulate(
                     .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
                 let mask = 0xffffu32 << shift;
                 ram.insert(aligned, (old & !mask) | ((rs2_val & 0xffff) << shift));
+            }
+            Instr::Mul { .. } => rd_write_val = rs1_val.wrapping_mul(rs2_val),
+            Instr::Mulh { .. } => {
+                let prod = (rs1_val as i32 as i64).wrapping_mul(rs2_val as i32 as i64);
+                rd_write_val = ((prod as u64) >> 32) as u32;
+            }
+            Instr::Mulhsu { .. } => {
+                let prod = (rs1_val as i32 as i128).wrapping_mul(rs2_val as u64 as i128);
+                rd_write_val = ((prod as u128) >> 32) as u32;
+            }
+            Instr::Mulhu { .. } => {
+                let prod = (rs1_val as u64).wrapping_mul(rs2_val as u64);
+                rd_write_val = (prod >> 32) as u32;
+            }
+            Instr::Div { .. } => {
+                let a = rs1_val as i32;
+                let b = rs2_val as i32;
+                rd_write_val = if b == 0 {
+                    u32::MAX
+                } else if a == i32::MIN && b == -1 {
+                    i32::MIN as u32
+                } else {
+                    a.wrapping_div(b) as u32
+                };
+            }
+            Instr::Divu { .. } => {
+                rd_write_val = if rs2_val == 0 {
+                    u32::MAX
+                } else {
+                    rs1_val / rs2_val
+                };
+            }
+            Instr::Rem { .. } => {
+                let a = rs1_val as i32;
+                let b = rs2_val as i32;
+                rd_write_val = if b == 0 {
+                    rs1_val
+                } else if a == i32::MIN && b == -1 {
+                    0
+                } else {
+                    a.wrapping_rem(b) as u32
+                };
+            }
+            Instr::Remu { .. } => {
+                rd_write_val = if rs2_val == 0 {
+                    rs1_val
+                } else {
+                    rs1_val % rs2_val
+                };
             }
             Instr::Halt => {
                 halted = true;
