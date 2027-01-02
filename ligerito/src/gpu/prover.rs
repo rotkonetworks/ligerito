@@ -11,7 +11,8 @@
 //! [`crate::verify_with_transcript`] and [`crate::verify_with_evaluations`].
 
 use core::any::TypeId;
-use std::sync::Arc;
+use core::num::NonZeroU64;
+use std::sync::{Arc, Mutex};
 
 use binary_fields::{BinaryElem128, BinaryElem32, BinaryFieldElement};
 use bytemuck::{Pod, Zeroable};
@@ -45,10 +46,11 @@ use crate::sumcheck_polys::induce_sumcheck_poly_parallel_fast as induce_sumcheck
 use crate::sumcheck_polys::induce_sumcheck_poly as induce_sumcheck_poly_auto;
 
 use super::commit::{GpuCommitment, WebGpuCommitBackend};
-use super::device::{GpuDevice, GpuError, MIN_WORKGROUP_SIZE_X};
+use super::device::{DeviceLimits, GpuDevice, GpuError};
 use super::shaders;
 
 const GF128_BYTES: usize = 16;
+const SUMCHECK_WG_SIZE: u64 = 128;
 
 /// Default vector-length threshold (in GF(2^128) elements) below which the
 /// recursive sumcheck + small recursive commitments hand off to host CPU to
@@ -132,7 +134,7 @@ unsafe impl Zeroable for InduceParams {}
 #[derive(Copy, Clone, Debug)]
 struct SumcheckParams {
     half_len: u32,
-    _pad0: u32,
+    grid_x: u32,
     _pad1: u32,
     _pad2: u32,
     challenge: [u32; 4],
@@ -153,6 +155,9 @@ struct ProverPipelines {
     sumcheck_layout: BindGroupLayout,
     sumcheck_round_reduce: ComputePipeline,
     fold_lsb_pair: ComputePipeline,
+
+    sumcheck_fused_layout: BindGroupLayout,
+    fold_and_sumcheck_round_reduce: ComputePipeline,
 }
 
 fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -307,6 +312,33 @@ impl ProverPipelines {
             cache: None,
         });
 
+        let sumcheck_fused_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ligerito_prover_sumcheck_fused_bgl"),
+                entries: &[
+                    storage_entry(0, true),
+                    storage_entry(1, true),
+                    storage_entry(2, false),
+                    storage_entry(3, false),
+                    uniform_entry(4),
+                    storage_entry(5, false),
+                ],
+            });
+        let sumcheck_fused_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("ligerito_prover_sumcheck_fused_pl"),
+            bind_group_layouts: &[&sumcheck_fused_layout],
+            push_constant_ranges: &[],
+        });
+        let fold_and_sumcheck_round_reduce =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("fold_and_sumcheck_round_reduce_gf128"),
+                layout: Some(&sumcheck_fused_pl),
+                module: &sumcheck_mod,
+                entry_point: Some("fold_and_sumcheck_round_reduce_gf128"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+
         Self {
             lift_gf32_layout,
             lift_gf32,
@@ -317,7 +349,276 @@ impl ProverPipelines {
             sumcheck_layout,
             sumcheck_round_reduce,
             fold_lsb_pair,
+            sumcheck_fused_layout,
+            fold_and_sumcheck_round_reduce,
         }
+    }
+}
+
+/// Split `total_wg` workgroups into a 2D `(wx, wy)` dispatch grid bounded by
+/// `limits.max_compute_workgroups_per_dimension()`.
+fn dispatch_2d_workgroups(limits: &DeviceLimits, total_wg: u64) -> Result<(u32, u32), GpuError> {
+    if total_wg == 0 {
+        return Ok((0, 0));
+    }
+    let max_dim = limits.max_compute_workgroups_per_dimension() as u64;
+    if total_wg <= max_dim {
+        return Ok((total_wg as u32, 1));
+    }
+    let x = max_dim;
+    let y = total_wg.div_ceil(x);
+    if y > max_dim {
+        return Err(GpuError::WorkgroupLimitExceeded {
+            requested_workgroups: total_wg,
+            max_per_dim: limits.max_compute_workgroups_per_dimension(),
+        });
+    }
+    Ok((x as u32, y as u32))
+}
+
+/// Target ~4–8 pairs per thread for grid-stride `U256` sumcheck reductions so
+/// `gf128_reduce_256` runs once per thread and partial-sum readbacks shrink 4x–8x.
+fn sumcheck_reduce_workgroups(num_pairs: u64) -> u64 {
+    if num_pairs == 0 {
+        return 1;
+    }
+    let pairs_per_thread = if num_pairs >= 65_536 {
+        8
+    } else if num_pairs >= 4_096 {
+        4
+    } else {
+        1
+    };
+    num_pairs.div_ceil(SUMCHECK_WG_SIZE * pairs_per_thread).max(1)
+}
+
+/// Target 2–4 elements per thread when folding large vectors so the workgroup
+/// shared-memory nibble LUT setup is amortized across multiple elements.
+fn sumcheck_fold_workgroups(half_len: u64) -> u64 {
+    if half_len == 0 {
+        return 1;
+    }
+    let elems_per_thread = if half_len >= 65_536 {
+        4
+    } else if half_len >= 8_192 {
+        2
+    } else {
+        1
+    };
+    half_len.div_ceil(SUMCHECK_WG_SIZE * elems_per_thread).max(1)
+}
+
+/// Growable pool of resident ping-pong vectors, staging buffers, and uniform
+/// parameter slots reused across proofs and sumcheck rounds.
+///
+/// Lock discipline: callers acquire cloned `Arc<Buffer>` handles synchronously
+/// and drop the [`Mutex`] guard immediately—never across `.await` points.
+#[derive(Default)]
+struct ProverScratchPool {
+    v_a: Option<(Arc<Buffer>, u64)>,
+    v_b: Option<(Arc<Buffer>, u64)>,
+    b_a: Option<(Arc<Buffer>, u64)>,
+    b_b: Option<(Arc<Buffer>, u64)>,
+    partials_gpu: Option<(Arc<Buffer>, u64)>,
+    partials_staging: Option<(Arc<Buffer>, u64)>,
+    yr_staging: Option<(Arc<Buffer>, u64)>,
+    hybrid_pair_staging: Option<(Arc<Buffer>, u64)>,
+    uniforms: Vec<(Arc<Buffer>, u64)>,
+}
+
+impl ProverScratchPool {
+    fn storage_buffer_limit(gpu: &GpuDevice) -> u64 {
+        (gpu.limits.max_storage_buffer_binding_size() as u64).min(gpu.limits.max_buffer_size())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_slot(
+        device: &wgpu::Device,
+        limit: u64,
+        slot: &mut Option<(Arc<Buffer>, u64)>,
+        min_bytes: u64,
+        min_floor: u64,
+        align_mask: u64,
+        usage: BufferUsages,
+        label: &'static str,
+    ) -> Arc<Buffer> {
+        let min_bytes = min_bytes.max(min_floor);
+        if let Some((buf, cap)) = slot.as_ref() {
+            if *cap >= min_bytes {
+                return Arc::clone(buf);
+            }
+        }
+        let prev_cap = slot.as_ref().map_or(0, |(_, c)| *c);
+        let mut alloc_bytes = min_bytes
+            .max(prev_cap.saturating_mul(2))
+            .checked_next_power_of_two()
+            .unwrap_or(limit);
+        if alloc_bytes > limit {
+            alloc_bytes = if limit >= min_bytes {
+                (limit & !align_mask).max(min_bytes)
+            } else {
+                min_bytes
+            };
+        }
+        let buf = Arc::new(device.create_buffer(&BufferDescriptor {
+            label: Some(label),
+            size: alloc_bytes,
+            usage,
+            mapped_at_creation: false,
+        }));
+        *slot = Some((Arc::clone(&buf), alloc_bytes));
+        buf
+    }
+
+    fn acquire_vec_buffers(
+        pool: &Mutex<Self>,
+        gpu: &GpuDevice,
+        min_bytes: u64,
+    ) -> (Arc<Buffer>, Arc<Buffer>, Arc<Buffer>, Arc<Buffer>) {
+        let limit = Self::storage_buffer_limit(gpu);
+        let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let v_a = Self::acquire_slot(
+            &gpu.device,
+            limit,
+            &mut guard.v_a,
+            min_bytes,
+            64,
+            15,
+            usage,
+            "ligerito_v_a",
+        );
+        let v_b = Self::acquire_slot(
+            &gpu.device,
+            limit,
+            &mut guard.v_b,
+            min_bytes,
+            64,
+            15,
+            usage,
+            "ligerito_v_b",
+        );
+        let b_a = Self::acquire_slot(
+            &gpu.device,
+            limit,
+            &mut guard.b_a,
+            min_bytes,
+            64,
+            15,
+            usage,
+            "ligerito_b_a",
+        );
+        let b_b = Self::acquire_slot(
+            &gpu.device,
+            limit,
+            &mut guard.b_b,
+            min_bytes,
+            64,
+            15,
+            usage,
+            "ligerito_b_b",
+        );
+        (v_a, v_b, b_a, b_b)
+    }
+
+    fn acquire_partials(
+        pool: &Mutex<Self>,
+        gpu: &GpuDevice,
+        min_bytes: u64,
+    ) -> (Arc<Buffer>, Arc<Buffer>) {
+        let storage_limit = Self::storage_buffer_limit(gpu);
+        let staging_limit = gpu.limits.max_buffer_size();
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu_buf = Self::acquire_slot(
+            &gpu.device,
+            storage_limit,
+            &mut guard.partials_gpu,
+            min_bytes,
+            64,
+            15,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            "ligerito_sumcheck_partials",
+        );
+        let staging_buf = Self::acquire_slot(
+            &gpu.device,
+            staging_limit,
+            &mut guard.partials_staging,
+            min_bytes,
+            64,
+            15,
+            BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            "ligerito_sumcheck_partials_staging",
+        );
+        (gpu_buf, staging_buf)
+    }
+
+    fn acquire_yr_staging(pool: &Mutex<Self>, gpu: &GpuDevice, min_bytes: u64) -> Arc<Buffer> {
+        let limit = gpu.limits.max_buffer_size();
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        Self::acquire_slot(
+            &gpu.device,
+            limit,
+            &mut guard.yr_staging,
+            min_bytes,
+            64,
+            15,
+            BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            "ligerito_yr_staging",
+        )
+    }
+
+    fn acquire_hybrid_pair_staging(
+        pool: &Mutex<Self>,
+        gpu: &GpuDevice,
+        min_bytes: u64,
+    ) -> Arc<Buffer> {
+        let limit = gpu.limits.max_buffer_size();
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        Self::acquire_slot(
+            &gpu.device,
+            limit,
+            &mut guard.hybrid_pair_staging,
+            min_bytes,
+            64,
+            15,
+            BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            "ligerito_hybrid_pair_staging",
+        )
+    }
+
+    fn acquire_uniform(pool: &Mutex<Self>, gpu: &GpuDevice, slot: usize, bytes: &[u8]) -> Arc<Buffer> {
+        let min_bytes = (bytes.len() as u64).max(16);
+        let buf = {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            if slot < guard.uniforms.len() && guard.uniforms[slot].1 >= min_bytes {
+                Arc::clone(&guard.uniforms[slot].0)
+            } else {
+                let alloc_bytes = min_bytes.next_power_of_two().max(64);
+                let new_buf = Arc::new(gpu.device.create_buffer(&BufferDescriptor {
+                    label: Some("ligerito_prover_scratch_uniform"),
+                    size: alloc_bytes,
+                    usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                if slot < guard.uniforms.len() {
+                    guard.uniforms[slot] = (Arc::clone(&new_buf), alloc_bytes);
+                } else {
+                    while guard.uniforms.len() < slot {
+                        let filler = Arc::new(gpu.device.create_buffer(&BufferDescriptor {
+                            label: Some("ligerito_prover_scratch_uniform"),
+                            size: 64,
+                            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }));
+                        guard.uniforms.push((filler, 64));
+                    }
+                    guard.uniforms.push((Arc::clone(&new_buf), alloc_bytes));
+                }
+                new_buf
+            }
+        };
+        gpu.queue.write_buffer(&buf, 0, bytes);
+        buf
     }
 }
 
@@ -366,6 +667,7 @@ pub struct WebGpuProver {
     gpu: Arc<GpuDevice>,
     commit_backend: WebGpuCommitBackend,
     pipelines: ProverPipelines,
+    scratch: Mutex<ProverScratchPool>,
     embed_lut_buf: Buffer,
     cpu_cutoff: usize,
 }
@@ -393,6 +695,7 @@ impl WebGpuProver {
             gpu,
             commit_backend,
             pipelines,
+            scratch: Mutex::new(ProverScratchPool::default()),
             embed_lut_buf,
             cpu_cutoff: DEFAULT_GPU_SUMCHECK_CPU_CUTOFF,
         }
@@ -841,18 +1144,8 @@ impl WebGpuProver {
             return Ok((finalized, grind_nonces, aux));
         }
 
-        let make_vec_buf = |label: &'static str| {
-            self.gpu.device.create_buffer(&BufferDescriptor {
-                label: Some(label),
-                size: vec_bytes,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let mut v_cur = make_vec_buf("ligerito_v_a");
-        let mut v_next = make_vec_buf("ligerito_v_b");
-        let mut b_cur = make_vec_buf("ligerito_b_a");
-        let mut b_next = make_vec_buf("ligerito_b_b");
+        let (mut v_cur, mut v_next, mut b_cur, mut b_next) =
+            ProverScratchPool::acquire_vec_buffers(&self.scratch, &self.gpu, vec_bytes);
 
         if let Some(v_folded) = v_lifted {
             self.gpu
@@ -932,21 +1225,6 @@ impl WebGpuProver {
             }
         }
 
-        let max_wg = ((m0 / 2) as u64).div_ceil(MIN_WORKGROUP_SIZE_X as u64).max(1);
-        let partials_bytes = max_wg * 3 * (GF128_BYTES as u64);
-        let partials_gpu = self.gpu.device.create_buffer(&BufferDescriptor {
-            label: Some("ligerito_sumcheck_partials"),
-            size: partials_bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let partials_staging = self.gpu.device.create_buffer(&BufferDescriptor {
-            label: Some("ligerito_sumcheck_partials_staging"),
-            size: partials_bytes,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let mut cur_len = m0;
         let mut sumcheck_transcript = Vec::new();
 
@@ -977,15 +1255,13 @@ impl WebGpuProver {
             for round_idx in 0..k_i {
                 let half_len = cur_len / 2;
                 let coeffs = if let Some((fold_half_len, fold_r)) = pending_fold.take() {
-                    // Coalesce previous round's fold + this round's reduction into ONE submit.
+                    // Fuse previous round's fold + this round's reduction into ONE compute pass.
                     let c = self
                         .fold_and_sumcheck_round_coeffs_async(
                             &v_cur,
                             &b_cur,
                             &v_next,
                             &b_next,
-                            &partials_gpu,
-                            &partials_staging,
                             fold_half_len,
                             fold_r,
                             half_len,
@@ -995,15 +1271,8 @@ impl WebGpuProver {
                     core::mem::swap(&mut b_cur, &mut b_next);
                     c
                 } else {
-                    self.sumcheck_round_coeffs_async(
-                        &v_cur,
-                        &b_cur,
-                        &partials_gpu,
-                        &partials_staging,
-                        &b_next,
-                        half_len,
-                    )
-                    .await?
+                    self.sumcheck_round_coeffs_async(&v_cur, &b_cur, &b_next, half_len)
+                        .await?
                 };
                 fs.absorb_elem(coeffs.0);
                 fs.absorb_elem(coeffs.1);
@@ -1026,12 +1295,8 @@ impl WebGpuProver {
 
             if i == config.recursive_steps - 1 {
                 let yr_bytes = (cur_len as u64) * (GF128_BYTES as u64);
-                let yr_staging = self.gpu.device.create_buffer(&BufferDescriptor {
-                    label: Some("ligerito_yr_staging"),
-                    size: yr_bytes,
-                    usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                let yr_staging =
+                    ProverScratchPool::acquire_yr_staging(&self.scratch, &self.gpu, yr_bytes);
                 let mut encoder =
                     self.gpu
                         .device
@@ -1343,19 +1608,9 @@ impl WebGpuProver {
             return Ok((finalized, claims));
         }
 
-        // Allocate reusable ping-pong resident buffers for `v` and `basis`.
-        let make_vec_buf = |label: &'static str| {
-            self.gpu.device.create_buffer(&BufferDescriptor {
-                label: Some(label),
-                size: vec_bytes,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let mut v_cur = make_vec_buf("ligerito_v_a");
-        let mut v_next = make_vec_buf("ligerito_v_b");
-        let mut b_cur = make_vec_buf("ligerito_b_a");
-        let mut b_next = make_vec_buf("ligerito_b_b");
+        // Acquire pooled ping-pong resident buffers for `v` and `basis`.
+        let (mut v_cur, mut v_next, mut b_cur, mut b_next) =
+            ProverScratchPool::acquire_vec_buffers(&self.scratch, &self.gpu, vec_bytes);
 
         // GPU `partial_eval_lift(raw_poly_buf, eq(rho_0)) -> v_cur`.
         self.dispatch_partial_eval_lift(&raw_poly_buf, &rho_0, m0, n0, is_t_gf32, &v_cur)?;
@@ -1429,22 +1684,6 @@ impl WebGpuProver {
             }
         }
 
-        // Allocate tiny reusable workgroup partial-sum buffers for sumcheck reductions.
-        let max_wg = ((m0 / 2) as u64).div_ceil(MIN_WORKGROUP_SIZE_X as u64).max(1);
-        let partials_bytes = max_wg * 3 * (GF128_BYTES as u64);
-        let partials_gpu = self.gpu.device.create_buffer(&BufferDescriptor {
-            label: Some("ligerito_sumcheck_partials"),
-            size: partials_bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let partials_staging = self.gpu.device.create_buffer(&BufferDescriptor {
-            label: Some("ligerito_sumcheck_partials_staging"),
-            size: partials_bytes,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let mut cur_len = m0;
         let mut sumcheck_transcript = Vec::new();
 
@@ -1479,8 +1718,6 @@ impl WebGpuProver {
                             &b_cur,
                             &v_next,
                             &b_next,
-                            &partials_gpu,
-                            &partials_staging,
                             fold_half_len,
                             fold_r,
                             half_len,
@@ -1490,15 +1727,8 @@ impl WebGpuProver {
                     core::mem::swap(&mut b_cur, &mut b_next);
                     c
                 } else {
-                    self.sumcheck_round_coeffs_async(
-                        &v_cur,
-                        &b_cur,
-                        &partials_gpu,
-                        &partials_staging,
-                        &b_next,
-                        half_len,
-                    )
-                    .await?
+                    self.sumcheck_round_coeffs_async(&v_cur, &b_cur, &b_next, half_len)
+                        .await?
                 };
                 fs.absorb_elem(coeffs.0);
                 fs.absorb_elem(coeffs.1);
@@ -1522,12 +1752,8 @@ impl WebGpuProver {
             if i == config.recursive_steps - 1 {
                 // Final round: read back ONLY the tiny `yr` vector (`cur_len` elements).
                 let yr_bytes = (cur_len as u64) * (GF128_BYTES as u64);
-                let yr_staging = self.gpu.device.create_buffer(&BufferDescriptor {
-                    label: Some("ligerito_yr_staging"),
-                    size: yr_bytes,
-                    usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                let yr_staging =
+                    ProverScratchPool::acquire_yr_staging(&self.scratch, &self.gpu, yr_bytes);
                 let mut encoder =
                     self.gpu
                         .device
@@ -1815,30 +2041,30 @@ impl WebGpuProver {
         &self,
         v_cur: &Buffer,
         b_cur: &Buffer,
-        partials_gpu: &Buffer,
-        partials_staging: &Buffer,
         unused_b_dst: &Buffer,
         half_len: usize,
     ) -> Result<(U, U, U), GpuError> {
-        let (wx, wy) = self.gpu.limits.dispatch_2d(half_len as u64)?;
+        let total_wg = sumcheck_reduce_workgroups(half_len as u64);
+        let (wx, wy) = dispatch_2d_workgroups(&self.gpu.limits, total_wg)?;
         let num_wg = (wx as u64) * (wy as u64);
         let read_bytes = num_wg * 3 * (GF128_BYTES as u64);
+        let (partials_gpu, partials_staging) =
+            ProverScratchPool::acquire_partials(&self.scratch, &self.gpu, read_bytes);
 
         let params = SumcheckParams {
             half_len: half_len as u32,
-            _pad0: 0,
+            grid_x: wx,
             _pad1: 0,
             _pad2: 0,
             challenge: [0u32; 4],
         };
-        let params_buf = self
-            .gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ligerito_sumcheck_reduce_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: BufferUsages::UNIFORM,
-            });
+        let params_buf = ProverScratchPool::acquire_uniform(
+            &self.scratch,
+            &self.gpu,
+            0,
+            bytemuck::bytes_of(&params),
+        );
+        let param_size = NonZeroU64::new(core::mem::size_of::<SumcheckParams>() as u64);
 
         let bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ligerito_sumcheck_reduce_bg"),
@@ -1862,7 +2088,11 @@ impl WebGpuProver {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: params_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &*params_buf,
+                        offset: 0,
+                        size: param_size,
+                    }),
                 },
             ],
         });
@@ -1882,11 +2112,11 @@ impl WebGpuProver {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(wx, wy, 1);
         }
-        encoder.copy_buffer_to_buffer(partials_gpu, 0, partials_staging, 0, read_bytes);
+        encoder.copy_buffer_to_buffer(&partials_gpu, 0, &partials_staging, 0, read_bytes);
         self.gpu.queue.submit(Some(encoder.finish()));
 
         let raw =
-            super::commit::read_staging_buffer(&self.gpu.device, partials_staging, read_bytes)
+            super::commit::read_staging_buffer(&self.gpu.device, &partials_staging, read_bytes)
                 .await?;
         let partials: Vec<U> = bytemuck::pod_collect_to_vec(&raw);
         let (mut s0, mut s1, mut s2) = (U::zero(), U::zero(), U::zero());
@@ -1907,23 +2137,23 @@ impl WebGpuProver {
         half_len: usize,
         challenge: U,
     ) -> Result<(), GpuError> {
-        let (wx, wy) = self.gpu.limits.dispatch_2d(half_len as u64)?;
+        let total_wg = sumcheck_fold_workgroups(half_len as u64);
+        let (wx, wy) = dispatch_2d_workgroups(&self.gpu.limits, total_wg)?;
         let challenge_words: [u32; 4] = *bytemuck::from_bytes(bytemuck::bytes_of(&challenge));
         let params = SumcheckParams {
             half_len: half_len as u32,
-            _pad0: 0,
+            grid_x: wx,
             _pad1: 0,
             _pad2: 0,
             challenge: challenge_words,
         };
-        let params_buf = self
-            .gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ligerito_fold_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: BufferUsages::UNIFORM,
-            });
+        let params_buf = ProverScratchPool::acquire_uniform(
+            &self.scratch,
+            &self.gpu,
+            1,
+            bytemuck::bytes_of(&params),
+        );
+        let param_size = NonZeroU64::new(core::mem::size_of::<SumcheckParams>() as u64);
 
         let bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ligerito_fold_bg"),
@@ -1947,7 +2177,11 @@ impl WebGpuProver {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: params_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &*params_buf,
+                        offset: 0,
+                        size: param_size,
+                    }),
                 },
             ],
         });
@@ -1979,12 +2213,8 @@ impl WebGpuProver {
     ) -> Result<(Vec<U>, Vec<U>), GpuError> {
         let single_bytes = (len as u64) * (GF128_BYTES as u64);
         let total_bytes = single_bytes * 2;
-        let staging = self.gpu.device.create_buffer(&BufferDescriptor {
-            label: Some("ligerito_hybrid_pair_staging"),
-            size: total_bytes,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let staging =
+            ProverScratchPool::acquire_hybrid_pair_staging(&self.scratch, &self.gpu, total_bytes);
         let mut encoder = self
             .gpu
             .device
@@ -2010,32 +2240,38 @@ impl WebGpuProver {
         b_src: &Buffer,
         v_dst: &Buffer,
         b_dst: &Buffer,
-        partials_gpu: &Buffer,
-        partials_staging: &Buffer,
         fold_half_len: usize,
         challenge: U,
         next_half_len: usize,
     ) -> Result<(U, U, U), GpuError> {
-        let (fold_wx, fold_wy) = self.gpu.limits.dispatch_2d(fold_half_len as u64)?;
+        debug_assert_eq!(fold_half_len, next_half_len * 2);
+        let _ = fold_half_len;
+        let total_wg = sumcheck_reduce_workgroups(next_half_len as u64);
+        let (wx, wy) = dispatch_2d_workgroups(&self.gpu.limits, total_wg)?;
+        let num_wg = (wx as u64) * (wy as u64);
+        let read_bytes = num_wg * 3 * (GF128_BYTES as u64);
+        let (partials_gpu, partials_staging) =
+            ProverScratchPool::acquire_partials(&self.scratch, &self.gpu, read_bytes);
+
         let challenge_words: [u32; 4] = *bytemuck::from_bytes(bytemuck::bytes_of(&challenge));
-        let fold_params = SumcheckParams {
-            half_len: fold_half_len as u32,
-            _pad0: 0,
+        let params = SumcheckParams {
+            half_len: next_half_len as u32,
+            grid_x: wx,
             _pad1: 0,
             _pad2: 0,
             challenge: challenge_words,
         };
-        let fold_params_buf =
-            self.gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("ligerito_fold_params"),
-                    contents: bytemuck::bytes_of(&fold_params),
-                    usage: BufferUsages::UNIFORM,
-                });
-        let fold_bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ligerito_fold_bg"),
-            layout: &self.pipelines.sumcheck_layout,
+        let params_buf = ProverScratchPool::acquire_uniform(
+            &self.scratch,
+            &self.gpu,
+            2,
+            bytemuck::bytes_of(&params),
+        );
+        let param_size = NonZeroU64::new(core::mem::size_of::<SumcheckParams>() as u64);
+
+        let bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ligerito_fold_and_reduce_bg"),
+            layout: &self.pipelines.sumcheck_fused_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -2055,52 +2291,15 @@ impl WebGpuProver {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: fold_params_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let (red_wx, red_wy) = self.gpu.limits.dispatch_2d(next_half_len as u64)?;
-        let num_wg = (red_wx as u64) * (red_wy as u64);
-        let read_bytes = num_wg * 3 * (GF128_BYTES as u64);
-        let red_params = SumcheckParams {
-            half_len: next_half_len as u32,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-            challenge: [0u32; 4],
-        };
-        let red_params_buf =
-            self.gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("ligerito_sumcheck_reduce_params"),
-                    contents: bytemuck::bytes_of(&red_params),
-                    usage: BufferUsages::UNIFORM,
-                });
-        let red_bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ligerito_sumcheck_reduce_bg"),
-            layout: &self.pipelines.sumcheck_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: v_dst.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &*params_buf,
+                        offset: 0,
+                        size: param_size,
+                    }),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: b_dst.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
+                    binding: 5,
                     resource: partials_gpu.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: b_src.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: red_params_buf.as_entire_binding(),
                 },
             ],
         });
@@ -2113,27 +2312,18 @@ impl WebGpuProver {
             });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("fold_lsb_pair"),
+                label: Some("fold_and_sumcheck_round_reduce"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipelines.fold_lsb_pair);
-            pass.set_bind_group(0, &fold_bg, &[]);
-            pass.dispatch_workgroups(fold_wx, fold_wy, 1);
+            pass.set_pipeline(&self.pipelines.fold_and_sumcheck_round_reduce);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(wx, wy, 1);
         }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("sumcheck_round_reduce"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.sumcheck_round_reduce);
-            pass.set_bind_group(0, &red_bg, &[]);
-            pass.dispatch_workgroups(red_wx, red_wy, 1);
-        }
-        encoder.copy_buffer_to_buffer(partials_gpu, 0, partials_staging, 0, read_bytes);
+        encoder.copy_buffer_to_buffer(&partials_gpu, 0, &partials_staging, 0, read_bytes);
         self.gpu.queue.submit(Some(encoder.finish()));
 
         let raw =
-            super::commit::read_staging_buffer(&self.gpu.device, partials_staging, read_bytes)
+            super::commit::read_staging_buffer(&self.gpu.device, &partials_staging, read_bytes)
                 .await?;
         let partials: Vec<U> = bytemuck::pod_collect_to_vec(&raw);
         let (mut s0, mut s1, mut s2) = (U::zero(), U::zero(), U::zero());
