@@ -7,6 +7,31 @@ Sound binary-field (`GF(2^128)`) RV32I zkVM over `ligerito` with native weighted
 - **Live Demo:** https://ligerito.rotko.net/zkdoom/ — real 1993 DOOM compiled to RV32I, proving frames in-browser with WebGPU + WASM-threads `ligerito-vm` + BLAKE3 WOTS+C.
 - **Repository:** https://github.com/rotkonetworks/zkdoom
 
+## Architecture
+
+```mermaid
+flowchart TD
+    A["RV32I / RV32IM ELF32 Guest (e.g., Rust no_std or DOOM)"] --> B["elf.rs: Program::from_elf_with_ram"]
+    B --> C["fast.rs / isa.rs: Simulate & Weighted Gas Meter"]
+    C --> D["Statement: program_digest, gas_limit, gas_used, OOG flag"]
+    C --> E["arith.rs / cs.rs: Phase 1 Witness & R1CS Constraints"]
+
+    subgraph Prover["Prover Pipeline (CPU / WASM-threads / WebGPU)"]
+        E --> F["Commit cm_1: ROM + Regs + RAM + Execution Trace"]
+        F --> G["Fiat-Shamir (BLAKE3): Challenges alpha, beta, gamma"]
+        G --> H["Offline Memory Checking: Grand Products over GF(2^128)"]
+        G --> I["GKR & Zerocheck (ligerito-bitz / WGSL)"]
+        H --> J["Commit cm_2: Phase 2 Grand-Product Witness"]
+        I --> K["Ring Switch & BitZ PCS Openings"]
+        J --> K
+        K --> L["Ligerito Additive FFT / RS + BLAKE3 Merkle"]
+    end
+
+    D --> M["BitzVmProof / VmProof (Release128, Fast or Hvzk)"]
+    L --> M
+    M --> N["Verifier: verify_vm_bitz / verify_vm (Shape + Sumcheck + Queries)"]
+```
+
 ## Supported ISA & Gas Schedule
 
 - **37 RV32I opcodes** (1 cycle per instruction): full ALU, shifts, comparisons, branches, `LUI`, `JAL`, `JALR`, word/halfword/byte loads & stores (`LW`, `LH`, `LHU`, `LB`, `LBU`, `SW`, `SH`, `SB`), and `Halt`.
