@@ -44,7 +44,8 @@ fn encode_proof_bytes(proof: &GkrGrandProductProof) -> Vec<u8> {
 fn webgpu_resident_gkr_matches_cpu_byte_for_byte() {
     let prover = WebGpuGkrProver::new()
         .expect("WebGPU adapter required for live GPU GKR test")
-        .with_gpu_cutoff(0);
+        .with_gpu_cutoff(0)
+        .with_b_round_gpu_cutoff(0);
 
     // Covers:
     // - below bucketing threshold (r1 < 4)

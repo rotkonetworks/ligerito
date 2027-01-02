@@ -52,9 +52,13 @@ const GF128_BYTES: usize = 16;
 /// avoid per-round WebGPU fence/readback latency dominating tiny vectors.
 #[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_GPU_SUMCHECK_CPU_CUTOFF: usize = 131_072;
+/// On multi-threaded browser WASM, avoid ~15–20 tiny Dawn `mapAsync` fences
+/// while keeping initial RS+Merkle commit on GPU.
+#[cfg(all(target_arch = "wasm32", feature = "parallel"))]
+pub const DEFAULT_GPU_SUMCHECK_CPU_CUTOFF: usize = 16_384;
 /// On single-threaded browser WASM, keep smaller vectors on GPU longer, handing
 /// off only once per-round Dawn IPC `mapAsync` overhead dominates compute.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "parallel")))]
 pub const DEFAULT_GPU_SUMCHECK_CPU_CUTOFF: usize = 2_048;
 
 enum WitnessPrev<U: BinaryFieldElement + Send + Sync + Pod + 'static> {
