@@ -11,7 +11,8 @@ use crate::{
     FinalLigeroProof, FinalizedLigeritoProof, GrindedLigeritoProof, LigeritoProof, ProverConfig,
     RecursiveLigeroCommitment, RecursiveLigeroProof, SumcheckTranscript,
 };
-use binary_fields::BinaryFieldElement;
+use binary_fields::{BinaryElem128, BinaryFieldElement, BinaryPoly128, BinaryPoly256};
+use core::any::TypeId;
 
 #[cfg(feature = "parallel")]
 use crate::sumcheck_polys::induce_sumcheck_poly_parallel_fast as induce_sumcheck_poly_auto;
@@ -60,6 +61,96 @@ fn product_sumcheck_round<U: BinaryFieldElement>(
     (coeffs, r)
 }
 
+#[inline(always)]
+fn u_to_gf128<U: bytemuck::Pod>(x: U) -> BinaryElem128 {
+    *bytemuck::from_bytes::<BinaryElem128>(bytemuck::bytes_of(&x))
+}
+
+#[inline(always)]
+fn gf128_to_u<U: bytemuck::Pod>(x: BinaryElem128) -> U {
+    *bytemuck::from_bytes::<U>(bytemuck::bytes_of(&x))
+}
+
+/// Unreduced 256-bit accumulator for GF(2^128) product sumcheck rounds.
+///
+/// Accumulates `carryless_mul_128_full` outputs as raw `(hi, lo)` `u128` XOR pairs
+/// and reduces modulo `x^128 + x^7 + x^2 + x + 1` once after all pairs (and threads)
+/// have been XOR-reduced.
+#[derive(Copy, Clone, Default)]
+struct SumcheckAcc256 {
+    s0_hi: u128,
+    s0_lo: u128,
+    s1_hi: u128,
+    s1_lo: u128,
+    s2_hi: u128,
+    s2_lo: u128,
+}
+
+impl SumcheckAcc256 {
+    #[inline(always)]
+    fn add_s0(&mut self, a: BinaryPoly128, b: BinaryPoly128) {
+        let (hi, lo) = binary_fields::simd::carryless_mul_128_full(a, b).split();
+        self.s0_hi ^= hi.value();
+        self.s0_lo ^= lo.value();
+    }
+
+    #[inline(always)]
+    fn add_s1(&mut self, a: BinaryPoly128, b: BinaryPoly128) {
+        let (hi, lo) = binary_fields::simd::carryless_mul_128_full(a, b).split();
+        self.s1_hi ^= hi.value();
+        self.s1_lo ^= lo.value();
+    }
+
+    #[inline(always)]
+    fn add_s2(&mut self, a: BinaryPoly128, b: BinaryPoly128) {
+        let (hi, lo) = binary_fields::simd::carryless_mul_128_full(a, b).split();
+        self.s2_hi ^= hi.value();
+        self.s2_lo ^= lo.value();
+    }
+
+    #[cfg(feature = "parallel")]
+    #[inline(always)]
+    fn merge(self, other: Self) -> Self {
+        Self {
+            s0_hi: self.s0_hi ^ other.s0_hi,
+            s0_lo: self.s0_lo ^ other.s0_lo,
+            s1_hi: self.s1_hi ^ other.s1_hi,
+            s1_lo: self.s1_lo ^ other.s1_lo,
+            s2_hi: self.s2_hi ^ other.s2_hi,
+            s2_lo: self.s2_lo ^ other.s2_lo,
+        }
+    }
+
+    #[inline(always)]
+    fn reduce<U: bytemuck::Pod>(self) -> (U, U, U) {
+        let s0 = BinaryElem128::from_poly(binary_fields::simd::reduce_gf128(
+            BinaryPoly256::from_parts(self.s0_hi, self.s0_lo),
+        ));
+        let s1 = BinaryElem128::from_poly(binary_fields::simd::reduce_gf128(
+            BinaryPoly256::from_parts(self.s1_hi, self.s1_lo),
+        ));
+        let s2 = BinaryElem128::from_poly(binary_fields::simd::reduce_gf128(
+            BinaryPoly256::from_parts(self.s2_hi, self.s2_lo),
+        ));
+        (gf128_to_u(s0), gf128_to_u(s1), gf128_to_u(s2))
+    }
+}
+
+#[inline]
+fn fold_lsb_in_place_skip_eq<U: BinaryFieldElement>(poly: &mut Vec<U>, r: U) {
+    let half = poly.len() / 2;
+    for i in 0..half {
+        let p0 = poly[2 * i];
+        let p1 = poly[2 * i + 1];
+        poly[i] = if p0 == p1 {
+            p0
+        } else {
+            p0.add(&r.mul(&p1.add(&p0)))
+        };
+    }
+    poly.truncate(half);
+}
+
 /// Fused initial linear-claim sumcheck + `partial_eval_lift` over the first `k` lsb variables.
 ///
 /// Materializes the batched claim weight vector `Q` directly into a flat buffer by
@@ -74,8 +165,9 @@ pub(crate) fn eval_claims_sumcheck_and_lift<T, U>(
 ) -> (Vec<U>, Vec<EvalSumcheckRound<U>>, Vec<U>, Vec<U>)
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + bytemuck::Pod + 'static,
 {
+    let is_gf128 = TypeId::of::<U>() == TypeId::of::<BinaryElem128>();
     let alphas: Vec<U> = (0..claims.len()).map(|_| fs.get_challenge()).collect();
     let mut q_mat = vec![U::zero(); poly.len()];
 
@@ -86,20 +178,46 @@ where
         match &claim.form {
             LinearClaimForm::OuterProduct { row_w, col_w, .. } => {
                 let cols = col_w.len();
-                if cols == 0 || row_w.is_empty() {
+                if cols == 0 || row_w.is_empty() || !row_w.iter().any(|&r| r != U::zero()) {
                     continue;
                 }
-                let col_scaled: Vec<U> = col_w.iter().map(|cw| alpha.mul(cw)).collect();
-                if !col_scaled.iter().any(|&c| c != U::zero()) {
+                let col_scaled: Vec<U> = col_w
+                    .iter()
+                    .map(|cw| {
+                        if *cw == U::zero() {
+                            U::zero()
+                        } else {
+                            alpha.mul(cw)
+                        }
+                    })
+                    .collect();
+                let nnz = col_scaled.iter().filter(|&&c| c != U::zero()).count();
+                if nnz == 0 {
                     continue;
                 }
+                let use_axpy = is_gf128 && nnz * 2 >= cols;
+                let nz_cols: Vec<(usize, U)> = if use_axpy {
+                    Vec::new()
+                } else {
+                    col_scaled
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(c, &cs)| (cs != U::zero()).then_some((c, cs)))
+                        .collect()
+                };
                 let fill_row = |(q_row, &rw): (&mut [U], &U)| {
                     if rw == U::zero() {
                         return;
                     }
-                    for (dst, &cs) in q_row.iter_mut().zip(col_scaled.iter()) {
-                        if cs != U::zero() {
-                            *dst = dst.add(&rw.mul(&cs));
+                    if use_axpy {
+                        binary_fields::axpy_gf128(
+                            bytemuck::cast_slice_mut(q_row),
+                            bytemuck::cast_slice(&col_scaled),
+                            u_to_gf128(rw),
+                        );
+                    } else {
+                        for &(c, cs) in &nz_cols {
+                            q_row[c] = q_row[c].add(&rw.mul(&cs));
                         }
                     }
                 };
@@ -131,14 +249,30 @@ where
                 ..
             } => {
                 let cols = col_w.len();
-                if cols == 0 || row_w.is_empty() {
+                if cols == 0 || row_w.is_empty() || !row_w.iter().any(|&r| r != U::zero()) {
                     continue;
                 }
                 let basis_a: [U; 4] = [
-                    alpha.mul(&basis[0]),
-                    alpha.mul(&basis[1]),
-                    alpha.mul(&basis[2]),
-                    alpha.mul(&basis[3]),
+                    if basis[0] == U::zero() {
+                        U::zero()
+                    } else {
+                        alpha.mul(&basis[0])
+                    },
+                    if basis[1] == U::zero() {
+                        U::zero()
+                    } else {
+                        alpha.mul(&basis[1])
+                    },
+                    if basis[2] == U::zero() {
+                        U::zero()
+                    } else {
+                        alpha.mul(&basis[2])
+                    },
+                    if basis[3] == U::zero() {
+                        U::zero()
+                    } else {
+                        alpha.mul(&basis[3])
+                    },
                 ];
                 if basis_a.iter().all(|&b| b == U::zero()) {
                     continue;
@@ -146,20 +280,50 @@ where
                 let row_stride = cols * 4;
                 let start = base_elem * 4;
                 let end = start + row_w.len() * row_stride;
+
+                let mut col_expanded = vec![U::zero(); row_stride];
+                let mut nnz = 0usize;
+                for (t, &cw) in col_w.iter().enumerate() {
+                    if cw == U::zero() {
+                        continue;
+                    }
+                    let base = t * 4;
+                    for d in 0..4 {
+                        if basis_a[d] != U::zero() {
+                            let v = cw.mul(&basis_a[d]);
+                            if v != U::zero() {
+                                col_expanded[base + d] = v;
+                                nnz += 1;
+                            }
+                        }
+                    }
+                }
+                if nnz == 0 {
+                    continue;
+                }
+                let use_axpy = is_gf128 && nnz * 2 >= row_stride;
+                let nz_cols: Vec<(usize, U)> = if use_axpy {
+                    Vec::new()
+                } else {
+                    col_expanded
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, &cs)| (cs != U::zero()).then_some((j, cs)))
+                        .collect()
+                };
                 let fill_row = |(q_row, &rw): (&mut [U], &U)| {
                     if rw == U::zero() {
                         return;
                     }
-                    for (t, &cw) in col_w.iter().enumerate() {
-                        if cw == U::zero() {
-                            continue;
-                        }
-                        let coeff = rw.mul(&cw);
-                        let base = t * 4;
-                        for d in 0..4 {
-                            if basis_a[d] != U::zero() {
-                                q_row[base + d] = q_row[base + d].add(&coeff.mul(&basis_a[d]));
-                            }
+                    if use_axpy {
+                        binary_fields::axpy_gf128(
+                            bytemuck::cast_slice_mut(q_row),
+                            bytemuck::cast_slice(&col_expanded),
+                            u_to_gf128(rw),
+                        );
+                    } else {
+                        for &(j, cs) in &nz_cols {
+                            q_row[j] = q_row[j].add(&rw.mul(&cs));
                         }
                     }
                 };
@@ -185,10 +349,26 @@ where
             }
             LinearClaimForm::Elem4Sparse { elems, basis } => {
                 let basis_a: [U; 4] = [
-                    alpha.mul(&basis[0]),
-                    alpha.mul(&basis[1]),
-                    alpha.mul(&basis[2]),
-                    alpha.mul(&basis[3]),
+                    if basis[0] == U::zero() {
+                        U::zero()
+                    } else {
+                        alpha.mul(&basis[0])
+                    },
+                    if basis[1] == U::zero() {
+                        U::zero()
+                    } else {
+                        alpha.mul(&basis[1])
+                    },
+                    if basis[2] == U::zero() {
+                        U::zero()
+                    } else {
+                        alpha.mul(&basis[2])
+                    },
+                    if basis[3] == U::zero() {
+                        U::zero()
+                    } else {
+                        alpha.mul(&basis[3])
+                    },
                 ];
                 if basis_a.iter().all(|&b| b == U::zero()) {
                     continue;
@@ -227,39 +407,105 @@ where
     let mut eval_rounds = Vec::with_capacity(k);
 
     // Round 0: fused directly from `poly: &[T]` lifted in registers and `q_mat`.
-    let round0_pair = |acc: (U, U, U), (vp, qp): (&[T], &[U])| {
-        let q0 = qp[0];
-        let q1 = qp[1];
-        if q0 == U::zero() && q1 == U::zero() {
-            return acc;
-        }
-        let v0 = U::from(vp[0]);
-        let v1 = U::from(vp[1]);
-        (
-            acc.0.add(&v0.mul(&q0)),
-            acc.1.add(&v1.mul(&q1)),
-            acc.2.add(&v1.add(&v0).mul(&q1.add(&q0))),
-        )
-    };
-    #[cfg(feature = "parallel")]
-    let (s0, s1, s2) = if poly.len() >= 4096 {
-        poly.par_chunks_exact(2)
-            .zip(q_mat.par_chunks_exact(2))
-            .fold(|| (U::zero(), U::zero(), U::zero()), round0_pair)
-            .reduce(
-                || (U::zero(), U::zero(), U::zero()),
-                |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
-            )
+    let (s0, s1, s2) = if is_gf128 {
+        let q_mat_128: &[BinaryElem128] = bytemuck::cast_slice(&q_mat);
+        let round0_pair_gf128 = |mut acc: SumcheckAcc256, (vp, qp): (&[T], &[BinaryElem128])| {
+            let q0 = qp[0].poly();
+            let q1 = qp[1].poly();
+            let q0v = q0.value();
+            let q1v = q1.value();
+            if (q0v | q1v) == 0 {
+                return acc;
+            }
+            let v0 = u_to_gf128(U::from(vp[0])).poly();
+            let v1 = u_to_gf128(U::from(vp[1])).poly();
+            let v0v = v0.value();
+            let v1v = v1.value();
+            if q0v == q1v {
+                if v0v != 0 {
+                    acc.add_s0(v0, q0);
+                }
+                if v1v != 0 {
+                    acc.add_s1(v1, q1);
+                }
+            } else {
+                if q0v != 0 && v0v != 0 {
+                    acc.add_s0(v0, q0);
+                }
+                if q1v != 0 && v1v != 0 {
+                    acc.add_s1(v1, q1);
+                }
+                let dv = v1v ^ v0v;
+                if dv != 0 {
+                    acc.add_s2(BinaryPoly128::new(dv), BinaryPoly128::new(q1v ^ q0v));
+                }
+            }
+            acc
+        };
+        #[cfg(feature = "parallel")]
+        let acc = if poly.len() >= 4096 {
+            poly.par_chunks_exact(2)
+                .zip(q_mat_128.par_chunks_exact(2))
+                .fold(SumcheckAcc256::default, round0_pair_gf128)
+                .reduce(SumcheckAcc256::default, SumcheckAcc256::merge)
+        } else {
+            poly.chunks_exact(2)
+                .zip(q_mat_128.chunks_exact(2))
+                .fold(SumcheckAcc256::default(), round0_pair_gf128)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let acc = poly
+            .chunks_exact(2)
+            .zip(q_mat_128.chunks_exact(2))
+            .fold(SumcheckAcc256::default(), round0_pair_gf128);
+        acc.reduce::<U>()
     } else {
-        poly.chunks_exact(2)
+        let round0_pair = |acc: (U, U, U), (vp, qp): (&[T], &[U])| {
+            let q0 = qp[0];
+            let q1 = qp[1];
+            if q0 == U::zero() && q1 == U::zero() {
+                return acc;
+            }
+            let v0 = U::from(vp[0]);
+            let v1 = U::from(vp[1]);
+            let s0 = if q0 != U::zero() {
+                acc.0.add(&v0.mul(&q0))
+            } else {
+                acc.0
+            };
+            let s1 = if q1 != U::zero() {
+                acc.1.add(&v1.mul(&q1))
+            } else {
+                acc.1
+            };
+            let s2 = if q0 == q1 {
+                acc.2
+            } else {
+                acc.2.add(&v1.add(&v0).mul(&q1.add(&q0)))
+            };
+            (s0, s1, s2)
+        };
+        #[cfg(feature = "parallel")]
+        let res = if poly.len() >= 4096 {
+            poly.par_chunks_exact(2)
+                .zip(q_mat.par_chunks_exact(2))
+                .fold(|| (U::zero(), U::zero(), U::zero()), round0_pair)
+                .reduce(
+                    || (U::zero(), U::zero(), U::zero()),
+                    |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
+                )
+        } else {
+            poly.chunks_exact(2)
+                .zip(q_mat.chunks_exact(2))
+                .fold((U::zero(), U::zero(), U::zero()), round0_pair)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let res = poly
+            .chunks_exact(2)
             .zip(q_mat.chunks_exact(2))
-            .fold((U::zero(), U::zero(), U::zero()), round0_pair)
+            .fold((U::zero(), U::zero(), U::zero()), round0_pair);
+        res
     };
-    #[cfg(not(feature = "parallel"))]
-    let (s0, s1, s2) = poly
-        .chunks_exact(2)
-        .zip(q_mat.chunks_exact(2))
-        .fold((U::zero(), U::zero(), U::zero()), round0_pair);
 
     fs.absorb_elem(s0);
     fs.absorb_elem(s1);
@@ -269,9 +515,13 @@ where
     rho.push(r0);
 
     let fold_v0 = |vp: &[T]| {
-        let v0 = U::from(vp[0]);
-        let v1 = U::from(vp[1]);
-        v0.add(&r0.mul(&v1.add(&v0)))
+        if vp[0] == vp[1] {
+            U::from(vp[0])
+        } else {
+            let v0 = U::from(vp[0]);
+            let v1 = U::from(vp[1]);
+            v0.add(&r0.mul(&v1.add(&v0)))
+        }
     };
     let fold_q0 = |qp: &[U]| {
         let p0 = qp[0];
@@ -301,42 +551,120 @@ where
     );
     drop(q_mat);
 
+    #[cfg(feature = "parallel")]
+    let (mut v_next, mut q_next): (Vec<U>, Vec<U>) = if k > 1 && v_cur.len() >= 8192 {
+        let half = v_cur.len() / 2;
+        (vec![U::zero(); half], vec![U::zero(); half])
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     for _ in 1..k {
-        let round_pair = |acc: (U, U, U), (vp, qp): (&[U], &[U])| {
-            let q0 = qp[0];
-            let q1 = qp[1];
-            if q0 == U::zero() && q1 == U::zero() {
-                return acc;
-            }
-            let v0 = vp[0];
-            let v1 = vp[1];
-            (
-                acc.0.add(&v0.mul(&q0)),
-                acc.1.add(&v1.mul(&q1)),
-                acc.2.add(&v1.add(&v0).mul(&q1.add(&q0))),
-            )
-        };
-        #[cfg(feature = "parallel")]
-        let (s0, s1, s2) = if v_cur.len() >= 4096 {
-            v_cur
-                .par_chunks_exact(2)
-                .zip(q_cur.par_chunks_exact(2))
-                .fold(|| (U::zero(), U::zero(), U::zero()), round_pair)
-                .reduce(
-                    || (U::zero(), U::zero(), U::zero()),
-                    |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
-                )
+        let (s0, s1, s2) = if is_gf128 {
+            let v_128: &[BinaryElem128] = bytemuck::cast_slice(&v_cur);
+            let q_128: &[BinaryElem128] = bytemuck::cast_slice(&q_cur);
+            let round_pair_gf128 =
+                |mut acc: SumcheckAcc256, (vp, qp): (&[BinaryElem128], &[BinaryElem128])| {
+                    let q0 = qp[0].poly();
+                    let q1 = qp[1].poly();
+                    let q0v = q0.value();
+                    let q1v = q1.value();
+                    if (q0v | q1v) == 0 {
+                        return acc;
+                    }
+                    let v0 = vp[0].poly();
+                    let v1 = vp[1].poly();
+                    let v0v = v0.value();
+                    let v1v = v1.value();
+                    if q0v == q1v {
+                        if v0v != 0 {
+                            acc.add_s0(v0, q0);
+                        }
+                        if v1v != 0 {
+                            acc.add_s1(v1, q1);
+                        }
+                    } else {
+                        if q0v != 0 && v0v != 0 {
+                            acc.add_s0(v0, q0);
+                        }
+                        if q1v != 0 && v1v != 0 {
+                            acc.add_s1(v1, q1);
+                        }
+                        let dv = v1v ^ v0v;
+                        if dv != 0 {
+                            acc.add_s2(BinaryPoly128::new(dv), BinaryPoly128::new(q1v ^ q0v));
+                        }
+                    }
+                    acc
+                };
+            #[cfg(feature = "parallel")]
+            let acc = if v_cur.len() >= 4096 {
+                v_128
+                    .par_chunks_exact(2)
+                    .zip(q_128.par_chunks_exact(2))
+                    .fold(SumcheckAcc256::default, round_pair_gf128)
+                    .reduce(SumcheckAcc256::default, SumcheckAcc256::merge)
+            } else {
+                v_128
+                    .chunks_exact(2)
+                    .zip(q_128.chunks_exact(2))
+                    .fold(SumcheckAcc256::default(), round_pair_gf128)
+            };
+            #[cfg(not(feature = "parallel"))]
+            let acc = v_128
+                .chunks_exact(2)
+                .zip(q_128.chunks_exact(2))
+                .fold(SumcheckAcc256::default(), round_pair_gf128);
+            acc.reduce::<U>()
         } else {
-            v_cur
+            let round_pair = |acc: (U, U, U), (vp, qp): (&[U], &[U])| {
+                let q0 = qp[0];
+                let q1 = qp[1];
+                if q0 == U::zero() && q1 == U::zero() {
+                    return acc;
+                }
+                let v0 = vp[0];
+                let v1 = vp[1];
+                let s0 = if q0 != U::zero() {
+                    acc.0.add(&v0.mul(&q0))
+                } else {
+                    acc.0
+                };
+                let s1 = if q1 != U::zero() {
+                    acc.1.add(&v1.mul(&q1))
+                } else {
+                    acc.1
+                };
+                let s2 = if q0 == q1 {
+                    acc.2
+                } else {
+                    acc.2.add(&v1.add(&v0).mul(&q1.add(&q0)))
+                };
+                (s0, s1, s2)
+            };
+            #[cfg(feature = "parallel")]
+            let res = if v_cur.len() >= 4096 {
+                v_cur
+                    .par_chunks_exact(2)
+                    .zip(q_cur.par_chunks_exact(2))
+                    .fold(|| (U::zero(), U::zero(), U::zero()), round_pair)
+                    .reduce(
+                        || (U::zero(), U::zero(), U::zero()),
+                        |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
+                    )
+            } else {
+                v_cur
+                    .chunks_exact(2)
+                    .zip(q_cur.chunks_exact(2))
+                    .fold((U::zero(), U::zero(), U::zero()), round_pair)
+            };
+            #[cfg(not(feature = "parallel"))]
+            let res = v_cur
                 .chunks_exact(2)
                 .zip(q_cur.chunks_exact(2))
-                .fold((U::zero(), U::zero(), U::zero()), round_pair)
+                .fold((U::zero(), U::zero(), U::zero()), round_pair);
+            res
         };
-        #[cfg(not(feature = "parallel"))]
-        let (s0, s1, s2) = v_cur
-            .chunks_exact(2)
-            .zip(q_cur.chunks_exact(2))
-            .fold((U::zero(), U::zero(), U::zero()), round_pair);
 
         fs.absorb_elem(s0);
         fs.absorb_elem(s1);
@@ -347,28 +675,40 @@ where
 
         #[cfg(feature = "parallel")]
         if v_cur.len() >= 8192 {
-            v_cur = v_cur
-                .par_chunks_exact(2)
-                .map(|p| p[0].add(&r.mul(&p[1].add(&p[0]))))
-                .collect();
-            q_cur = q_cur
-                .par_chunks_exact(2)
-                .map(|p| {
-                    if p[0] == p[1] {
+            let half = v_cur.len() / 2;
+            v_next.truncate(half);
+            v_next
+                .par_iter_mut()
+                .zip(v_cur.par_chunks_exact(2))
+                .for_each(|(dst, p)| {
+                    *dst = if p[0] == p[1] {
                         p[0]
                     } else {
                         p[0].add(&r.mul(&p[1].add(&p[0])))
-                    }
-                })
-                .collect();
+                    };
+                });
+            core::mem::swap(&mut v_cur, &mut v_next);
+
+            q_next.truncate(half);
+            q_next
+                .par_iter_mut()
+                .zip(q_cur.par_chunks_exact(2))
+                .for_each(|(dst, p)| {
+                    *dst = if p[0] == p[1] {
+                        p[0]
+                    } else {
+                        p[0].add(&r.mul(&p[1].add(&p[0])))
+                    };
+                });
+            core::mem::swap(&mut q_cur, &mut q_next);
         } else {
-            fold_lsb_in_place(&mut v_cur, r);
-            fold_lsb_in_place(&mut q_cur, r);
+            fold_lsb_in_place_skip_eq(&mut v_cur, r);
+            fold_lsb_in_place_skip_eq(&mut q_cur, r);
         }
         #[cfg(not(feature = "parallel"))]
         {
-            fold_lsb_in_place(&mut v_cur, r);
-            fold_lsb_in_place(&mut q_cur, r);
+            fold_lsb_in_place_skip_eq(&mut v_cur, r);
+            fold_lsb_in_place_skip_eq(&mut q_cur, r);
         }
     }
 
