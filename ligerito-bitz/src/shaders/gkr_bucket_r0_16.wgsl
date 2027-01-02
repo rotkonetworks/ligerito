@@ -3,6 +3,7 @@
 //
 // Workgroup shared memory: 16 * 4 * 4 (atomic u32) + 16 * 16 (vec4<u32>) = 512 bytes.
 // Zero GF(2^128) multiplications in the O(l2) histogram loop; 16-thread parallel contraction.
+// Uses exact GF(2^128) zero-bucket elimination: H[0] = 1 ^ XOR_{b=1..15} H[b].
 
 struct BucketR0Params {
     l2: u32,
@@ -48,6 +49,10 @@ fn gkr_bucket_r0_16(
     var c = lid;
     while (c < params.l2) {
         let n4 = (read_nib16(row_base + c) >> nib_shift) & 0xFu;
+        if (n4 == 0u) {
+            c += 64u;
+            continue;
+        }
         let ec = eq_c[c];
         let base = n4 * 4u;
         atomicXor(&sh_h2[base], ec.x);
@@ -55,6 +60,16 @@ fn gkr_bucket_r0_16(
         atomicXor(&sh_h2[base + 2u], ec.z);
         atomicXor(&sh_h2[base + 3u], ec.w);
         c += 64u;
+    }
+    workgroupBarrier();
+
+    // Exact GF(2^128) zero-bucket recovery: H[0] = 1 ^ XOR_{b=1..15} H[b].
+    if (lid < 4u) {
+        var acc = select(0u, 1u, lid == 0u);
+        for (var b: u32 = 1u; b < 16u; b += 1u) {
+            acc ^= atomicLoad(&sh_h2[b * 4u + lid]);
+        }
+        atomicStore(&sh_h2[lid], acc);
     }
     workgroupBarrier();
 

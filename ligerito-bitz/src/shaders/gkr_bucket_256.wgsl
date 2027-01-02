@@ -4,11 +4,12 @@
 // Concatenated after `ligerito/src/gpu/shaders/binary_field.wgsl`.
 //
 // Workgroup shared memory:
-//   sh_h2: 256 * 4 * 4 = 4096 B
-//   sh_h0:  16 * 4 * 4 =  256 B
-//   sh_s0:  16 * 16    =  256 B
-//   sh_s2:  16 * 16    =  256 B
-//   Total              = 4864 B (~4.75 KiB, well under WebGPU's 16 KiB floor).
+//   sh_h2:  256 * 4 * 4 = 4096 B
+//   sh_tot:  16 * 16    =  256 B
+//   sh_s0:   16 * 16    =  256 B
+//   sh_s2:   16 * 16    =  256 B
+//   Total               = 4864 B (~4.75 KiB, well under WebGPU's 16 KiB floor).
+// Uses exact GF(2^128) zero-bucket elimination: H[0] = 1 ^ XOR_{b=1..255} H[b].
 
 struct Bucket256Params {
     l2: u32,
@@ -26,7 +27,7 @@ struct Bucket256Params {
 @group(0) @binding(6) var<uniform> params: Bucket256Params;
 
 var<workgroup> sh_h2: array<atomic<u32>, 1024>;
-var<workgroup> sh_h0: array<atomic<u32>, 64>;
+var<workgroup> sh_tot: array<vec4<u32>, 16>;
 var<workgroup> sh_s0: array<vec4<u32>, 16>;
 var<workgroup> sh_s2: array<vec4<u32>, 16>;
 
@@ -46,11 +47,10 @@ fn gkr_bucket_256(
     }
     let lid = local_id.x;
 
-    // Clear 256-bucket (16 u32/thread) and 16-bucket (1 u32/thread) histograms.
+    // Clear 256-bucket histogram (16 u32/thread).
     for (var i: u32 = 0u; i < 16u; i += 1u) {
         atomicStore(&sh_h2[lid + i * 64u], 0u);
     }
-    atomicStore(&sh_h0[lid], 0u);
     workgroupBarrier();
 
     let nib_g = br >> 1u;
@@ -60,18 +60,50 @@ fn gkr_bucket_256(
     var c = lid;
     while (c < params.l2) {
         let n8 = (read_nib16(row_base + c) >> nib_shift) & 0xFFu;
+        if (n8 == 0u) {
+            c += 64u;
+            continue;
+        }
         let ec = eq_c[c];
-        let b0 = (n8 & 0x0Fu) * 4u;
         let b2 = n8 * 4u;
-        atomicXor(&sh_h0[b0], ec.x);
-        atomicXor(&sh_h0[b0 + 1u], ec.y);
-        atomicXor(&sh_h0[b0 + 2u], ec.z);
-        atomicXor(&sh_h0[b0 + 3u], ec.w);
         atomicXor(&sh_h2[b2], ec.x);
         atomicXor(&sh_h2[b2 + 1u], ec.y);
         atomicXor(&sh_h2[b2 + 2u], ec.z);
         atomicXor(&sh_h2[b2 + 3u], ec.w);
         c += 64u;
+    }
+    workgroupBarrier();
+
+    // Exact GF(2^128) zero-bucket recovery: H[0] = 1 ^ XOR_{b=1..255} H[b].
+    if (lid < 16u) {
+        var acc = vec4<u32>(0u);
+        let start = lid * 16u;
+        for (var j: u32 = 0u; j < 16u; j += 1u) {
+            let b = start + j;
+            if (b == 0u) {
+                continue;
+            }
+            let off = b * 4u;
+            acc ^= vec4<u32>(
+                atomicLoad(&sh_h2[off]),
+                atomicLoad(&sh_h2[off + 1u]),
+                atomicLoad(&sh_h2[off + 2u]),
+                atomicLoad(&sh_h2[off + 3u]),
+            );
+        }
+        sh_tot[lid] = acc;
+    }
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        var h0_bucket = vec4<u32>(1u, 0u, 0u, 0u);
+        for (var i: u32 = 0u; i < 16u; i += 1u) {
+            h0_bucket ^= sh_tot[i];
+        }
+        atomicStore(&sh_h2[0u], h0_bucket.x);
+        atomicStore(&sh_h2[1u], h0_bucket.y);
+        atomicStore(&sh_h2[2u], h0_bucket.z);
+        atomicStore(&sh_h2[3u], h0_bucket.w);
     }
     workgroupBarrier();
 
@@ -93,13 +125,16 @@ fn gkr_bucket_256(
             low = ia0 | (ib0 << 2u);
         }
 
-        let h0_off = low * 4u;
-        let h0_val = vec4<u32>(
-            atomicLoad(&sh_h0[h0_off]),
-            atomicLoad(&sh_h0[h0_off + 1u]),
-            atomicLoad(&sh_h0[h0_off + 2u]),
-            atomicLoad(&sh_h0[h0_off + 3u]),
-        );
+        var h0_val = vec4<u32>(0u);
+        for (var hi: u32 = 0u; hi < 16u; hi += 1u) {
+            let h0_off = (low | (hi << 4u)) * 4u;
+            h0_val ^= vec4<u32>(
+                atomicLoad(&sh_h2[h0_off]),
+                atomicLoad(&sh_h2[h0_off + 1u]),
+                atomicLoad(&sh_h2[h0_off + 2u]),
+                atomicLoad(&sh_h2[h0_off + 3u]),
+            );
+        }
         sh_s0[lid] = gf128_mul(gf128_mul(a0_val, b0_val), h0_val);
 
         var acc_s2 = vec4<u32>(0u);
