@@ -200,10 +200,11 @@ pub struct GkrReduction {
 #[inline]
 pub(crate) fn fold_half_c_lsb(arr: &[F], r: F) -> Vec<F> {
     let half = arr.len() / 2;
-    let one_m = F::one().add(&r);
     let mut out = Vec::with_capacity(half);
     for i in 0..half {
-        out.push(arr[2 * i].mul(&one_m).add(&arr[2 * i + 1].mul(&r)));
+        let a = arr[2 * i];
+        let b = arr[2 * i + 1];
+        out.push(a.add(&a.add(&b).mul(&r)));
     }
     out
 }
@@ -212,7 +213,6 @@ pub(crate) fn fold_half_c_lsb(arr: &[F], r: F) -> Vec<F> {
 #[inline]
 pub(crate) fn fold_b_rows_lsb(mat: &[F], rows: usize, cols: usize, r: F) -> Vec<F> {
     let next_rows = rows / 2;
-    let one_m = F::one().add(&r);
     let mut out = vec![F::zero(); next_rows * cols];
     #[cfg(feature = "parallel")]
     if next_rows * cols >= 2048 {
@@ -222,7 +222,8 @@ pub(crate) fn fold_b_rows_lsb(mat: &[F], rows: usize, cols: usize, r: F) -> Vec<
                 let r0 = &mat[(2 * b) * cols..(2 * b + 1) * cols];
                 let r1 = &mat[(2 * b + 1) * cols..(2 * b + 2) * cols];
                 for c in 0..cols {
-                    dst[c] = r0[c].mul(&one_m).add(&r1[c].mul(&r));
+                    let a = r0[c];
+                    dst[c] = a.add(&a.add(&r1[c]).mul(&r));
                 }
             });
         return out;
@@ -231,7 +232,8 @@ pub(crate) fn fold_b_rows_lsb(mat: &[F], rows: usize, cols: usize, r: F) -> Vec<
         let r0 = &mat[(2 * b) * cols..(2 * b + 1) * cols];
         let r1 = &mat[(2 * b + 1) * cols..(2 * b + 2) * cols];
         for c in 0..cols {
-            dst[c] = r0[c].mul(&one_m).add(&r1[c].mul(&r));
+            let a = r0[c];
+            dst[c] = a.add(&a.add(&r1[c]).mul(&r));
         }
     }
     out
@@ -241,7 +243,6 @@ pub(crate) fn fold_b_rows_lsb(mat: &[F], rows: usize, cols: usize, r: F) -> Vec<
 #[inline]
 pub(crate) fn fold_b_rows_strided(mat: &[F], rows: usize, cols: usize, r: F, stride: usize, off: usize) -> Vec<F> {
     let next_rows = rows / 2;
-    let one_m = F::one().add(&r);
     let mut out = vec![F::zero(); next_rows * cols];
     let fill = |b: usize, dst: &mut [F]| {
         let i0 = ((2 * b) * stride + off) * cols;
@@ -249,7 +250,8 @@ pub(crate) fn fold_b_rows_strided(mat: &[F], rows: usize, cols: usize, r: F, str
         let r0 = &mat[i0..i0 + cols];
         let r1 = &mat[i1..i1 + cols];
         for c in 0..cols {
-            dst[c] = r0[c].mul(&one_m).add(&r1[c].mul(&r));
+            let a = r0[c];
+            dst[c] = a.add(&a.add(&r1[c]).mul(&r));
         }
     };
     #[cfg(feature = "parallel")]
@@ -471,6 +473,122 @@ where
     (a, b)
 }
 
+/// Build only the layers needed when BitZ Section 6.2/6.3 bucketing is active (`r1 >= 4`).
+///
+/// Layers `r1`, `r1 - 1`, and `r1 - 2` are never read because the top three GKR layers
+/// materialize straight from `(nib16, y)`. `layers_data[r1 - 3]` is built directly from
+/// `nib16` using a 256-entry L1-resident LUT per active 8-row group (zero muls per column
+/// when `l2 >= 256`) and skips all-one padding rows entirely.
+pub(crate) fn build_bucketed_layers(
+    nib16: &[u16],
+    y: &[F],
+    r1: usize,
+    l2: usize,
+) -> Vec<Vec<F>> {
+    debug_assert!(r1 >= 4);
+    let mut layers_data: Vec<Vec<F>> = vec![Vec::new(); r1 + 1];
+    let start_k = r1 - 3;
+    let rows = 1usize << start_k;
+    let one = F::one();
+
+    let mut cur_all_one: Vec<bool> = (0..rows)
+        .map(|b| y[8 * b..8 * b + 8].iter().all(|&v| v == one))
+        .collect();
+    let mut cur = vec![F::zero(); rows * l2];
+    let fill_start = |b: usize, dst: &mut [F]| {
+        if cur_all_one[b] {
+            dst.fill(one);
+            return;
+        }
+        let ys = &y[8 * b..8 * b + 8];
+        let lo = quad_entry_table(&ys[0..4]);
+        let hi = quad_entry_table(&ys[4..8]);
+        let nib_g = b / 2;
+        let nib_shift = (b % 2) * 8;
+        let nib_row = &nib16[nib_g * l2..(nib_g + 1) * l2];
+        if l2 >= 256 {
+            let mut oct = [F::zero(); 256];
+            for h in 0..16 {
+                let vh = hi[h];
+                let base = h << 4;
+                for l in 0..16 {
+                    oct[base | l] = lo[l].mul(&vh);
+                }
+            }
+            for c in 0..l2 {
+                dst[c] = oct[((nib_row[c] >> nib_shift) & 0xFF) as usize];
+            }
+        } else {
+            for c in 0..l2 {
+                let byte = ((nib_row[c] >> nib_shift) & 0xFF) as usize;
+                dst[c] = lo[byte & 0x0F].mul(&hi[byte >> 4]);
+            }
+        }
+    };
+    #[cfg(feature = "parallel")]
+    if rows * l2 >= 4096 {
+        cur.par_chunks_mut(l2)
+            .enumerate()
+            .for_each(|(b, dst)| fill_start(b, dst));
+    } else {
+        for (b, dst) in cur.chunks_mut(l2).enumerate() {
+            fill_start(b, dst);
+        }
+    }
+    #[cfg(not(feature = "parallel"))]
+    for (b, dst) in cur.chunks_mut(l2).enumerate() {
+        fill_start(b, dst);
+    }
+    layers_data[start_k] = cur;
+
+    for k in (0..start_k).rev() {
+        let prev = &layers_data[k + 1];
+        let rows = 1usize << k;
+        let prev_all_one = cur_all_one;
+        let next_all_one: Vec<bool> = (0..rows)
+            .map(|b| prev_all_one[2 * b] && prev_all_one[2 * b + 1])
+            .collect();
+        let mut cur = vec![F::zero(); rows * l2];
+        let fill_row = |b: usize, dst: &mut [F]| {
+            let a0 = prev_all_one[2 * b];
+            let a1 = prev_all_one[2 * b + 1];
+            if a0 && a1 {
+                dst.fill(one);
+            } else if a0 {
+                let r1_s = &prev[(2 * b + 1) * l2..(2 * b + 2) * l2];
+                dst.copy_from_slice(r1_s);
+            } else if a1 {
+                let r0 = &prev[(2 * b) * l2..(2 * b + 1) * l2];
+                dst.copy_from_slice(r0);
+            } else {
+                let r0 = &prev[(2 * b) * l2..(2 * b + 1) * l2];
+                let r1_s = &prev[(2 * b + 1) * l2..(2 * b + 2) * l2];
+                for c in 0..l2 {
+                    dst[c] = r0[c].mul(&r1_s[c]);
+                }
+            }
+        };
+        #[cfg(feature = "parallel")]
+        if rows * l2 >= 4096 {
+            cur.par_chunks_mut(l2)
+                .enumerate()
+                .for_each(|(b, dst)| fill_row(b, dst));
+        } else {
+            for (b, dst) in cur.chunks_mut(l2).enumerate() {
+                fill_row(b, dst);
+            }
+        }
+        #[cfg(not(feature = "parallel"))]
+        for (b, dst) in cur.chunks_mut(l2).enumerate() {
+            fill_row(b, dst);
+        }
+        layers_data[k] = cur;
+        cur_all_one = next_all_one;
+    }
+
+    layers_data
+}
+
 /// Materialize folded `(p0, p1)` matrices directly from 16-entry lookup tables and `nib16`.
 pub(crate) fn materialize_from_t16<T, S>(
     nib16: &[u16],
@@ -488,41 +606,47 @@ where
     let one_m = F::one().add(&r_fold);
     let mut p0_mat = vec![F::zero(); rem_rows * l2];
     let mut p1_mat = vec![F::zero(); rem_rows * l2];
-    let fill_p0 = |br: usize, dst: &mut [F]| {
+    let fill_row = |br: usize, dst0: &mut [F], dst1: &mut [F]| {
         let a0 = t_p0[2 * br].as_ref();
         let a1 = t_p0[2 * br + 1].as_ref();
-        let nib_row = &nib16[br * l2..(br + 1) * l2];
-        for c in 0..l2 {
-            let (x00, _, x01, _) = split(nib_row[c]);
-            dst[c] = one_m.mul(&a0[x00]).add(&r_fold.mul(&a1[x01]));
-        }
-    };
-    let fill_p1 = |br: usize, dst: &mut [F]| {
         let b0 = t_p1[2 * br].as_ref();
         let b1 = t_p1[2 * br + 1].as_ref();
+        debug_assert_eq!(a0.len(), 16);
+        debug_assert_eq!(a1.len(), 16);
+        debug_assert_eq!(b0.len(), 16);
+        debug_assert_eq!(b1.len(), 16);
+        let mut a0_s = [F::zero(); 16];
+        let mut a1_s = [F::zero(); 16];
+        let mut b0_s = [F::zero(); 16];
+        let mut b1_s = [F::zero(); 16];
+        for i in 0..16 {
+            a0_s[i] = one_m.mul(&a0[i]);
+            a1_s[i] = r_fold.mul(&a1[i]);
+            b0_s[i] = one_m.mul(&b0[i]);
+            b1_s[i] = r_fold.mul(&b1[i]);
+        }
         let nib_row = &nib16[br * l2..(br + 1) * l2];
         for c in 0..l2 {
-            let (_, x10, _, x11) = split(nib_row[c]);
-            dst[c] = one_m.mul(&b0[x10]).add(&r_fold.mul(&b1[x11]));
+            let (x00, x10, x01, x11) = split(nib_row[c]);
+            dst0[c] = a0_s[x00].add(&a1_s[x01]);
+            dst1[c] = b0_s[x10].add(&b1_s[x11]);
         }
     };
     #[cfg(feature = "parallel")]
     if rem_rows * l2 >= 2048 {
         p0_mat
             .par_chunks_mut(l2)
+            .zip(p1_mat.par_chunks_mut(l2))
             .enumerate()
-            .for_each(|(br, dst)| fill_p0(br, dst));
-        p1_mat
-            .par_chunks_mut(l2)
-            .enumerate()
-            .for_each(|(br, dst)| fill_p1(br, dst));
+            .for_each(|(br, (dst0, dst1))| fill_row(br, dst0, dst1));
         return (p0_mat, p1_mat);
     }
-    for (br, dst) in p0_mat.chunks_mut(l2).enumerate() {
-        fill_p0(br, dst);
-    }
-    for (br, dst) in p1_mat.chunks_mut(l2).enumerate() {
-        fill_p1(br, dst);
+    for (br, (dst0, dst1)) in p0_mat
+        .chunks_mut(l2)
+        .zip(p1_mat.chunks_mut(l2))
+        .enumerate()
+    {
+        fill_row(br, dst0, dst1);
     }
     (p0_mat, p1_mat)
 }
@@ -594,69 +718,26 @@ fn prove_batched_grand_product_inner(
     assert_eq!(g_mu.len(), l2);
 
     let use_bucketing = enable_bucketing && l1 >= 16 && r1 >= 4;
-    let p_layers = crate::pcs::prof::start("gkr: build layers");
 
-    // Build layers up to L_0. When bucketing is active (`k + 1 == r1` reads `nib16` + `y` directly),
-    // skip allocating/materializing `layers_data[r1]` and populate `layers_data[r1 - 1]` straight
-    // from `(bits, y)`.
-    let mut layers_data: Vec<Vec<F>> = vec![Vec::new(); r1 + 1];
-    if use_bucketing {
-        let rows = 1usize << (r1 - 1);
-        let mut cur = vec![F::zero(); rows * l2];
-        let fill_row = |b: usize, dst: &mut [F]| {
-            let y0 = y[2 * b];
-            let y1 = y[2 * b + 1];
-            let lut = [F::one(), y0, y1, y0.mul(&y1)];
-            let b0 = &bits[(2 * b) * l2..(2 * b + 1) * l2];
-            let b1 = &bits[(2 * b + 1) * l2..(2 * b + 2) * l2];
-            for c in 0..l2 {
-                let idx = ((b0[c] & 1) | ((b1[c] & 1) << 1)) as usize;
-                dst[c] = lut[idx];
-            }
-        };
-        #[cfg(feature = "parallel")]
-        if rows * l2 >= 4096 {
-            cur.par_chunks_mut(l2)
-                .enumerate()
-                .for_each(|(b, dst)| fill_row(b, dst));
+    // Precompute or reuse 16-bit column nibble matrix once for BitZ Section 6.2/6.3 bucketing
+    // before building layers so layers r1, r1 - 1, and r1 - 2 can be skipped completely.
+    let owned_nib;
+    let nib16: &[u16] = if use_bucketing {
+        if let Some(n) = nib16_opt {
+            n
         } else {
-            for (b, dst) in cur.chunks_mut(l2).enumerate() {
-                fill_row(b, dst);
-            }
-        }
-        #[cfg(not(feature = "parallel"))]
-        for (b, dst) in cur.chunks_mut(l2).enumerate() {
-            fill_row(b, dst);
-        }
-        layers_data[r1 - 1] = cur;
-        for k in (0..r1 - 1).rev() {
-            let prev = &layers_data[k + 1];
-            let rows = 1usize << k;
-            let mut cur = vec![F::zero(); rows * l2];
-            let fill_row = |b: usize, dst: &mut [F]| {
-                let r0 = &prev[(2 * b) * l2..(2 * b + 1) * l2];
-                let r1_s = &prev[(2 * b + 1) * l2..(2 * b + 2) * l2];
-                for c in 0..l2 {
-                    dst[c] = r0[c].mul(&r1_s[c]);
-                }
-            };
-            #[cfg(feature = "parallel")]
-            if rows * l2 >= 4096 {
-                cur.par_chunks_mut(l2)
-                    .enumerate()
-                    .for_each(|(b, dst)| fill_row(b, dst));
-            } else {
-                for (b, dst) in cur.chunks_mut(l2).enumerate() {
-                    fill_row(b, dst);
-                }
-            }
-            #[cfg(not(feature = "parallel"))]
-            for (b, dst) in cur.chunks_mut(l2).enumerate() {
-                fill_row(b, dst);
-            }
-            layers_data[k] = cur;
+            owned_nib = build_nibbles_16(bits, l1, l2);
+            &owned_nib
         }
     } else {
+        &[]
+    };
+
+    let p_layers = crate::pcs::prof::start("gkr: build layers");
+    let layers_data: Vec<Vec<F>> = if use_bucketing {
+        build_bucketed_layers(nib16, y, r1, l2)
+    } else {
+        let mut layers_data: Vec<Vec<F>> = vec![Vec::new(); r1 + 1];
         let mut bottom = Vec::with_capacity(l1 * l2);
         for i in 0..l1 {
             let yi = y[i];
@@ -679,22 +760,10 @@ fn prove_batched_grand_product_inner(
             }
             layers_data[k] = cur;
         }
-    }
+        layers_data
+    };
     debug_assert_eq!(&layers_data[0], g_mu);
     drop(p_layers);
-
-    // Precompute or reuse 16-bit column nibble matrix once for BitZ Section 6.2/6.3 bucketing.
-    let owned_nib;
-    let nib16: &[u16] = if use_bucketing {
-        if let Some(n) = nib16_opt {
-            n
-        } else {
-            owned_nib = build_nibbles_16(bits, l1, l2);
-            &owned_nib
-        }
-    } else {
-        &[]
-    };
 
     let mut cur_r_b: Vec<F> = Vec::new();
     let mut cur_r_c: Vec<F> = (0..r2).map(|_| challenge(fs)).collect();

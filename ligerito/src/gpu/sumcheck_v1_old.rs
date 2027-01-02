@@ -651,7 +651,10 @@ impl GpuSumcheck {
             sender.send(result).unwrap();
         });
 
+        #[cfg(not(target_arch = "wasm32"))]
         self.device.device.poll(wgpu::Maintain::Wait);
+        #[cfg(target_arch = "wasm32")]
+        let _ = &self.device.device;
 
         receiver
             .await
@@ -662,7 +665,7 @@ impl GpuSumcheck {
 
         {
             let data = buffer_slice.get_mapped_range();
-            let u32_data: &[u32] = bytemuck::cast_slice(&data);
+            let u32_data: Vec<u32> = bytemuck::pod_collect_to_vec(&data);
 
             for i in 0..count {
                 let offset = i * 4;

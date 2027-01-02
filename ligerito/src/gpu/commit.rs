@@ -299,15 +299,17 @@ impl CommitPipelines {
             label: Some("pi_scale_gf32"),
             layout: Some(&rs_pipeline_layout),
             module: &gf32_module,
-            entry_point: "pi_scale_gf32",
+            entry_point: Some("pi_scale_gf32"),
             compilation_options: Default::default(),
+            cache: None,
         });
         let fft_pass_gf32 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("fft_pass_gf32"),
             layout: Some(&rs_pipeline_layout),
             module: &gf32_module,
-            entry_point: "fft_pass_gf32",
+            entry_point: Some("fft_pass_gf32"),
             compilation_options: Default::default(),
+            cache: None,
         });
 
         let gf128_src = shaders::get_rs_encode_gf128_shader_source();
@@ -319,15 +321,17 @@ impl CommitPipelines {
             label: Some("pi_scale_gf128"),
             layout: Some(&rs_pipeline_layout),
             module: &gf128_module,
-            entry_point: "pi_scale_gf128",
+            entry_point: Some("pi_scale_gf128"),
             compilation_options: Default::default(),
+            cache: None,
         });
         let fft_pass_gf128 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("fft_pass_gf128"),
             layout: Some(&rs_pipeline_layout),
             module: &gf128_module,
-            entry_point: "fft_pass_gf128",
+            entry_point: Some("fft_pass_gf128"),
             compilation_options: Default::default(),
+            cache: None,
         });
 
         let merkle_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -395,16 +399,18 @@ impl CommitPipelines {
                 label: Some("hash_rows_to_leaves"),
                 layout: Some(&merkle_pipeline_layout),
                 module: &merkle_module,
-                entry_point: "hash_rows_to_leaves",
+                entry_point: Some("hash_rows_to_leaves"),
                 compilation_options: Default::default(),
+                cache: None,
             });
         let merkle_reduce_level =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("merkle_reduce_level"),
                 layout: Some(&merkle_pipeline_layout),
                 module: &merkle_module,
-                entry_point: "merkle_reduce_level",
+                entry_point: Some("merkle_reduce_level"),
                 compilation_options: Default::default(),
+                cache: None,
             });
 
         let gather_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -470,8 +476,9 @@ impl CommitPipelines {
                 label: Some("gather_merkle_nodes"),
                 layout: Some(&gather_pipeline_layout),
                 module: &gather_module,
-                entry_point: "gather_merkle_nodes",
+                entry_point: Some("gather_merkle_nodes"),
                 compilation_options: Default::default(),
+                cache: None,
             });
 
         Self {
@@ -1076,7 +1083,7 @@ impl<F: BinaryFieldElement + Pod + 'static> GpuCommitment<F> {
 
         let rows_bytes =
             read_staging_buffer(&self.gpu.device, &rows_staging, total_rows_bytes).await?;
-        let flat_elems: &[F] = bytemuck::cast_slice(&rows_bytes);
+        let flat_elems: Vec<F> = bytemuck::pod_collect_to_vec(&rows_bytes);
         let opened_rows: Vec<Vec<F>> = flat_elems
             .chunks_exact(self.num_cols)
             .map(|chunk| chunk.to_vec())

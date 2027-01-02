@@ -24,10 +24,11 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 
 use crate::gkr::{
-    absorb_f, build_nibbles_16, challenge, emit_gruen_round, eq_eval, eq_table, eval_gruen_round,
-    fold_4_to_16, fold_b_rows_lsb, fold_b_rows_strided, fold_entry_table, fold_half_c_lsb,
-    materialize_from_t16, mle_eval, quad_entry_table, split_interleaved_16, split_paired_16,
-    split_quad_16, GkrGrandProductProof, GkrLayerProof, GkrReduction,
+    absorb_f, build_bucketed_layers, build_nibbles_16, challenge, emit_gruen_round, eq_eval,
+    eq_table, eval_gruen_round, fold_4_to_16, fold_b_rows_lsb, fold_b_rows_strided,
+    fold_entry_table, fold_half_c_lsb, materialize_from_t16, mle_eval, quad_entry_table,
+    split_interleaved_16, split_paired_16, split_quad_16, GkrGrandProductProof, GkrLayerProof,
+    GkrReduction,
 };
 use crate::ring_switch::{fe, val};
 
@@ -319,65 +320,27 @@ impl WebGpuGkrProver {
 
         let use_bucketing = l1 >= 16 && r1 >= 4;
 
-        // Build layers up to L_0 (skipping L_{r1} when bucketing is active).
-        let mut layers_data: Vec<Vec<F>> = vec![Vec::new(); r1 + 1];
-        if use_bucketing {
-            let rows = 1usize << (r1 - 1);
-            let mut cur = vec![F::zero(); rows * l2];
-            let fill_row = |b: usize, dst: &mut [F]| {
-                let y0 = y[2 * b];
-                let y1 = y[2 * b + 1];
-                let lut = [F::one(), y0, y1, y0.mul(&y1)];
-                let b0 = &bits[(2 * b) * l2..(2 * b + 1) * l2];
-                let b1 = &bits[(2 * b + 1) * l2..(2 * b + 2) * l2];
-                for c in 0..l2 {
-                    let idx = ((b0[c] & 1) | ((b1[c] & 1) << 1)) as usize;
-                    dst[c] = lut[idx];
+        // Precompute or reuse `nib16` before building layers so layers r1, r1 - 1, and r1 - 2
+        // are skipped completely when bucketing is active.
+        let owned_nib;
+        let nib16: &[u16] = if use_bucketing {
+            if let Some(n) = nib16_opt {
+                if n.len() != (l1 / 16) * l2 {
+                    return Err(GkrGpuError::InvalidInput("nib16_opt length mismatch"));
                 }
-            };
-            #[cfg(feature = "parallel")]
-            if rows * l2 >= 4096 {
-                cur.par_chunks_mut(l2)
-                    .enumerate()
-                    .for_each(|(b, dst)| fill_row(b, dst));
+                n
             } else {
-                for (b, dst) in cur.chunks_mut(l2).enumerate() {
-                    fill_row(b, dst);
-                }
-            }
-            #[cfg(not(feature = "parallel"))]
-            for (b, dst) in cur.chunks_mut(l2).enumerate() {
-                fill_row(b, dst);
-            }
-            layers_data[r1 - 1] = cur;
-            for k in (0..r1 - 1).rev() {
-                let prev = &layers_data[k + 1];
-                let rows = 1usize << k;
-                let mut cur = vec![F::zero(); rows * l2];
-                let fill_row = |b: usize, dst: &mut [F]| {
-                    let r0 = &prev[(2 * b) * l2..(2 * b + 1) * l2];
-                    let r1_s = &prev[(2 * b + 1) * l2..(2 * b + 2) * l2];
-                    for c in 0..l2 {
-                        dst[c] = r0[c].mul(&r1_s[c]);
-                    }
-                };
-                #[cfg(feature = "parallel")]
-                if rows * l2 >= 4096 {
-                    cur.par_chunks_mut(l2)
-                        .enumerate()
-                        .for_each(|(b, dst)| fill_row(b, dst));
-                } else {
-                    for (b, dst) in cur.chunks_mut(l2).enumerate() {
-                        fill_row(b, dst);
-                    }
-                }
-                #[cfg(not(feature = "parallel"))]
-                for (b, dst) in cur.chunks_mut(l2).enumerate() {
-                    fill_row(b, dst);
-                }
-                layers_data[k] = cur;
+                owned_nib = build_nibbles_16(bits, l1, l2);
+                &owned_nib
             }
         } else {
+            &[]
+        };
+
+        let layers_data: Vec<Vec<F>> = if use_bucketing {
+            build_bucketed_layers(nib16, y, r1, l2)
+        } else {
+            let mut layers_data: Vec<Vec<F>> = vec![Vec::new(); r1 + 1];
             let mut bottom = Vec::with_capacity(l1 * l2);
             for i in 0..l1 {
                 let yi = y[i];
@@ -400,23 +363,9 @@ impl WebGpuGkrProver {
                 }
                 layers_data[k] = cur;
             }
-        }
-
-        // Precompute or reuse `nib16` and upload once to GPU when bucketing is active.
-        let owned_nib;
-        let nib16: &[u16] = if use_bucketing {
-            if let Some(n) = nib16_opt {
-                if n.len() != (l1 / 16) * l2 {
-                    return Err(GkrGpuError::InvalidInput("nib16_opt length mismatch"));
-                }
-                n
-            } else {
-                owned_nib = build_nibbles_16(bits, l1, l2);
-                &owned_nib
-            }
-        } else {
-            &[]
+            layers_data
         };
+        debug_assert_eq!(&layers_data[0], g_mu);
 
         let owned_nib16_buf = if use_bucketing && nib16_gpu_opt.is_none() {
             Some(self.upload_nib16(nib16)?)
@@ -1347,13 +1296,16 @@ impl WebGpuGkrProver {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
+        #[cfg(not(target_arch = "wasm32"))]
         self.handle.device().poll(wgpu::Maintain::Wait);
+        #[cfg(target_arch = "wasm32")]
+        let _ = self.handle.device();
         rx.await
             .map_err(|_| GkrGpuError::ReadbackFailed("oneshot channel dropped"))?
             .map_err(|_| GkrGpuError::ReadbackFailed("map_async failed"))?;
 
         let data = slice.get_mapped_range();
-        let words: &[u32] = bytemuck::cast_slice(&data);
+        let words: Vec<u32> = bytemuck::pod_collect_to_vec(&data);
         let t0 = u32x4_to_f([words[0], words[1], words[2], words[3]]);
         let t_inf = u32x4_to_f([words[4], words[5], words[6], words[7]]);
         drop(data);
@@ -1446,8 +1398,9 @@ fn build_r0_16_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::
         label: Some("gkr_bucket_r0_16_pipe"),
         layout: Some(&layout),
         module: &module,
-        entry_point: "gkr_bucket_r0_16",
+        entry_point: Some("gkr_bucket_r0_16"),
         compilation_options: Default::default(),
+        cache: None,
     });
     (pipeline, bgl)
 }
@@ -1479,8 +1432,9 @@ fn build_256_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::Bi
         label: Some("gkr_bucket_256_pipe"),
         layout: Some(&layout),
         module: &module,
-        entry_point: "gkr_bucket_256",
+        entry_point: Some("gkr_bucket_256"),
         compilation_options: Default::default(),
+        cache: None,
     });
     (pipeline, bgl)
 }
@@ -1512,8 +1466,9 @@ fn build_eq62_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::B
         label: Some("gkr_bucket_eq62_pipe"),
         layout: Some(&layout),
         module: &module,
-        entry_point: "gkr_bucket_eq62",
+        entry_point: Some("gkr_bucket_eq62"),
         compilation_options: Default::default(),
+        cache: None,
     });
     (pipeline, bgl)
 }
@@ -1536,8 +1491,9 @@ fn build_reduce_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu:
         label: Some("gkr_reduce_pairs_pipe"),
         layout: Some(&layout),
         module: &module,
-        entry_point: "gkr_reduce_pairs",
+        entry_point: Some("gkr_reduce_pairs"),
         compilation_options: Default::default(),
+        cache: None,
     });
     (pipeline, bgl)
 }

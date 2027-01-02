@@ -303,7 +303,7 @@ pub struct GpuCapabilities {
 impl GpuDevice {
     /// Initialize WebGPU device with limits raised to the adapter's probed ceiling.
     pub async fn new() -> Result<Self, GpuError> {
-        let instance = Instance::new(wgpu::InstanceDescriptor {
+        let instance = Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             ..Default::default()
         });
@@ -326,6 +326,7 @@ impl GpuDevice {
                     label: Some("Ligerito GPU Device"),
                     required_features: Features::empty(),
                     required_limits: limits.to_wgpu_limits(),
+                    memory_hints: wgpu::MemoryHints::Performance,
                 },
                 None,
             )
@@ -368,7 +369,7 @@ impl GpuDevice {
 
 /// Check if WebGPU is available (without creating device).
 pub async fn is_available() -> bool {
-    let instance = Instance::new(wgpu::InstanceDescriptor {
+    let instance = Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::all(),
         ..Default::default()
     });

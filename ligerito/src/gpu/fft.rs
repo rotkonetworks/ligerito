@@ -104,8 +104,9 @@ impl GpuFft {
                     label: Some("FFT Butterfly Pipeline"),
                     layout: Some(&pipeline_layout),
                     module: &shader_module,
-                    entry_point: "fft_butterfly",
+                    entry_point: Some("fft_butterfly"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
                 });
 
         self.bind_group_layout = Some(bind_group_layout);
@@ -318,7 +319,10 @@ impl GpuFft {
             sender.send(result).unwrap();
         });
 
+        #[cfg(not(target_arch = "wasm32"))]
         self.device.device.poll(wgpu::Maintain::Wait);
+        #[cfg(target_arch = "wasm32")]
+        let _ = &self.device.device;
 
         receiver
             .await
@@ -327,7 +331,7 @@ impl GpuFft {
 
         {
             let data = buffer_slice.get_mapped_range();
-            let u32_data: &[u32] = bytemuck::cast_slice(&data);
+            let u32_data: Vec<u32> = bytemuck::pod_collect_to_vec(&data);
 
             // Convert u32 back to field elements
             for (i, elem) in output.iter_mut().enumerate() {

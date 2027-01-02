@@ -157,8 +157,9 @@ impl GpuSumcheck {
                     label: Some("Sumcheck Contribution Pipeline"),
                     layout: Some(&pipeline_layout),
                     module: &shader_module,
-                    entry_point: "sumcheck_contribution",
+                    entry_point: Some("sumcheck_contribution"),
                     compilation_options: Default::default(),
+                    cache: None,
                 });
 
         self.contribution_pipeline = Some(contribution_pipeline);
@@ -393,14 +394,17 @@ impl GpuSumcheck {
             sender.send(result).ok();
         });
 
+        #[cfg(not(target_arch = "wasm32"))]
         self.device.device.poll(wgpu::Maintain::Wait);
+        #[cfg(target_arch = "wasm32")]
+        let _ = &self.device.device;
         receiver
             .await
             .map_err(|_| "Failed to receive mapping".to_string())?
             .map_err(|e| format!("Buffer mapping failed: {:?}", e))?;
 
         let data = buffer_slice.get_mapped_range();
-        let contributions: Vec<U> = bytemuck::cast_slice(&data).to_vec();
+        let contributions: Vec<U> = bytemuck::pod_collect_to_vec(&data);
         drop(data);
         staging_buffer.unmap();
 
@@ -429,7 +433,7 @@ impl GpuSumcheck {
         let mut local_sks_x = vec![T::zero(); sks_vks.len()];
         let mut local_basis = vec![U::zero(); basis_size];
 
-        for (i, (&contribution, &query)) in
+        for (_i, (&contribution, &query)) in
             contributions.iter().zip(sorted_queries.iter()).enumerate()
         {
             enforced_sum = enforced_sum.add(&contribution);

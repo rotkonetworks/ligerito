@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 use binary_fields::{BinaryElem128, BinaryElem32, BinaryFieldElement};
 use bytemuck::{Pod, Zeroable};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 use wgpu::{
@@ -49,7 +51,7 @@ const GF128_BYTES: usize = 16;
 /// recursive sumcheck + small recursive commitments hand off to host CPU to
 /// avoid per-round WebGPU fence/readback latency dominating tiny vectors.
 #[cfg(not(target_arch = "wasm32"))]
-pub const DEFAULT_GPU_SUMCHECK_CPU_CUTOFF: usize = 16_384;
+pub const DEFAULT_GPU_SUMCHECK_CPU_CUTOFF: usize = 131_072;
 /// On single-threaded browser WASM, keep smaller vectors on GPU longer, handing
 /// off only once per-round Dawn IPC `mapAsync` overhead dominates compute.
 #[cfg(target_arch = "wasm32")]
@@ -197,8 +199,9 @@ impl ProverPipelines {
             label: Some("partial_eval_lift_gf32_to_gf128"),
             layout: Some(&lift_gf32_pl),
             module: &lift_gf32_mod,
-            entry_point: "partial_eval_lift_gf32_to_gf128",
+            entry_point: Some("partial_eval_lift_gf32_to_gf128"),
             compilation_options: Default::default(),
+            cache: None,
         });
 
         let lift_gf128_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -225,8 +228,9 @@ impl ProverPipelines {
             label: Some("partial_eval_lift_gf128_to_gf128"),
             layout: Some(&lift_gf128_pl),
             module: &lift_gf128_mod,
-            entry_point: "partial_eval_lift_gf128_to_gf128",
+            entry_point: Some("partial_eval_lift_gf128_to_gf128"),
             compilation_options: Default::default(),
+            cache: None,
         });
 
         let induce_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -254,8 +258,9 @@ impl ProverPipelines {
                 label: Some("induce_and_glue_basis_gf128"),
                 layout: Some(&induce_pl),
                 module: &induce_mod,
-                entry_point: "induce_and_glue_basis_gf128",
+                entry_point: Some("induce_and_glue_basis_gf128"),
                 compilation_options: Default::default(),
+                cache: None,
             });
 
         let sumcheck_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -282,15 +287,17 @@ impl ProverPipelines {
                 label: Some("sumcheck_round_reduce_gf128"),
                 layout: Some(&sumcheck_pl),
                 module: &sumcheck_mod,
-                entry_point: "sumcheck_round_reduce_gf128",
+                entry_point: Some("sumcheck_round_reduce_gf128"),
                 compilation_options: Default::default(),
+                cache: None,
             });
         let fold_lsb_pair = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("fold_lsb_pair_gf128"),
             layout: Some(&sumcheck_pl),
             module: &sumcheck_mod,
-            entry_point: "fold_lsb_pair_gf128",
+            entry_point: Some("fold_lsb_pair_gf128"),
             compilation_options: Default::default(),
+            cache: None,
         });
 
         Self {
@@ -785,6 +792,24 @@ impl WebGpuProver {
 
             let mut rho = Vec::with_capacity(k);
             for _ in 0..k {
+                #[cfg(feature = "parallel")]
+                let (s0, s1, s2) = if active_rows.len() >= 16 {
+                    active_rows
+                        .par_iter()
+                        .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                        .reduce(
+                            || (U::zero(), U::zero(), U::zero()),
+                            |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
+                        )
+                } else {
+                    active_rows
+                        .iter()
+                        .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                        .fold((U::zero(), U::zero(), U::zero()), |a, b| {
+                            (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
+                        })
+                };
+                #[cfg(not(feature = "parallel"))]
                 let (s0, s1, s2) = active_rows
                     .iter()
                     .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
@@ -797,6 +822,19 @@ impl WebGpuProver {
                 let r = fs.get_challenge::<U>();
                 eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
                 rho.push(r);
+                #[cfg(feature = "parallel")]
+                if active_rows.len() >= 16 {
+                    active_rows.par_iter_mut().for_each(|(_, v_row, q_row)| {
+                        fold_lsb_in_place(v_row, r);
+                        fold_lsb_in_place(q_row, r);
+                    });
+                } else {
+                    for (_, v_row, q_row) in &mut active_rows {
+                        fold_lsb_in_place(v_row, r);
+                        fold_lsb_in_place(q_row, r);
+                    }
+                }
+                #[cfg(not(feature = "parallel"))]
                 for (_, v_row, q_row) in &mut active_rows {
                     fold_lsb_in_place(v_row, r);
                     fold_lsb_in_place(q_row, r);
@@ -1076,7 +1114,7 @@ impl WebGpuProver {
                 let yr_raw =
                     super::commit::read_staging_buffer(&self.gpu.device, &yr_staging, yr_bytes)
                         .await?;
-                let yr: Vec<U> = bytemuck::cast_slice(&yr_raw).to_vec();
+                let yr: Vec<U> = bytemuck::pod_collect_to_vec(&yr_raw);
 
                 fs.absorb_elems(&yr);
                 if grind_bits > 0 {
@@ -1261,6 +1299,24 @@ impl WebGpuProver {
 
             let mut rho = Vec::with_capacity(k);
             for _ in 0..k {
+                #[cfg(feature = "parallel")]
+                let (s0, s1, s2) = if active_rows.len() >= 16 {
+                    active_rows
+                        .par_iter()
+                        .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                        .reduce(
+                            || (U::zero(), U::zero(), U::zero()),
+                            |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
+                        )
+                } else {
+                    active_rows
+                        .iter()
+                        .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                        .fold((U::zero(), U::zero(), U::zero()), |a, b| {
+                            (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
+                        })
+                };
+                #[cfg(not(feature = "parallel"))]
                 let (s0, s1, s2) = active_rows
                     .iter()
                     .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
@@ -1273,6 +1329,19 @@ impl WebGpuProver {
                 let r = fs.get_challenge::<U>();
                 eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
                 rho.push(r);
+                #[cfg(feature = "parallel")]
+                if active_rows.len() >= 16 {
+                    active_rows.par_iter_mut().for_each(|(_, v_row, q_row)| {
+                        fold_lsb_in_place(v_row, r);
+                        fold_lsb_in_place(q_row, r);
+                    });
+                } else {
+                    for (_, v_row, q_row) in &mut active_rows {
+                        fold_lsb_in_place(v_row, r);
+                        fold_lsb_in_place(q_row, r);
+                    }
+                }
+                #[cfg(not(feature = "parallel"))]
                 for (_, v_row, q_row) in &mut active_rows {
                     fold_lsb_in_place(v_row, r);
                     fold_lsb_in_place(q_row, r);
@@ -1544,7 +1613,7 @@ impl WebGpuProver {
                 let yr_raw =
                     super::commit::read_staging_buffer(&self.gpu.device, &yr_staging, yr_bytes)
                         .await?;
-                let yr: Vec<U> = bytemuck::cast_slice(&yr_raw).to_vec();
+                let yr: Vec<U> = bytemuck::pod_collect_to_vec(&yr_raw);
 
                 fs.absorb_elems(&yr);
                 let queries = fs.get_distinct_queries(rows, config.num_queries);
@@ -1892,7 +1961,7 @@ impl WebGpuProver {
         let raw =
             super::commit::read_staging_buffer(&self.gpu.device, partials_staging, read_bytes)
                 .await?;
-        let partials: &[U] = bytemuck::cast_slice(&raw);
+        let partials: Vec<U> = bytemuck::pod_collect_to_vec(&raw);
         let (mut s0, mut s1, mut s2) = (U::zero(), U::zero(), U::zero());
         for triple in partials.chunks_exact(3) {
             s0 = s0.add(&triple[0]);
@@ -2002,8 +2071,8 @@ impl WebGpuProver {
         let raw =
             super::commit::read_staging_buffer(&self.gpu.device, &staging, total_bytes).await?;
         let half = single_bytes as usize;
-        let v_host: Vec<U> = bytemuck::cast_slice(&raw[..half]).to_vec();
-        let b_host: Vec<U> = bytemuck::cast_slice(&raw[half..]).to_vec();
+        let v_host: Vec<U> = bytemuck::pod_collect_to_vec(&raw[..half]);
+        let b_host: Vec<U> = bytemuck::pod_collect_to_vec(&raw[half..]);
         Ok((v_host, b_host))
     }
 
@@ -2139,7 +2208,7 @@ impl WebGpuProver {
         let raw =
             super::commit::read_staging_buffer(&self.gpu.device, partials_staging, read_bytes)
                 .await?;
-        let partials: &[U] = bytemuck::cast_slice(&raw);
+        let partials: Vec<U> = bytemuck::pod_collect_to_vec(&raw);
         let (mut s0, mut s1, mut s2) = (U::zero(), U::zero(), U::zero());
         for triple in partials.chunks_exact(3) {
             s0 = s0.add(&triple[0]);

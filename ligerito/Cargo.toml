@@ -222,7 +222,7 @@ getrandom = { version = "0.2", optional = true }
 js-sys = { version = "0.3.82", optional = true }
 
 # WebGPU dependencies
-wgpu = { version = "0.20", optional = true, features = ["webgpu", "wgsl"] }
+wgpu = { version = "24", optional = true, features = ["webgpu", "wgsl"] }
 pollster = { version = "0.3", optional = true }
 web-sys = { version = "0.3", optional = true, features = ["console"] }
 futures = { version = "0.3", optional = true }

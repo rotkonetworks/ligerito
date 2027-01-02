@@ -3136,19 +3136,20 @@ fn build_factor_consistency_claim(
         }
     }
 
-    // Sanity eval when proving.
+    // Sanity eval when proving (debug builds only — never waste ~250k GF128 ops in release).
+    #[cfg(debug_assertions)]
     if let Some(e) = e_opt {
         let mut lhs = F::zero();
         for &(limb, w) in &weights {
             let fi = limb / 4;
             let li = limb % 4;
             let d = decompose_bits_128(e[fi]);
-            let inv_b = b_basis[li].inv();
-            let _ = inv_b;
             lhs = lhs.add(&w.mul(&F::from(T::from(d[li]))));
         }
         debug_assert_eq!(lhs, const_rhs, "cm2 factor consistency claim mismatch");
     }
+    #[cfg(not(debug_assertions))]
+    let _ = e_opt;
 
     (
         LinearClaim {
@@ -3157,6 +3158,14 @@ fn build_factor_consistency_claim(
         },
         p_pow,
     )
+}
+
+/// Branchless multiplication by `x` (`fe(2)`) in `GF(2^128) = GF(2)[x]/(x^128 + x^7 + x^2 + x + 1)`.
+#[inline]
+fn mul_x_f(a: F) -> F {
+    let v = val(a);
+    let mask = 0u128.wrapping_sub(v >> 127);
+    fe((v << 1) ^ (mask & 0x87))
 }
 
 /// Degree-3 zerocheck over `2 * m` steps enforcing `P[k] = P_prev[k] * F[k]` for both WS & RS.
@@ -3184,8 +3193,6 @@ fn prove_gp_steps(
 
     let tau: Vec<F> = (0..n_vars).map(|_| chal(fs)).collect();
     let mut eq = eq_table(&tau);
-    let p2 = fe(2);
-    let p3 = fe(3);
     let mut claim = F::zero();
     let mut rounds = Vec::with_capacity(n_vars);
     let mut r_pts = Vec::with_capacity(n_vars);
@@ -3202,16 +3209,16 @@ fn prove_gp_steps(
             let de = eq[2 * i + 1].add(&e0);
             let g0 = e0.mul(&c0.add(&p0.mul(&f0)));
 
-            let pv2 = p0.add(&dp.mul(&p2));
-            let cv2 = c0.add(&dc.mul(&p2));
-            let fv2 = f0.add(&df.mul(&p2));
-            let ev2 = e0.add(&de.mul(&p2));
+            let pv2 = p0.add(&mul_x_f(dp));
+            let cv2 = c0.add(&mul_x_f(dc));
+            let fv2 = f0.add(&mul_x_f(df));
+            let ev2 = e0.add(&mul_x_f(de));
             let g2 = ev2.mul(&cv2.add(&pv2.mul(&fv2)));
 
-            let pv3 = p0.add(&dp.mul(&p3));
-            let cv3 = c0.add(&dc.mul(&p3));
-            let fv3 = f0.add(&df.mul(&p3));
-            let ev3 = e0.add(&de.mul(&p3));
+            let pv3 = pv2.add(&dp);
+            let cv3 = cv2.add(&dc);
+            let fv3 = fv2.add(&df);
+            let ev3 = ev2.add(&de);
             let g3 = ev3.mul(&cv3.add(&pv3.mul(&fv3)));
 
             [g0, g2, g3]
@@ -5195,5 +5202,37 @@ mod tests {
             verify_vm_bitz(&prog, &stmt, &bad, AdmissionPolicy::Release128),
             Err(VerifyError::PolicyRejected)
         );
+    }
+
+    #[test]
+    fn mul_x_f_matches_field_mul_2_and_3() {
+        let p2 = fe(2);
+        let p3 = fe(3);
+        let mut x = 0x9e37_79b9_7f4a_7c15_d1b5_4a32_d192_ed03u128;
+        let samples = [
+            0u128,
+            1,
+            2,
+            3,
+            1u128 << 127,
+            (1u128 << 127) | 1,
+            u128::MAX,
+            0x8000_0000_0000_0000_0000_0000_0000_0087,
+        ];
+        for s in samples {
+            let a = fe(s);
+            let mx = mul_x_f(a);
+            assert_eq!(mx, a.mul(&p2), "mul_x_f failed for {s:#x}");
+            assert_eq!(mx.add(&a), a.mul(&p3), "mul_x_f+a failed for {s:#x}");
+        }
+        for _ in 0..256 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let a = fe(x);
+            let mx = mul_x_f(a);
+            assert_eq!(mx, a.mul(&p2));
+            assert_eq!(mx.add(&a), a.mul(&p3));
+        }
     }
 }
