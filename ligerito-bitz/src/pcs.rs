@@ -18,7 +18,7 @@ use ligerito::{
     verify_grinded_with_post_commit_linear_claims, AdmissionPolicy, FiatShamir,
     GrindedLigeritoProof, LinearClaim, Transcript,
 };
-use ligerito_binary_fields::{BinaryElem128 as F, BinaryElem32 as T};
+use ligerito_binary_fields::{BinaryElem128 as F, BinaryElem32 as T, BinaryFieldElement};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -273,6 +273,110 @@ pub fn expand_u1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64) -> Vec<u64
     u1
 }
 
+/// Expand `v1` (length `rows_f`) directly into `y[i] = g^{u1[i]}` (length `l1`),
+/// computing `pow_g` only once per element of `v1` and advancing bit planes via
+/// squaring (with one multiply by `g^{-q}` on wrap modulo `q`).
+///
+/// Trailing rows `v1.len() * bits_per_elem .. l1` stay `F::one()` (`g^0`).
+pub fn expand_y_from_v1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64) -> Vec<F> {
+    let mut y = vec![F::one(); l1];
+    if bits_per_elem == 0 || v1.is_empty() {
+        return y;
+    }
+    let active = v1.len() * bits_per_elem;
+    let q128 = q as u128;
+    // Exact because `ord(g) = 2^128 - 1 = u128::MAX`, so `g^{u128::MAX - q} = g^{-q}`.
+    let g_neg_q = pow_g(u128::MAX - q128);
+
+    let fill_row = |(r, dst): (usize, &mut [F])| {
+        let mut u = v1[r] % q;
+        let mut cur_y = pow_g(u as u128);
+        dst[0] = cur_y;
+        for b in 1..bits_per_elem {
+            let doubled = (u as u128) << 1;
+            if doubled >= q128 {
+                u = (doubled - q128) as u64;
+                cur_y = cur_y.square().mul(&g_neg_q);
+            } else {
+                u = doubled as u64;
+                cur_y = cur_y.square();
+            }
+            dst[b] = cur_y;
+        }
+    };
+
+    #[cfg(feature = "parallel")]
+    if v1.len() >= 64 {
+        y[..active]
+            .par_chunks_mut(bits_per_elem)
+            .enumerate()
+            .for_each(fill_row);
+        return y;
+    }
+    for (r, dst) in y[..active].chunks_mut(bits_per_elem).enumerate() {
+        fill_row((r, dst));
+    }
+    y
+}
+
+/// Expand `v1` (length `rows_f`) into both `(u1, y)` of length `l1` in a single pass,
+/// where `u1[r * bits_per_elem + b] = (v1[r] * 2^b) mod q` and `y[i] = g^{u1[i]}`.
+///
+/// Trailing rows `v1.len() * bits_per_elem .. l1` stay `0` in `u1` and `F::one()` in `y`.
+pub fn expand_u1_and_y_from_v1(
+    v1: &[u64],
+    bits_per_elem: usize,
+    l1: usize,
+    q: u64,
+) -> (Vec<u64>, Vec<F>) {
+    let mut u1 = vec![0u64; l1];
+    let mut y = vec![F::one(); l1];
+    if bits_per_elem == 0 || v1.is_empty() {
+        return (u1, y);
+    }
+    let active = v1.len() * bits_per_elem;
+    let q128 = q as u128;
+    // Exact because `ord(g) = 2^128 - 1 = u128::MAX`, so `g^{u128::MAX - q} = g^{-q}`.
+    let g_neg_q = pow_g(u128::MAX - q128);
+
+    let fill_row = |(r, (dst_u, dst_y)): (usize, (&mut [u64], &mut [F]))| {
+        let mut u = v1[r] % q;
+        let mut cur_y = pow_g(u as u128);
+        dst_u[0] = u;
+        dst_y[0] = cur_y;
+        for b in 1..bits_per_elem {
+            let doubled = (u as u128) << 1;
+            if doubled >= q128 {
+                u = (doubled - q128) as u64;
+                cur_y = cur_y.square().mul(&g_neg_q);
+            } else {
+                u = doubled as u64;
+                cur_y = cur_y.square();
+            }
+            dst_u[b] = u;
+            dst_y[b] = cur_y;
+        }
+    };
+
+    #[cfg(feature = "parallel")]
+    if v1.len() >= 64 {
+        u1[..active]
+            .par_chunks_mut(bits_per_elem)
+            .zip(y[..active].par_chunks_mut(bits_per_elem))
+            .enumerate()
+            .for_each(fill_row);
+        return (u1, y);
+    }
+    for (r, pair) in u1[..active]
+        .chunks_mut(bits_per_elem)
+        .zip(y[..active].chunks_mut(bits_per_elem))
+        .enumerate()
+    {
+        fill_row((r, pair));
+    }
+    (u1, y)
+}
+
 fn effective_grind_bits(policy: AdmissionPolicy, grind_bits: u32) -> u32 {
     match policy {
         AdmissionPolicy::Release128 => grind_bits / 2,
@@ -474,19 +578,8 @@ impl BitzPcs {
                     }
                     absorb_claim_params(fs, cl.q, cl.mu, &cl.v1, &cl.v2);
 
-                    let p = prof::start("claim: expand_u1");
-                    let u1 = expand_u1(&cl.v1, bits_per_elem, l1, cl.q);
-                    drop(p);
-                    let p = prof::start("claim: pow_g(u1)");
-                    #[cfg(feature = "parallel")]
-                    let y: Vec<F> = if l1 >= 512 {
-                        u1.par_iter().map(|&ui| pow_g(ui as u128)).collect()
-                    } else {
-                        u1.iter().map(|&ui| pow_g(ui as u128)).collect()
-                    };
-                    #[cfg(not(feature = "parallel"))]
-                    let y: Vec<F> = u1.iter().map(|&ui| pow_g(ui as u128)).collect();
-
+                    let p = prof::start("claim: expand_u1_and_y");
+                    let (u1, y) = expand_u1_and_y_from_v1(&cl.v1, bits_per_elem, l1, cl.q);
                     drop(p);
                     let fold_mu_row = |mut acc: Vec<u128>, i: usize| {
                         let ui = u1[i] as u128;
@@ -774,15 +867,7 @@ impl BitzPcs {
                     }
                     absorb_claim_params(fs, cl.q, cl.mu, &cl.v1, &cl.v2);
 
-                    let u1 = expand_u1(&cl.v1, proof.bits_per_elem, l1, cl.q);
-                    #[cfg(feature = "parallel")]
-                    let y: Vec<F> = if l1 >= 512 {
-                        u1.par_iter().map(|&ui| pow_g(ui as u128)).collect()
-                    } else {
-                        u1.iter().map(|&ui| pow_g(ui as u128)).collect()
-                    };
-                    #[cfg(not(feature = "parallel"))]
-                    let y: Vec<F> = u1.iter().map(|&ui| pow_g(ui as u128)).collect();
+                    let y = expand_y_from_v1(&cl.v1, proof.bits_per_elem, l1, cl.q);
                     #[cfg(feature = "parallel")]
                     let g_mu: Vec<F> = if proof.l2 >= 128 {
                         op.col_mu.par_iter().map(|&m| pow_g(m)).collect()
@@ -1022,5 +1107,49 @@ mod tests {
         assert!(admit(&vcfg_bad, 12, AdmissionPolicy::Release128).is_err());
         let vcfg_ok = verifier_config_narrow_with_rate(14, LOG_INV_RATE, q_halved);
         assert!(admit(&vcfg_ok, 12, AdmissionPolicy::Release128).is_ok());
+    }
+
+    #[test]
+    fn expand_y_from_v1_matches_expand_u1_and_pow_g() {
+        let primes = [
+            17u64,
+            crate::prime::sample_prime_below(&[0x42u8; 32], 1u64 << 61),
+            18_446_744_073_709_551_557u64, // 2^64 - 59
+        ];
+        // Test both sequential (< 64) and parallel (>= 64) paths with trailing padding rows.
+        for &(rows_f, bits_per_elem) in &[(7usize, 32usize), (80usize, 16usize)] {
+            let l1 = (rows_f * bits_per_elem).next_power_of_two() * 2;
+            for &q in &primes {
+                let mut v1 = Vec::with_capacity(rows_f);
+                let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ q;
+                for r in 0..rows_f {
+                    let val = match r {
+                        0 => 0,
+                        1 => 1,
+                        2 => q - 1,
+                        3 => q,
+                        4 => q.saturating_add(1),
+                        5 => u64::MAX,
+                        _ => {
+                            s ^= s << 13;
+                            s ^= s >> 7;
+                            s ^= s << 17;
+                            s
+                        }
+                    };
+                    v1.push(val);
+                }
+
+                let expected_u1 = expand_u1(&v1, bits_per_elem, l1, q);
+                let expected_y: Vec<F> = expected_u1.iter().map(|&u| pow_g(u as u128)).collect();
+
+                let fast_y = expand_y_from_v1(&v1, bits_per_elem, l1, q);
+                assert_eq!(fast_y, expected_y);
+
+                let (fast_u1, fast_y2) = expand_u1_and_y_from_v1(&v1, bits_per_elem, l1, q);
+                assert_eq!(fast_u1, expected_u1);
+                assert_eq!(fast_y2, expected_y);
+            }
+        }
     }
 }

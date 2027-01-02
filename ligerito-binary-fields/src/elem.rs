@@ -291,6 +291,12 @@ impl BinaryFieldElement for BinaryElem128 {
 }
 
 impl BinaryElem128 {
+    /// Square in GF(2^128) using constant-time bit-interleaving and reduction.
+    #[inline(always)]
+    pub fn square(&self) -> Self {
+        Self::from_value(crate::fast_inverse::square_gf128(self.poly().value()))
+    }
+
     /// Multiply by x (field element 2) - very fast special case
     ///
     /// In GF(2^128) with irreducible x^128 + x^7 + x^2 + x + 1,
@@ -584,5 +590,45 @@ impl From<BinaryElem32> for BinaryElem128 {
 impl From<BinaryElem64> for BinaryElem128 {
     fn from(elem: BinaryElem64) -> Self {
         BinaryElem128::from(elem.0.value() as u128)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_binary_elem128_square_matches_mul() {
+        let edge_cases: [u128; 12] = [
+            0,
+            1,
+            2,
+            3,
+            0x87,
+            1u128 << 63,
+            1u128 << 64,
+            1u128 << 127,
+            u64::MAX as u128,
+            (u64::MAX as u128) << 64,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+        for raw in edge_cases {
+            let x = BinaryElem128::from_value(raw);
+            assert_eq!(
+                x.square(),
+                x.mul(&x),
+                "square mismatch for edge case {raw:#034x}"
+            );
+        }
+
+        let mut state = 0x1234_5678_9abc_def0_fedc_ba98_7654_3211u128;
+        for _ in 0..1000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let x = BinaryElem128::from_value(state);
+            assert_eq!(x.square(), x.mul(&x), "square mismatch for {state:#034x}");
+        }
     }
 }

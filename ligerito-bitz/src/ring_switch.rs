@@ -159,20 +159,38 @@ pub fn ring_switch_claim(
         cur_a = cur_a.mul(&alpha);
     }
 
-    // Row weights from bit-decomposed `z`.
-    let compute_row_w = |&zi: &F| -> F {
-        if zi == F::zero() {
-            return F::zero();
-        }
-        let words = decompose_bits_128(zi);
+    // Precompute 16x256 byte lookup table mapping `val(zi)` directly to `row_w[i]`
+    // by composing `decomp_table()` with `g_pows`.
+    let dtbl = decomp_table();
+    let mut img = [F::zero(); 128];
+    for k in 0..128 {
+        let mut mask = dtbl[k / 8][1usize << (k % 8)];
         let mut acc = F::zero();
-        for d in 0..4 {
-            let mut w = words[d];
-            while w != 0 {
-                let u = w.trailing_zeros() as usize;
-                acc = acc.add(&g_pows[32 * d + u]);
-                w &= w - 1;
+        while mask != 0 {
+            let m = mask.trailing_zeros() as usize;
+            acc = acc.add(&g_pows[m]);
+            mask &= mask - 1;
+        }
+        img[k] = acc;
+    }
+    let mut row_w_tbl = [[F::zero(); 256]; 16];
+    for byte_idx in 0..16 {
+        let tbl = &mut row_w_tbl[byte_idx];
+        for b in 0..8 {
+            let step = 1usize << b;
+            let basis = img[8 * byte_idx + b];
+            for j in 0..step {
+                tbl[step + j] = tbl[j].add(&basis);
             }
+        }
+    }
+
+    // Row weights from bit-decomposed `z` via 16 byte lookups + 15 XORs.
+    let compute_row_w = |&zi: &F| -> F {
+        let bytes = val(zi).to_le_bytes();
+        let mut acc = row_w_tbl[0][bytes[0] as usize];
+        for i in 1..16 {
+            acc = acc.add(&row_w_tbl[i][bytes[i] as usize]);
         }
         acc
     };
@@ -253,5 +271,68 @@ mod tests {
             }
             assert_eq!(recon, x, "mismatch for {raw:#x}");
         }
+    }
+
+    #[test]
+    fn ring_switch_row_w_table_matches_decompose_bits_128() {
+        let l1 = 64usize;
+        let l2 = 64usize;
+        let cols_packed = l2 / 32;
+        let mut s = 0xfeed_face_cafe_babe_0123_4567_89ab_cdefu128;
+        let mut z = Vec::with_capacity(l1);
+        for i in 0..l1 {
+            let raw = match i {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 1u128 << 64,
+                4 => 1u128 << 127,
+                5 => u128::MAX,
+                _ => {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    s
+                }
+            };
+            z.push(fe(raw));
+        }
+        let c = vec![F::zero(); l2];
+        let alpha = fe(0xdead_beef_cafe_babe);
+        let gamma = fe(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+
+        let claim = ring_switch_claim(&z, &c, l1, l2, alpha, gamma);
+
+        let mut g_pows = [F::one(); 128];
+        for m in 1..128 {
+            g_pows[m] = g_pows[m - 1].mul(&gamma);
+        }
+        let mut a_pows = Vec::with_capacity(cols_packed);
+        let mut cur_a = F::one();
+        for _ in 0..cols_packed {
+            a_pows.push(cur_a);
+            cur_a = cur_a.mul(&alpha);
+        }
+
+        let mut expected_row_w = Vec::with_capacity(l1);
+        for &zi in &z {
+            let words = decompose_bits_128(zi);
+            let mut acc = F::zero();
+            for d in 0..4 {
+                let mut w = words[d];
+                while w != 0 {
+                    let u = w.trailing_zeros() as usize;
+                    acc = acc.add(&g_pows[32 * d + u]);
+                    w &= w - 1;
+                }
+            }
+            expected_row_w.push(acc);
+        }
+
+        claim.for_each_weight(|idx, w| {
+            let i = idx / cols_packed;
+            let k = idx % cols_packed;
+            assert_eq!(w, expected_row_w[i].mul(&a_pows[k]), "mismatch at ({i}, {k})");
+        });
     }
 }

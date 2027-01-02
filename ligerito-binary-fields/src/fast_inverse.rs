@@ -35,7 +35,7 @@ fn spread_bits_u64(x: u64) -> u128 {
 
 /// Constant-time squaring in GF(2^128) modulo `x^128 + x^7 + x^2 + x + 1`.
 #[inline(always)]
-fn square_gf128(x: u128) -> u128 {
+pub(crate) fn square_gf128(x: u128) -> u128 {
     let lo = spread_bits_u64(x as u64);
     let hi = spread_bits_u64((x >> 64) as u64);
     let tmp = hi ^ (hi >> 127) ^ (hi >> 126) ^ (hi >> 121);

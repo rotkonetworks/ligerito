@@ -22,7 +22,7 @@ use rayon::prelude::*;
 use crate::gkr::{absorb_f, build_nibbles_16, challenge, pow_g};
 use crate::gpu_gkr::WebGpuGkrProver;
 use crate::pcs::{
-    absorb_claim_params, bitify_matrix, expand_u1, prof, select_layout, select_queries_for_rate,
+    absorb_claim_params, bitify_matrix, expand_u1_and_y_from_v1, prof, select_layout, select_queries_for_rate,
     validate_prime_no_overflow, BitzClaimOpening, BitzError, BitzMultiClaimProof, BitzPcsTimings,
     BitzTensorIpProof, PostCommitClaim, Timer, LOG_INV_RATE,
 };
@@ -252,15 +252,7 @@ impl WebGpuBitzPcs {
                         }
                         absorb_claim_params(&mut fs, cl.q, cl.mu, &cl.v1, &cl.v2);
 
-                        let u1 = expand_u1(&cl.v1, bits_per_elem, l1, cl.q);
-                        #[cfg(feature = "parallel")]
-                        let y: Vec<F> = if l1 >= 512 {
-                            u1.par_iter().map(|&ui| pow_g(ui as u128)).collect()
-                        } else {
-                            u1.iter().map(|&ui| pow_g(ui as u128)).collect()
-                        };
-                        #[cfg(not(feature = "parallel"))]
-                        let y: Vec<F> = u1.iter().map(|&ui| pow_g(ui as u128)).collect();
+                        let (u1, y) = expand_u1_and_y_from_v1(&cl.v1, bits_per_elem, l1, cl.q);
 
                         let fold_mu_row = |mut acc: Vec<u128>, i: usize| {
                             let ui = u1[i] as u128;
