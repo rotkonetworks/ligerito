@@ -12,7 +12,7 @@
 //!   outputs to CPU [`crate::gkr::prove_batched_grand_product`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use ligerito::gpu::shaders::BINARY_FIELD_SHADER;
@@ -230,6 +230,14 @@ impl GpuHandle {
     }
 }
 
+#[derive(Default)]
+struct GkrScratchPool {
+    out_pairs_buf: Option<(Arc<wgpu::Buffer>, u64)>,
+    out_pairs_alt_buf: Option<(Arc<wgpu::Buffer>, u64)>,
+    eq_b_buf: Option<(Arc<wgpu::Buffer>, u64)>,
+    uniforms: Vec<(Arc<wgpu::Buffer>, u64)>,
+}
+
 /// WebGPU-resident GKR grand-product prover with workgroup shared-memory bucketing.
 pub struct WebGpuGkrProver {
     handle: GpuHandle,
@@ -256,6 +264,7 @@ pub struct WebGpuGkrProver {
     pipe_reduce: wgpu::ComputePipeline,
     bgl_reduce: wgpu::BindGroupLayout,
     pair_staging: wgpu::Buffer,
+    scratch: Mutex<GkrScratchPool>,
     gpu_cutoff: usize,
     b_round_gpu_cutoff: usize,
     fast_gpu_gkr: AtomicBool,
@@ -320,6 +329,7 @@ impl WebGpuGkrProver {
             pipe_reduce,
             bgl_reduce,
             pair_staging,
+            scratch: Mutex::new(GkrScratchPool::default()),
             gpu_cutoff: DEFAULT_GKR_GPU_CUTOFF,
             b_round_gpu_cutoff: DEFAULT_GKR_B_ROUND_GPU_CUTOFF,
             fast_gpu_gkr: AtomicBool::new(true),
@@ -380,6 +390,7 @@ impl WebGpuGkrProver {
             pipe_reduce,
             bgl_reduce,
             pair_staging,
+            scratch: Mutex::new(GkrScratchPool::default()),
             gpu_cutoff: DEFAULT_GKR_GPU_CUTOFF,
             b_round_gpu_cutoff: DEFAULT_GKR_B_ROUND_GPU_CUTOFF,
             fast_gpu_gkr: AtomicBool::new(true),
@@ -1359,10 +1370,186 @@ impl WebGpuGkrProver {
         Ok(())
     }
 
+    fn storage_buffer_limit(&self) -> u64 {
+        (self.handle.limits().max_storage_buffer_binding_size() as u64)
+            .min(self.handle.limits().max_buffer_size())
+    }
+
+    fn acquire_pair_slot(
+        device: &wgpu::Device,
+        limit: u64,
+        slot: &mut Option<(Arc<wgpu::Buffer>, u64)>,
+        min_bytes: u64,
+        label: &'static str,
+    ) -> Arc<wgpu::Buffer> {
+        let min_bytes = min_bytes.max(32);
+        if let Some((buf, cap)) = slot.as_ref() {
+            if *cap >= min_bytes {
+                return Arc::clone(buf);
+            }
+        }
+        let prev_cap = slot.as_ref().map_or(0, |(_, c)| *c);
+        let mut alloc_bytes = min_bytes
+            .max(prev_cap.saturating_mul(2))
+            .checked_next_power_of_two()
+            .unwrap_or(limit);
+        if alloc_bytes > limit && limit >= min_bytes {
+            alloc_bytes = (limit & !31).max(min_bytes);
+        }
+        let buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: alloc_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        }));
+        *slot = Some((Arc::clone(&buf), alloc_bytes));
+        buf
+    }
+
+    fn acquire_out_pairs(&self, min_bytes: u64) -> Arc<wgpu::Buffer> {
+        let limit = self.storage_buffer_limit();
+        let mut pool = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        Self::acquire_pair_slot(
+            self.handle.device(),
+            limit,
+            &mut pool.out_pairs_buf,
+            min_bytes,
+            "gkr_scratch_out_pairs",
+        )
+    }
+
+    fn acquire_out_pairs_alt(&self, min_bytes: u64) -> Arc<wgpu::Buffer> {
+        let limit = self.storage_buffer_limit();
+        let mut pool = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        Self::acquire_pair_slot(
+            self.handle.device(),
+            limit,
+            &mut pool.out_pairs_alt_buf,
+            min_bytes,
+            "gkr_scratch_out_pairs_alt",
+        )
+    }
+
+    fn acquire_eq_b(&self, data: &[F]) -> Result<Arc<wgpu::Buffer>, GkrGpuError> {
+        let len = data.len().max(1);
+        let min_bytes = (len as u64) * 16;
+        self.check_buffer_size(min_bytes)?;
+        let limit = self.storage_buffer_limit();
+
+        let buf = {
+            let mut pool = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((existing, cap)) = pool.eq_b_buf.as_ref() {
+                if *cap >= min_bytes {
+                    Arc::clone(existing)
+                } else {
+                    let prev_cap = *cap;
+                    let mut alloc_bytes = min_bytes
+                        .max(prev_cap.saturating_mul(2))
+                        .checked_next_power_of_two()
+                        .unwrap_or(limit);
+                    if alloc_bytes > limit {
+                        alloc_bytes = (limit & !15).max(min_bytes);
+                    }
+                    let new_buf = Arc::new(self.handle.device().create_buffer(
+                        &wgpu::BufferDescriptor {
+                            label: Some("gkr_scratch_eq_b"),
+                            size: alloc_bytes,
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        },
+                    ));
+                    pool.eq_b_buf = Some((Arc::clone(&new_buf), alloc_bytes));
+                    new_buf
+                }
+            } else {
+                let mut alloc_bytes = min_bytes.checked_next_power_of_two().unwrap_or(limit);
+                if alloc_bytes > limit {
+                    alloc_bytes = (limit & !15).max(min_bytes);
+                }
+                let new_buf = Arc::new(self.handle.device().create_buffer(
+                    &wgpu::BufferDescriptor {
+                        label: Some("gkr_scratch_eq_b"),
+                        size: alloc_bytes,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    },
+                ));
+                pool.eq_b_buf = Some((Arc::clone(&new_buf), alloc_bytes));
+                new_buf
+            }
+        };
+
+        let mut raw = Vec::with_capacity(len * 4);
+        if data.is_empty() {
+            raw.extend_from_slice(&[0u32; 4]);
+        } else {
+            for &e in data {
+                let v = val(e);
+                raw.push(v as u32);
+                raw.push((v >> 32) as u32);
+                raw.push((v >> 64) as u32);
+                raw.push((v >> 96) as u32);
+            }
+        }
+        self.handle
+            .queue()
+            .write_buffer(&buf, 0, bytemuck::cast_slice(&raw));
+        Ok(buf)
+    }
+
+    fn acquire_uniform(&self, slot: usize, bytes: &[u8]) -> Arc<wgpu::Buffer> {
+        let min_bytes = (bytes.len() as u64).max(16);
+        let buf = {
+            let mut pool = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if slot < pool.uniforms.len() && pool.uniforms[slot].1 >= min_bytes {
+                Arc::clone(&pool.uniforms[slot].0)
+            } else {
+                let alloc_bytes = min_bytes.next_power_of_two().max(64);
+                let new_buf = Arc::new(self.handle.device().create_buffer(
+                    &wgpu::BufferDescriptor {
+                        label: Some("gkr_scratch_uniform"),
+                        size: alloc_bytes,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    },
+                ));
+                if slot < pool.uniforms.len() {
+                    pool.uniforms[slot] = (Arc::clone(&new_buf), alloc_bytes);
+                } else {
+                    while pool.uniforms.len() < slot {
+                        let filler = Arc::new(self.handle.device().create_buffer(
+                            &wgpu::BufferDescriptor {
+                                label: Some("gkr_scratch_uniform"),
+                                size: 64,
+                                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            },
+                        ));
+                        pool.uniforms.push((filler, 64));
+                    }
+                    pool.uniforms.push((Arc::clone(&new_buf), alloc_bytes));
+                }
+                new_buf
+            }
+        };
+        self.handle.queue().write_buffer(&buf, 0, bytes);
+        buf
+    }
+
     fn upload_nib16(&self, nib16: &[u16]) -> Result<wgpu::Buffer, GkrGpuError> {
         let word_count = nib16.len().div_ceil(2).max(1);
         let bytes = (word_count as u64) * 4;
         self.check_buffer_size(bytes)?;
+        #[cfg(target_endian = "little")]
+        if nib16.len() % 2 == 0 && !nib16.is_empty() {
+            return Ok(self.handle.device().create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("gkr_nib16"),
+                    contents: bytemuck::cast_slice::<u16, u8>(nib16),
+                    usage: wgpu::BufferUsages::STORAGE,
+                },
+            ));
+        }
         let mut packed = vec![0u32; word_count];
         for (i, &w) in nib16.iter().enumerate() {
             packed[i >> 1] |= (w as u32) << ((i & 1) * 16);
@@ -1448,15 +1635,10 @@ impl WebGpuGkrProver {
         if active_b_rest == 0 {
             return Ok((tail_t0, F::zero()));
         }
-        let eq_b_buf = self.upload_gf128_slice(&eq_b_rest[..active_b_rest], "gkr_eq_b_rest")?;
+        let eq_b_buf = self.acquire_eq_b(&eq_b_rest[..active_b_rest])?;
         let out_bytes = (active_b_rest as u64) * 32;
         self.check_buffer_size(out_bytes)?;
-        let out_buf = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gkr_r0_pairs"),
-            size: out_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let out_buf = self.acquire_out_pairs(out_bytes);
 
         let (grid_x, grid_y) = dispatch_2d(active_b_rest);
         let params = BucketParams {
@@ -1465,13 +1647,7 @@ impl WebGpuGkrProver {
             grid_x,
             mode: 0,
         };
-        let params_buf = self
-            .handle.device()
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gkr_r0_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let params_buf = self.acquire_uniform(0, bytemuck::bytes_of(&params));
 
         let bg = self.handle.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gkr_r0_bg"),
@@ -1543,17 +1719,12 @@ impl WebGpuGkrProver {
         if active_b_rest == 0 {
             return Ok((tail_t0, F::zero()));
         }
-        let eq_b_buf = self.upload_gf128_slice(&eq_b_rest[..active_b_rest], "gkr_eq_b_rest")?;
+        let eq_b_buf = self.acquire_eq_b(&eq_b_rest[..active_b_rest])?;
         let t_p0_buf = self.upload_nested_gf128(&t_p0[..2 * active_b_rest], "gkr_t_p0")?;
         let t_p1_buf = self.upload_nested_gf128(&t_p1[..2 * active_b_rest], "gkr_t_p1")?;
         let out_bytes = (active_b_rest as u64) * 32;
         self.check_buffer_size(out_bytes)?;
-        let out_buf = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gkr_256_pairs"),
-            size: out_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let out_buf = self.acquire_out_pairs(out_bytes);
 
         let (grid_x, grid_y) = dispatch_2d(active_b_rest);
         let params = BucketParams {
@@ -1562,13 +1733,7 @@ impl WebGpuGkrProver {
             grid_x,
             mode,
         };
-        let params_buf = self
-            .handle.device()
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gkr_256_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let params_buf = self.acquire_uniform(0, bytemuck::bytes_of(&params));
 
         let bg = self.handle.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gkr_256_bg"),
@@ -1644,15 +1809,10 @@ impl WebGpuGkrProver {
         if active_b_rest == 0 {
             return Ok((tail_t0, F::zero()));
         }
-        let eq_b_buf = self.upload_gf128_slice(&eq_b_rest[..active_b_rest], "gkr_eq_b_rest")?;
+        let eq_b_buf = self.acquire_eq_b(&eq_b_rest[..active_b_rest])?;
         let out_bytes = (active_b_rest as u64) * 32;
         self.check_buffer_size(out_bytes)?;
-        let out_buf = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gkr_eq62_pairs"),
-            size: out_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let out_buf = self.acquire_out_pairs(out_bytes);
 
         let (grid_x, grid_y) = dispatch_2d(active_b_rest);
         let params = BucketParams {
@@ -1661,14 +1821,7 @@ impl WebGpuGkrProver {
             grid_x,
             mode,
         };
-        let params_buf = self
-            .handle
-            .device()
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gkr_eq62_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let params_buf = self.acquire_uniform(0, bytemuck::bytes_of(&params));
 
         let bg = self.handle.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gkr_eq62_bg"),
@@ -1739,7 +1892,7 @@ impl WebGpuGkrProver {
         rem_rows: usize,
         mode: u32,
         r_fold: F,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+    ) -> (Arc<wgpu::Buffer>, wgpu::BindGroup) {
         let (grid_x, grid_y) = dispatch_2d(rem_rows);
         let one_m = F::one().add(&r_fold);
         let params = MaterializeParams {
@@ -1750,14 +1903,7 @@ impl WebGpuGkrProver {
             one_m: f_to_u32x4(one_m),
             r_fold: f_to_u32x4(r_fold),
         };
-        let params_buf = self
-            .handle
-            .device()
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gkr_mat_t16_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let params_buf = self.acquire_uniform(0, bytemuck::bytes_of(&params));
         let bg = self.handle.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gkr_mat_t16_bg"),
             layout: &self.bgl_mat_t16,
@@ -1793,7 +1939,7 @@ impl WebGpuGkrProver {
         next_rows: usize,
         stride: u32,
         r_fold: F,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+    ) -> (Arc<wgpu::Buffer>, wgpu::BindGroup) {
         let total = next_rows * l2;
         let total_wg = total.div_ceil(B_ROUND_WG_SIZE);
         let (grid_x, grid_y) = dispatch_2d(total_wg);
@@ -1804,14 +1950,7 @@ impl WebGpuGkrProver {
             stride,
             r_fold: f_to_u32x4(r_fold),
         };
-        let params_buf = self
-            .handle
-            .device()
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gkr_fold_b_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let params_buf = self.acquire_uniform(0, bytemuck::bytes_of(&params));
         let bg = self.handle.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gkr_fold_b_bg"),
             layout: &self.bgl_fold_b,
@@ -1846,7 +1985,7 @@ impl WebGpuGkrProver {
         l2: usize,
         next_rows: usize,
         stride: u32,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+    ) -> (Arc<wgpu::Buffer>, wgpu::BindGroup) {
         let (grid_x, grid_y) = dispatch_2d(next_rows);
         let params = EvalBParams {
             l2: l2 as u32,
@@ -1854,14 +1993,7 @@ impl WebGpuGkrProver {
             grid_x,
             stride,
         };
-        let params_buf = self
-            .handle
-            .device()
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gkr_eval_b_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let params_buf = self.acquire_uniform(0, bytemuck::bytes_of(&params));
         let bg = self.handle.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gkr_eval_b_bg"),
             layout: &self.bgl_eval_b,
@@ -1903,7 +2035,7 @@ impl WebGpuGkrProver {
         eval_rows: usize,
         stride: u32,
         r_fold: F,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+    ) -> (Arc<wgpu::Buffer>, wgpu::BindGroup) {
         let (grid_x, grid_y) = dispatch_2d(eval_rows);
         let params = FoldAndEvalBParams {
             l2: l2 as u32,
@@ -1916,14 +2048,7 @@ impl WebGpuGkrProver {
             _pad1: 0,
             r_fold: f_to_u32x4(r_fold),
         };
-        let params_buf = self
-            .handle
-            .device()
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gkr_fold_and_eval_b_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let params_buf = self.acquire_uniform(0, bytemuck::bytes_of(&params));
         let bg = self
             .handle
             .device()
@@ -1970,7 +2095,7 @@ impl WebGpuGkrProver {
         eval_rows: usize,
         mode: u32,
         r_fold: F,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+    ) -> (Arc<wgpu::Buffer>, wgpu::BindGroup) {
         let (grid_x, grid_y) = dispatch_2d(eval_rows);
         let one_m = F::one().add(&r_fold);
         let params = MatAndEvalBParams {
@@ -1985,14 +2110,7 @@ impl WebGpuGkrProver {
             one_m: f_to_u32x4(one_m),
             r_fold: f_to_u32x4(r_fold),
         };
-        let params_buf = self
-            .handle
-            .device()
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gkr_mat_and_eval_b_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let params_buf = self.acquire_uniform(0, bytemuck::bytes_of(&params));
         let bg = self
             .handle
             .device()
@@ -2314,14 +2432,10 @@ impl WebGpuGkrProver {
             let tail_t0 = eq_b_rest[active_next..]
                 .iter()
                 .fold(F::zero(), |a, b| a.add(b));
-            let eq_b_buf =
-                self.upload_gf128_slice(&eq_b_rest[..active_next], "gkr_eq_b_rest_b")?;
-            let out_buf = dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gkr_eval_b_pairs"),
-                size: (active_next.max(1) as u64) * 32,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
+            let eq_b_buf = self.acquire_eq_b(&eq_b_rest[..active_next])?;
+            let out_bytes = (active_next.max(1) as u64) * 32;
+            self.check_buffer_size(out_bytes)?;
+            let out_buf = self.acquire_out_pairs(out_bytes);
             let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("gkr_b_round_enc"),
             });
@@ -2511,14 +2625,10 @@ impl WebGpuGkrProver {
             let tail_t0 = eq_b_rest[active_next..]
                 .iter()
                 .fold(F::zero(), |a, b| a.add(b));
-            let eq_b_buf =
-                self.upload_gf128_slice(&eq_b_rest[..active_next], "gkr_eq_b_rest_il")?;
-            let out_buf = dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gkr_eval_b_il_pairs"),
-                size: (active_next.max(1) as u64) * 32,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
+            let eq_b_buf = self.acquire_eq_b(&eq_b_rest[..active_next])?;
+            let out_bytes = (active_next.max(1) as u64) * 32;
+            self.check_buffer_size(out_bytes)?;
+            let out_buf = self.acquire_out_pairs(out_bytes);
             let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("gkr_b_il_enc"),
             });
@@ -2663,20 +2773,22 @@ impl WebGpuGkrProver {
     async fn reduce_pairs_and_readback(
         &self,
         mut encoder: wgpu::CommandEncoder,
-        mut cur_buf: wgpu::Buffer,
+        mut cur_buf: Arc<wgpu::Buffer>,
         mut count: usize,
     ) -> Result<(F, F), GkrGpuError> {
         let mut keep_alive_bufs = Vec::new();
         let mut keep_alive_bgs = Vec::new();
+        let mut step = 0usize;
 
         while count > 1 {
             let next_count = count.div_ceil(REDUCE_WG_SIZE);
-            let dst_buf = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gkr_reduce_dst"),
-                size: (next_count as u64) * 32,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
+            let dst_bytes = (next_count as u64) * 32;
+            let dst_buf = if step % 2 == 0 {
+                self.acquire_out_pairs_alt(dst_bytes)
+            } else {
+                self.acquire_out_pairs(dst_bytes)
+            };
+            debug_assert!(!Arc::ptr_eq(&cur_buf, &dst_buf));
             let (grid_x, grid_y) = dispatch_2d(next_count);
             let params = ReducePairsParams {
                 count: count as u32,
@@ -2684,13 +2796,7 @@ impl WebGpuGkrProver {
                 _pad0: 0,
                 _pad1: 0,
             };
-            let params_buf = self
-                .handle.device()
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("gkr_reduce_params"),
-                    contents: bytemuck::bytes_of(&params),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
+            let params_buf = self.acquire_uniform(2 + step, bytemuck::bytes_of(&params));
             let bg = self.handle.device().create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("gkr_reduce_bg"),
                 layout: &self.bgl_reduce,
@@ -2723,6 +2829,7 @@ impl WebGpuGkrProver {
             keep_alive_bgs.push(bg);
             cur_buf = dst_buf;
             count = next_count;
+            step += 1;
         }
 
         encoder.copy_buffer_to_buffer(&cur_buf, 0, &self.pair_staging, 0, 32);
