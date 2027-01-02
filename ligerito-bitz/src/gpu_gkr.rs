@@ -145,6 +145,15 @@ fn f_to_u32x4(x: F) -> [u32; 4] {
     [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32]
 }
 
+fn gf128_ones_row_words(l2: usize) -> Vec<u32> {
+    let one = f_to_u32x4(F::one());
+    let mut words = Vec::with_capacity(l2 * 4);
+    for _ in 0..l2 {
+        words.extend_from_slice(&one);
+    }
+    words
+}
+
 enum GpuHandle {
     Shared(Arc<GpuDevice>),
     Split {
@@ -496,6 +505,8 @@ impl WebGpuGkrProver {
             None
         };
 
+        let active_y = y.iter().rposition(|&yi| yi != F::one()).map_or(0, |i| i + 1);
+
         let mut cur_r_b: Vec<F> = Vec::new();
         let mut cur_r_c: Vec<F> = (0..r2).map(|_| challenge(fs)).collect();
         let mut cur_claim = mle_eval(g_mu, &cur_r_c);
@@ -517,7 +528,9 @@ impl WebGpuGkrProver {
                 dev.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
                     size: bytes,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 })
             };
@@ -534,6 +547,7 @@ impl WebGpuGkrProver {
         for k in 0..r1 {
             let n_vars = k + r2;
             let mut cur_rows = 1usize << k;
+            let mut active_cur = active_y.div_ceil(1usize << (r1 - k));
             let next_layer = &layers_data[k + 1];
 
             let eq_c_init = eq_table(&cur_r_c);
@@ -567,12 +581,13 @@ impl WebGpuGkrProver {
 
                 // --- Round 0 (b_0): GPU 16-bucket shared-memory histogram ---
                 let r0 = {
-                    let b_rest_rows = cur_rows / 2;
+                    let active_b_rest = active_cur.div_ceil(2);
                     let alpha = cur_r_b[0];
                     let eq_b_rest = eq_table(&cur_r_b[1..]);
                     let (t0_acc, t_inf_acc) = self
-                        .eval_r0_16_gpu(nib16_buf, &eq_c_buf, &eq_b_rest, y_buf, l2, b_rest_rows)
+                        .eval_r0_16_gpu(nib16_buf, &eq_c_buf, &eq_b_rest, y_buf, l2, active_b_rest)
                         .await?;
+                    active_cur = active_b_rest;
                     emit_gruen_round(
                         fs,
                         alpha,
@@ -600,7 +615,7 @@ impl WebGpuGkrProver {
 
                 // --- Round 1 (b_1): GPU 256-bucket shared-memory histogram (mode = 0) ---
                 let r1_ch = {
-                    let b_rest_rows = groups_r1 / 2;
+                    let active_b_rest = active_cur.div_ceil(2);
                     let alpha = cur_r_b[1];
                     let eq_b_rest = eq_table(&cur_r_b[2..]);
                     let (t0_acc, t_inf_acc) = self
@@ -611,10 +626,11 @@ impl WebGpuGkrProver {
                             &t2_p0,
                             &t2_p1,
                             l2,
-                            b_rest_rows,
+                            active_b_rest,
                             0,
                         )
                         .await?;
+                    active_cur = active_b_rest;
                     emit_gruen_round(
                         fs,
                         alpha,
@@ -641,7 +657,7 @@ impl WebGpuGkrProver {
 
                 // --- Round 2 (b_2): GPU Eq. 62 4-way 256-bucket shared-memory histogram (mode = 0) ---
                 let r2_ch = {
-                    let b_rest_rows = groups_r2 / 2;
+                    let active_b_rest = active_cur.div_ceil(2);
                     let alpha = cur_r_b[2];
                     let eq_b_rest = eq_table(&cur_r_b[3..]);
                     let (t0_acc, t_inf_acc) = self
@@ -652,10 +668,11 @@ impl WebGpuGkrProver {
                             &t3_p0_buf,
                             &t3_p1_buf,
                             l2,
-                            b_rest_rows,
+                            active_b_rest,
                             0,
                         )
                         .await?;
+                    active_cur = active_b_rest;
                     emit_gruen_round(
                         fs,
                         alpha,
@@ -670,11 +687,14 @@ impl WebGpuGkrProver {
 
                 let rem_rows = groups_r2 / 2;
                 let mat_bytes = (rem_rows.saturating_mul(l2) as u64).saturating_mul(16);
-                if rem_rows * l2 >= self.b_round_gpu_cutoff
+                if active_cur == 0 {
+                    cur_rows = rem_rows;
+                    (Vec::new(), Vec::new(), eq_table(&cur_r_b[3..]))
+                } else if rem_rows * l2 >= self.b_round_gpu_cutoff
                     && t16_ping_pong.is_some()
                     && self.check_buffer_size(mat_bytes).is_ok()
                 {
-                    let (p0_mat, p1_mat, next_b, final_rows) = self
+                    let (p0_mat, p1_mat, next_b, final_rows, final_active) = self
                         .run_gpu_b_rounds_from_t16(
                             t16_ping_pong.as_mut().expect("ping-pong buffers"),
                             nib16_buf,
@@ -685,6 +705,7 @@ impl WebGpuGkrProver {
                             max_bucket_rounds,
                             k,
                             rem_rows,
+                            active_cur,
                             l2,
                             0,
                             r2_ch,
@@ -697,14 +718,16 @@ impl WebGpuGkrProver {
                         .await?;
                     cpu_b_start = next_b;
                     cur_rows = final_rows;
+                    active_cur = final_active;
                     (p0_mat, p1_mat, eq_table(&cur_r_b[next_b..]))
                 } else {
+                    let active_even = ((active_cur + 1) & !1).min(rem_rows);
                     let (p0_mat, p1_mat) = materialize_from_t16(
                         nib16,
                         l2,
                         &t3_p0,
                         &t3_p1,
-                        rem_rows,
+                        active_even,
                         r2_ch,
                         split_interleaved_16,
                     );
@@ -729,7 +752,7 @@ impl WebGpuGkrProver {
 
                 // --- Round 0 (b_0): GPU 256-bucket shared-memory histogram (mode = 1) ---
                 let r0 = {
-                    let b_rest_rows = cur_rows / 2;
+                    let active_b_rest = active_cur.div_ceil(2);
                     let alpha = cur_r_b[0];
                     let eq_b_rest = eq_table(&cur_r_b[1..]);
                     let (t0_acc, t_inf_acc) = self
@@ -740,10 +763,11 @@ impl WebGpuGkrProver {
                             &t1_p0,
                             &t1_p1,
                             l2,
-                            b_rest_rows,
+                            active_b_rest,
                             1,
                         )
                         .await?;
+                    active_cur = active_b_rest;
                     emit_gruen_round(
                         fs,
                         alpha,
@@ -769,7 +793,7 @@ impl WebGpuGkrProver {
 
                 // --- Round 1 (b_1): GPU Eq. 62 4-way 256-bucket shared-memory histogram (mode = 1) ---
                 let r1_ch = {
-                    let b_rest_rows = groups_r1 / 2;
+                    let active_b_rest = active_cur.div_ceil(2);
                     let alpha = cur_r_b[1];
                     let eq_b_rest = eq_table(&cur_r_b[2..]);
                     let (t0_acc, t_inf_acc) = self
@@ -780,10 +804,11 @@ impl WebGpuGkrProver {
                             &t2_p0_buf,
                             &t2_p1_buf,
                             l2,
-                            b_rest_rows,
+                            active_b_rest,
                             1,
                         )
                         .await?;
+                    active_cur = active_b_rest;
                     emit_gruen_round(
                         fs,
                         alpha,
@@ -798,11 +823,14 @@ impl WebGpuGkrProver {
 
                 let rem_rows = groups_r1 / 2;
                 let mat_bytes = (rem_rows.saturating_mul(l2) as u64).saturating_mul(16);
-                if rem_rows * l2 >= self.b_round_gpu_cutoff
+                if active_cur == 0 {
+                    cur_rows = rem_rows;
+                    (Vec::new(), Vec::new(), eq_table(&cur_r_b[2..]))
+                } else if rem_rows * l2 >= self.b_round_gpu_cutoff
                     && t16_ping_pong.is_some()
                     && self.check_buffer_size(mat_bytes).is_ok()
                 {
-                    let (p0_mat, p1_mat, next_b, final_rows) = self
+                    let (p0_mat, p1_mat, next_b, final_rows, final_active) = self
                         .run_gpu_b_rounds_from_t16(
                             t16_ping_pong.as_mut().expect("ping-pong buffers"),
                             nib16_buf,
@@ -813,6 +841,7 @@ impl WebGpuGkrProver {
                             max_bucket_rounds,
                             k,
                             rem_rows,
+                            active_cur,
                             l2,
                             1,
                             r1_ch,
@@ -825,14 +854,16 @@ impl WebGpuGkrProver {
                         .await?;
                     cpu_b_start = next_b;
                     cur_rows = final_rows;
+                    active_cur = final_active;
                     (p0_mat, p1_mat, eq_table(&cur_r_b[next_b..]))
                 } else {
+                    let active_even = ((active_cur + 1) & !1).min(rem_rows);
                     let (p0_mat, p1_mat) = materialize_from_t16(
                         nib16,
                         l2,
                         &t2_p0,
                         &t2_p1,
-                        rem_rows,
+                        active_even,
                         r1_ch,
                         split_paired_16,
                     );
@@ -855,7 +886,7 @@ impl WebGpuGkrProver {
 
                 // --- Round 0 (b_0): GPU Eq. 62 4-way 256-bucket shared-memory histogram (mode = 2) ---
                 let r0 = {
-                    let b_rest_rows = cur_rows / 2;
+                    let active_b_rest = active_cur.div_ceil(2);
                     let alpha = cur_r_b[0];
                     let eq_b_rest = eq_table(&cur_r_b[1..]);
                     let (t0_acc, t_inf_acc) = self
@@ -866,10 +897,11 @@ impl WebGpuGkrProver {
                             &t1_p0_buf,
                             &t1_p1_buf,
                             l2,
-                            b_rest_rows,
+                            active_b_rest,
                             2,
                         )
                         .await?;
+                    active_cur = active_b_rest;
                     emit_gruen_round(
                         fs,
                         alpha,
@@ -884,11 +916,14 @@ impl WebGpuGkrProver {
 
                 let rem_rows = cur_rows / 2;
                 let mat_bytes = (rem_rows.saturating_mul(l2) as u64).saturating_mul(16);
-                if rem_rows * l2 >= self.b_round_gpu_cutoff
+                if active_cur == 0 {
+                    cur_rows = rem_rows;
+                    (Vec::new(), Vec::new(), eq_table(&cur_r_b[1..]))
+                } else if rem_rows * l2 >= self.b_round_gpu_cutoff
                     && t16_ping_pong.is_some()
                     && self.check_buffer_size(mat_bytes).is_ok()
                 {
-                    let (p0_mat, p1_mat, next_b, final_rows) = self
+                    let (p0_mat, p1_mat, next_b, final_rows, final_active) = self
                         .run_gpu_b_rounds_from_t16(
                             t16_ping_pong.as_mut().expect("ping-pong buffers"),
                             nib16_buf,
@@ -899,6 +934,7 @@ impl WebGpuGkrProver {
                             max_bucket_rounds,
                             k,
                             rem_rows,
+                            active_cur,
                             l2,
                             2,
                             r0,
@@ -911,14 +947,16 @@ impl WebGpuGkrProver {
                         .await?;
                     cpu_b_start = next_b;
                     cur_rows = final_rows;
+                    active_cur = final_active;
                     (p0_mat, p1_mat, eq_table(&cur_r_b[next_b..]))
                 } else {
+                    let active_even = ((active_cur + 1) & !1).min(rem_rows);
                     let (p0_mat, p1_mat) = materialize_from_t16(
                         nib16,
                         l2,
                         &t1_p0,
                         &t1_p1,
-                        rem_rows,
+                        active_even,
                         r0,
                         split_quad_16,
                     );
@@ -931,20 +969,28 @@ impl WebGpuGkrProver {
                     next_layer[l2..2 * l2].to_vec(),
                     eq_b_init,
                 )
-            } else if self.b_round_gpu_cutoff == 0
+            } else if cur_rows * l2 >= self.b_round_gpu_cutoff
+                && active_cur > 0
                 && self
-                    .check_buffer_size((next_layer.len() as u64).saturating_mul(16))
+                    .check_buffer_size(
+                        ((((active_cur + 1) & !1).min(cur_rows) * 2).saturating_mul(l2) as u64)
+                            .saturating_mul(16),
+                    )
                     .is_ok()
             {
+                let active_even = ((active_cur + 1) & !1).min(cur_rows);
+                let active_slice_len = (active_even * 2) * l2;
                 let eq_c_buf = self.upload_gf128_slice(&eq_c_init, "gkr_eq_c")?;
-                let next_layer_buf = self.upload_gf128_slice(next_layer, "gkr_next_layer")?;
-                let (p0_mat, p1_mat, next_b, final_rows) = self
+                let next_layer_buf =
+                    self.upload_gf128_slice(&next_layer[..active_slice_len], "gkr_next_layer")?;
+                let (p0_mat, p1_mat, next_b, final_rows, final_active) = self
                     .run_gpu_b_rounds_from_interleaved(
                         &next_layer_buf,
                         &eq_c_buf,
                         &cur_r_b,
                         k,
                         cur_rows,
+                        active_cur,
                         l2,
                         fs,
                         &mut cur_claim,
@@ -955,6 +1001,7 @@ impl WebGpuGkrProver {
                     .await?;
                 cpu_b_start = next_b;
                 cur_rows = final_rows;
+                active_cur = final_active;
                 (p0_mat, p1_mat, eq_table(&cur_r_b[next_b..]))
             } else {
                 (Vec::new(), Vec::new(), eq_b_init)
@@ -965,53 +1012,63 @@ impl WebGpuGkrProver {
             for b_round in cpu_b_start..k {
                 let alpha = cur_r_b[b_round];
                 let next_rows = cur_rows / 2;
+                let active_next = active_cur.div_ceil(2);
                 let eq_b_rest = eq_table(&cur_r_b[b_round + 1..]);
-                let (m0, m1, stride, off0, off1): (&[F], &[F], usize, usize, usize) = if in_place {
-                    (next_layer, next_layer, 2, 0, 1)
+                let tail_t0 = eq_b_rest[active_next..]
+                    .iter()
+                    .fold(F::zero(), |a, b| a.add(b));
+                let (t0_acc, t_inf_acc) = if active_next == 0 {
+                    (tail_t0, F::zero())
                 } else {
-                    (&p0, &p1, 1, 0, 0)
-                };
-                let eval_br = |br: usize| {
-                    let ra0 = ((2 * br) * stride + off0) * l2;
-                    let ra1 = ((2 * br + 1) * stride + off0) * l2;
-                    let rb0 = ((2 * br) * stride + off1) * l2;
-                    let rb1 = ((2 * br + 1) * stride + off1) * l2;
-                    let a0_row = &m0[ra0..ra0 + l2];
-                    let a1_row = &m0[ra1..ra1 + l2];
-                    let b0_row = &m1[rb0..rb0 + l2];
-                    let b1_row = &m1[rb1..rb1 + l2];
-                    let mut s0 = F::zero();
-                    let mut s2 = F::zero();
-                    for c in 0..l2 {
-                        let ec = eq_c_init[c];
-                        let a0 = a0_row[c];
-                        let b0 = b0_row[c];
-                        s0 = s0.add(&ec.mul(&a0).mul(&b0));
-                        s2 = s2.add(&ec.mul(&a0.add(&a1_row[c])).mul(&b0.add(&b1_row[c])));
-                    }
-                    let eb = eq_b_rest[br];
-                    (eb.mul(&s0), eb.mul(&s2))
-                };
-                #[cfg(feature = "parallel")]
-                let (t0_acc, t_inf_acc) = if next_rows * l2 >= 2048 {
-                    (0..next_rows)
-                        .into_par_iter()
-                        .map(eval_br)
-                        .reduce(
-                            || (F::zero(), F::zero()),
+                    let (m0, m1, stride, off0, off1): (&[F], &[F], usize, usize, usize) =
+                        if in_place {
+                            (next_layer, next_layer, 2, 0, 1)
+                        } else {
+                            (&p0, &p1, 1, 0, 0)
+                        };
+                    let eval_br = |br: usize| {
+                        let ra0 = ((2 * br) * stride + off0) * l2;
+                        let ra1 = ((2 * br + 1) * stride + off0) * l2;
+                        let rb0 = ((2 * br) * stride + off1) * l2;
+                        let rb1 = ((2 * br + 1) * stride + off1) * l2;
+                        let a0_row = &m0[ra0..ra0 + l2];
+                        let a1_row = &m0[ra1..ra1 + l2];
+                        let b0_row = &m1[rb0..rb0 + l2];
+                        let b1_row = &m1[rb1..rb1 + l2];
+                        let mut s0 = F::zero();
+                        let mut s2 = F::zero();
+                        for c in 0..l2 {
+                            let ec = eq_c_init[c];
+                            let a0 = a0_row[c];
+                            let b0 = b0_row[c];
+                            s0 = s0.add(&ec.mul(&a0).mul(&b0));
+                            s2 = s2.add(&ec.mul(&a0.add(&a1_row[c])).mul(&b0.add(&b1_row[c])));
+                        }
+                        let eb = eq_b_rest[br];
+                        (eb.mul(&s0), eb.mul(&s2))
+                    };
+                    #[cfg(feature = "parallel")]
+                    let (t0_active, t_inf_active) = if active_next * l2 >= 2048 {
+                        (0..active_next)
+                            .into_par_iter()
+                            .map(eval_br)
+                            .reduce(
+                                || (F::zero(), F::zero()),
+                                |a, b| (a.0.add(&b.0), a.1.add(&b.1)),
+                            )
+                    } else {
+                        (0..active_next).map(eval_br).fold(
+                            (F::zero(), F::zero()),
                             |a, b| (a.0.add(&b.0), a.1.add(&b.1)),
                         )
-                } else {
-                    (0..next_rows).map(eval_br).fold(
+                    };
+                    #[cfg(not(feature = "parallel"))]
+                    let (t0_active, t_inf_active) = (0..active_next).map(eval_br).fold(
                         (F::zero(), F::zero()),
                         |a, b| (a.0.add(&b.0), a.1.add(&b.1)),
-                    )
+                    );
+                    (t0_active.add(&tail_t0), t_inf_active)
                 };
-                #[cfg(not(feature = "parallel"))]
-                let (t0_acc, t_inf_acc) = (0..next_rows).map(eval_br).fold(
-                    (F::zero(), F::zero()),
-                    |a, b| (a.0.add(&b.0), a.1.add(&b.1)),
-                );
                 let rj = emit_gruen_round(
                     fs,
                     alpha,
@@ -1022,23 +1079,37 @@ impl WebGpuGkrProver {
                     &mut rounds,
                     &mut r_b_new,
                 );
-                let (np0, np1) = if in_place {
-                    (
-                        fold_b_rows_strided(next_layer, cur_rows, l2, rj, 2, 0),
-                        fold_b_rows_strided(next_layer, cur_rows, l2, rj, 2, 1),
-                    )
-                } else {
-                    (
-                        fold_b_rows_lsb(&p0, cur_rows, l2, rj),
-                        fold_b_rows_lsb(&p1, cur_rows, l2, rj),
-                    )
-                };
-                p0 = np0;
-                p1 = np1;
-                in_place = false;
+                if active_next > 0 {
+                    let active_even = ((active_cur + 1) & !1).min(cur_rows);
+                    let next_active_even = ((active_next + 1) & !1).min(next_rows);
+                    let (mut np0, mut np1) = if in_place {
+                        (
+                            fold_b_rows_strided(next_layer, active_even, l2, rj, 2, 0),
+                            fold_b_rows_strided(next_layer, active_even, l2, rj, 2, 1),
+                        )
+                    } else {
+                        (
+                            fold_b_rows_lsb(&p0, active_even, l2, rj),
+                            fold_b_rows_lsb(&p1, active_even, l2, rj),
+                        )
+                    };
+                    if next_active_even > active_next {
+                        np0.resize(next_active_even * l2, F::one());
+                        np1.resize(next_active_even * l2, F::one());
+                    }
+                    p0 = np0;
+                    p1 = np1;
+                    in_place = false;
+                }
                 cur_rows = next_rows;
+                active_cur = active_next;
                 let _ = &eq_b;
                 eq_b = eq_b_rest;
+            }
+
+            if active_cur == 0 {
+                p0 = vec![F::one(); l2];
+                p1 = vec![F::one(); l2];
             }
 
             // Fold `c` variables (0..r2) with Gruen eq-factorization.
@@ -1230,10 +1301,16 @@ impl WebGpuGkrProver {
         eq_b_rest: &[F],
         y_buf: &wgpu::Buffer,
         l2: usize,
-        b_rest_rows: usize,
+        active_b_rest: usize,
     ) -> Result<(F, F), GkrGpuError> {
-        let eq_b_buf = self.upload_gf128_slice(eq_b_rest, "gkr_eq_b_rest")?;
-        let out_bytes = (b_rest_rows.max(1) as u64) * 32;
+        let tail_t0 = eq_b_rest[active_b_rest..]
+            .iter()
+            .fold(F::zero(), |a, b| a.add(b));
+        if active_b_rest == 0 {
+            return Ok((tail_t0, F::zero()));
+        }
+        let eq_b_buf = self.upload_gf128_slice(&eq_b_rest[..active_b_rest], "gkr_eq_b_rest")?;
+        let out_bytes = (active_b_rest as u64) * 32;
         self.check_buffer_size(out_bytes)?;
         let out_buf = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_r0_pairs"),
@@ -1242,10 +1319,10 @@ impl WebGpuGkrProver {
             mapped_at_creation: false,
         });
 
-        let (grid_x, grid_y) = dispatch_2d(b_rest_rows);
+        let (grid_x, grid_y) = dispatch_2d(active_b_rest);
         let params = BucketParams {
             l2: l2 as u32,
-            b_rest_rows: b_rest_rows as u32,
+            b_rest_rows: active_b_rest as u32,
             grid_x,
             mode: 0,
         };
@@ -1303,8 +1380,10 @@ impl WebGpuGkrProver {
             pass.dispatch_workgroups(grid_x, grid_y, 1);
         }
 
-        self.reduce_pairs_and_readback(encoder, out_buf, b_rest_rows)
-            .await
+        let (t0_gpu, t_inf_gpu) = self
+            .reduce_pairs_and_readback(encoder, out_buf, active_b_rest)
+            .await?;
+        Ok((t0_gpu.add(&tail_t0), t_inf_gpu))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1316,13 +1395,19 @@ impl WebGpuGkrProver {
         t_p0: &[T],
         t_p1: &[T],
         l2: usize,
-        b_rest_rows: usize,
+        active_b_rest: usize,
         mode: u32,
     ) -> Result<(F, F), GkrGpuError> {
-        let eq_b_buf = self.upload_gf128_slice(eq_b_rest, "gkr_eq_b_rest")?;
-        let t_p0_buf = self.upload_nested_gf128(t_p0, "gkr_t_p0")?;
-        let t_p1_buf = self.upload_nested_gf128(t_p1, "gkr_t_p1")?;
-        let out_bytes = (b_rest_rows.max(1) as u64) * 32;
+        let tail_t0 = eq_b_rest[active_b_rest..]
+            .iter()
+            .fold(F::zero(), |a, b| a.add(b));
+        if active_b_rest == 0 {
+            return Ok((tail_t0, F::zero()));
+        }
+        let eq_b_buf = self.upload_gf128_slice(&eq_b_rest[..active_b_rest], "gkr_eq_b_rest")?;
+        let t_p0_buf = self.upload_nested_gf128(&t_p0[..2 * active_b_rest], "gkr_t_p0")?;
+        let t_p1_buf = self.upload_nested_gf128(&t_p1[..2 * active_b_rest], "gkr_t_p1")?;
+        let out_bytes = (active_b_rest as u64) * 32;
         self.check_buffer_size(out_bytes)?;
         let out_buf = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_256_pairs"),
@@ -1331,10 +1416,10 @@ impl WebGpuGkrProver {
             mapped_at_creation: false,
         });
 
-        let (grid_x, grid_y) = dispatch_2d(b_rest_rows);
+        let (grid_x, grid_y) = dispatch_2d(active_b_rest);
         let params = BucketParams {
             l2: l2 as u32,
-            b_rest_rows: b_rest_rows as u32,
+            b_rest_rows: active_b_rest as u32,
             grid_x,
             mode,
         };
@@ -1396,8 +1481,10 @@ impl WebGpuGkrProver {
             pass.dispatch_workgroups(grid_x, grid_y, 1);
         }
 
-        self.reduce_pairs_and_readback(encoder, out_buf, b_rest_rows)
-            .await
+        let (t0_gpu, t_inf_gpu) = self
+            .reduce_pairs_and_readback(encoder, out_buf, active_b_rest)
+            .await?;
+        Ok((t0_gpu.add(&tail_t0), t_inf_gpu))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1409,11 +1496,17 @@ impl WebGpuGkrProver {
         t_p0_buf: &wgpu::Buffer,
         t_p1_buf: &wgpu::Buffer,
         l2: usize,
-        b_rest_rows: usize,
+        active_b_rest: usize,
         mode: u32,
     ) -> Result<(F, F), GkrGpuError> {
-        let eq_b_buf = self.upload_gf128_slice(eq_b_rest, "gkr_eq_b_rest")?;
-        let out_bytes = (b_rest_rows.max(1) as u64) * 32;
+        let tail_t0 = eq_b_rest[active_b_rest..]
+            .iter()
+            .fold(F::zero(), |a, b| a.add(b));
+        if active_b_rest == 0 {
+            return Ok((tail_t0, F::zero()));
+        }
+        let eq_b_buf = self.upload_gf128_slice(&eq_b_rest[..active_b_rest], "gkr_eq_b_rest")?;
+        let out_bytes = (active_b_rest as u64) * 32;
         self.check_buffer_size(out_bytes)?;
         let out_buf = self.handle.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_eq62_pairs"),
@@ -1422,10 +1515,10 @@ impl WebGpuGkrProver {
             mapped_at_creation: false,
         });
 
-        let (grid_x, grid_y) = dispatch_2d(b_rest_rows);
+        let (grid_x, grid_y) = dispatch_2d(active_b_rest);
         let params = BucketParams {
             l2: l2 as u32,
-            b_rest_rows: b_rest_rows as u32,
+            b_rest_rows: active_b_rest as u32,
             grid_x,
             mode,
         };
@@ -1489,8 +1582,10 @@ impl WebGpuGkrProver {
             pass.dispatch_workgroups(grid_x, grid_y, 1);
         }
 
-        self.reduce_pairs_and_readback(encoder, out_buf, b_rest_rows)
-            .await
+        let (t0_gpu, t_inf_gpu) = self
+            .reduce_pairs_and_readback(encoder, out_buf, active_b_rest)
+            .await?;
+        Ok((t0_gpu.add(&tail_t0), t_inf_gpu))
     }
 
     fn encode_materialize_t16(
@@ -1714,6 +1809,7 @@ impl WebGpuGkrProver {
         start_b: usize,
         k: usize,
         rem_rows: usize,
+        init_active: usize,
         l2: usize,
         mode: u32,
         r_mat: F,
@@ -1722,22 +1818,29 @@ impl WebGpuGkrProver {
         eq_prefix: &mut F,
         rounds: &mut Vec<[u128; 2]>,
         r_b_new: &mut Vec<F>,
-    ) -> Result<(Vec<F>, Vec<F>, usize, usize), GkrGpuError> {
+    ) -> Result<(Vec<F>, Vec<F>, usize, usize, usize), GkrGpuError> {
         let dev = self.handle.device();
         let (p0_a, p1_a, p0_b, p1_b) = ping_pong;
 
         let mut cur_rows = rem_rows;
+        let mut active_cur = init_active;
         let mut b_round = start_b;
         let mut pending_mat = true;
-        let mut pending_fold: Option<(usize, F)> = None;
+        let mut pending_fold: Option<(usize, usize, F)> = None;
+        let mut ones_row: Option<Vec<u32>> = None;
 
-        while b_round < k && cur_rows * l2 >= self.b_round_gpu_cutoff {
+        while b_round < k && cur_rows * l2 >= self.b_round_gpu_cutoff && active_cur > 0 {
             let next_rows = cur_rows / 2;
+            let active_next = active_cur.div_ceil(2);
             let eq_b_rest = eq_table(&cur_r_b[b_round + 1..]);
-            let eq_b_buf = self.upload_gf128_slice(&eq_b_rest, "gkr_eq_b_rest_b")?;
+            let tail_t0 = eq_b_rest[active_next..]
+                .iter()
+                .fold(F::zero(), |a, b| a.add(b));
+            let eq_b_buf =
+                self.upload_gf128_slice(&eq_b_rest[..active_next], "gkr_eq_b_rest_b")?;
             let out_buf = dev.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("gkr_eval_b_pairs"),
-                size: (next_rows.max(1) as u64) * 32,
+                size: (active_next.max(1) as u64) * 32,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
@@ -1746,6 +1849,7 @@ impl WebGpuGkrProver {
             });
             let mut keep_alive = Vec::new();
             if pending_mat {
+                let mat_rows = ((active_cur + 1) & !1).min(rem_rows);
                 keep_alive.push(self.encode_materialize_t16(
                     &mut encoder,
                     nib16_buf,
@@ -1754,12 +1858,19 @@ impl WebGpuGkrProver {
                     p0_a,
                     p1_a,
                     l2,
-                    rem_rows,
+                    mat_rows,
                     mode,
                     r_mat,
                 ));
                 pending_mat = false;
-            } else if let Some((fold_rows, fold_r)) = pending_fold.take() {
+            } else if let Some((fold_rows, fold_even, fold_r)) = pending_fold.take() {
+                if fold_even > fold_rows {
+                    let ones = ones_row.get_or_insert_with(|| gf128_ones_row_words(l2));
+                    let byte_off = ((fold_rows * l2) as u64) * 16;
+                    let bytes = bytemuck::cast_slice(ones);
+                    self.handle.queue().write_buffer(p0_b, byte_off, bytes);
+                    self.handle.queue().write_buffer(p1_b, byte_off, bytes);
+                }
                 keep_alive.push(self.encode_fold_b_rows(
                     &mut encoder,
                     p0_a,
@@ -1782,12 +1893,13 @@ impl WebGpuGkrProver {
                 &eq_b_buf,
                 &out_buf,
                 l2,
-                next_rows,
+                active_next,
                 1,
             ));
-            let (t0_acc, t_inf_acc) = self
-                .reduce_pairs_and_readback(encoder, out_buf, next_rows)
+            let (t0_gpu, t_inf_acc) = self
+                .reduce_pairs_and_readback(encoder, out_buf, active_next)
                 .await?;
+            let t0_acc = t0_gpu.add(&tail_t0);
             drop(keep_alive);
             let rj = emit_gruen_round(
                 fs,
@@ -1799,17 +1911,20 @@ impl WebGpuGkrProver {
                 rounds,
                 r_b_new,
             );
-            pending_fold = Some((next_rows, rj));
+            let next_even = ((active_next + 1) & !1).min(next_rows);
+            pending_fold = Some((active_next, next_even, rj));
             cur_rows = next_rows;
+            active_cur = active_next;
             b_round += 1;
         }
 
         // Flush any pending materialize/fold into `(p0_a, p1_a)` and read back once.
+        let active_even = ((active_cur + 1) & !1).min(cur_rows);
         let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("gkr_b_readback_enc"),
         });
         let mut keep_alive = Vec::new();
-        if pending_mat {
+        let read_rows = if pending_mat {
             keep_alive.push(self.encode_materialize_t16(
                 &mut encoder,
                 nib16_buf,
@@ -1818,11 +1933,12 @@ impl WebGpuGkrProver {
                 p0_a,
                 p1_a,
                 l2,
-                rem_rows,
+                active_even,
                 mode,
                 r_mat,
             ));
-        } else if let Some((fold_rows, fold_r)) = pending_fold.take() {
+            active_even
+        } else if let Some((fold_rows, _fold_even, fold_r)) = pending_fold.take() {
             keep_alive.push(self.encode_fold_b_rows(
                 &mut encoder,
                 p0_a,
@@ -1836,12 +1952,19 @@ impl WebGpuGkrProver {
             ));
             std::mem::swap(p0_a, p0_b);
             std::mem::swap(p1_a, p1_b);
-        }
-        let (p0, p1) = self
-            .read_gf128_pair_from_gpu_async(encoder, p0_a, p1_a, cur_rows * l2)
+            fold_rows
+        } else {
+            active_cur
+        };
+        let (mut p0, mut p1) = self
+            .read_gf128_pair_from_gpu_async(encoder, p0_a, p1_a, read_rows * l2)
             .await?;
         drop(keep_alive);
-        Ok((p0, p1, b_round, cur_rows))
+        if active_even > read_rows {
+            p0.resize(active_even * l2, F::one());
+            p1.resize(active_even * l2, F::one());
+        }
+        Ok((p0, p1, b_round, cur_rows, active_cur))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1852,53 +1975,67 @@ impl WebGpuGkrProver {
         cur_r_b: &[F],
         k: usize,
         init_rows: usize,
+        init_active: usize,
         l2: usize,
         fs: &mut FiatShamir,
         cur_claim: &mut F,
         eq_prefix: &mut F,
         rounds: &mut Vec<[u128; 2]>,
         r_b_new: &mut Vec<F>,
-    ) -> Result<(Vec<F>, Vec<F>, usize, usize), GkrGpuError> {
+    ) -> Result<(Vec<F>, Vec<F>, usize, usize, usize), GkrGpuError> {
         let dev = self.handle.device();
-        let bytes_a = ((init_rows / 2).saturating_mul(l2).max(1) as u64) * 16;
-        let bytes_b = ((init_rows / 4).saturating_mul(l2).max(1) as u64) * 16;
+        let active_after_1 = init_active.div_ceil(2);
+        let even_a = ((active_after_1 + 1) & !1).min(init_rows / 2);
+        let even_b = ((active_after_1.div_ceil(2) + 1) & !1).min(init_rows / 4);
+        let bytes_a = (even_a.saturating_mul(l2).max(1) as u64) * 16;
+        let bytes_b = (even_b.saturating_mul(l2).max(1) as u64) * 16;
+        let buf_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
         let mut p0_a = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_il_p0_a"),
             size: bytes_a,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: buf_usage,
             mapped_at_creation: false,
         });
         let mut p1_a = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_il_p1_a"),
             size: bytes_a,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: buf_usage,
             mapped_at_creation: false,
         });
         let mut p0_b = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_il_p0_b"),
             size: bytes_b,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: buf_usage,
             mapped_at_creation: false,
         });
         let mut p1_b = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_il_p1_b"),
             size: bytes_b,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: buf_usage,
             mapped_at_creation: false,
         });
 
         let mut cur_rows = init_rows;
+        let mut active_cur = init_active;
         let mut b_round = 0usize;
         let mut in_interleaved = true;
-        let mut pending_fold: Option<(usize, F, bool)> = None;
+        let mut pending_fold: Option<(usize, usize, F, bool)> = None;
+        let mut ones_row: Option<Vec<u32>> = None;
 
-        while b_round < k && cur_rows * l2 >= self.b_round_gpu_cutoff {
+        while b_round < k && cur_rows * l2 >= self.b_round_gpu_cutoff && active_cur > 0 {
             let next_rows = cur_rows / 2;
+            let active_next = active_cur.div_ceil(2);
             let eq_b_rest = eq_table(&cur_r_b[b_round + 1..]);
-            let eq_b_buf = self.upload_gf128_slice(&eq_b_rest, "gkr_eq_b_rest_il")?;
+            let tail_t0 = eq_b_rest[active_next..]
+                .iter()
+                .fold(F::zero(), |a, b| a.add(b));
+            let eq_b_buf =
+                self.upload_gf128_slice(&eq_b_rest[..active_next], "gkr_eq_b_rest_il")?;
             let out_buf = dev.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("gkr_eval_b_il_pairs"),
-                size: (next_rows.max(1) as u64) * 32,
+                size: (active_next.max(1) as u64) * 32,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
@@ -1906,8 +2043,15 @@ impl WebGpuGkrProver {
                 label: Some("gkr_b_il_enc"),
             });
             let mut keep_alive = Vec::new();
-            if let Some((fold_rows, fold_r, from_il)) = pending_fold.take() {
+            if let Some((fold_rows, fold_even, fold_r, from_il)) = pending_fold.take() {
                 if from_il {
+                    if fold_even > fold_rows {
+                        let ones = ones_row.get_or_insert_with(|| gf128_ones_row_words(l2));
+                        let byte_off = ((fold_rows * l2) as u64) * 16;
+                        let bytes = bytemuck::cast_slice(ones);
+                        self.handle.queue().write_buffer(&p0_a, byte_off, bytes);
+                        self.handle.queue().write_buffer(&p1_a, byte_off, bytes);
+                    }
                     keep_alive.push(self.encode_fold_b_rows(
                         &mut encoder,
                         next_layer_buf,
@@ -1921,6 +2065,13 @@ impl WebGpuGkrProver {
                     ));
                     in_interleaved = false;
                 } else {
+                    if fold_even > fold_rows {
+                        let ones = ones_row.get_or_insert_with(|| gf128_ones_row_words(l2));
+                        let byte_off = ((fold_rows * l2) as u64) * 16;
+                        let bytes = bytemuck::cast_slice(ones);
+                        self.handle.queue().write_buffer(&p0_b, byte_off, bytes);
+                        self.handle.queue().write_buffer(&p1_b, byte_off, bytes);
+                    }
                     keep_alive.push(self.encode_fold_b_rows(
                         &mut encoder,
                         &p0_a,
@@ -1945,7 +2096,7 @@ impl WebGpuGkrProver {
                     &eq_b_buf,
                     &out_buf,
                     l2,
-                    next_rows,
+                    active_next,
                     2,
                 ));
             } else {
@@ -1957,13 +2108,14 @@ impl WebGpuGkrProver {
                     &eq_b_buf,
                     &out_buf,
                     l2,
-                    next_rows,
+                    active_next,
                     1,
                 ));
             }
-            let (t0_acc, t_inf_acc) = self
-                .reduce_pairs_and_readback(encoder, out_buf, next_rows)
+            let (t0_gpu, t_inf_acc) = self
+                .reduce_pairs_and_readback(encoder, out_buf, active_next)
                 .await?;
+            let t0_acc = t0_gpu.add(&tail_t0);
             drop(keep_alive);
             let rj = emit_gruen_round(
                 fs,
@@ -1975,16 +2127,20 @@ impl WebGpuGkrProver {
                 rounds,
                 r_b_new,
             );
-            pending_fold = Some((next_rows, rj, in_interleaved));
+            let next_even = ((active_next + 1) & !1).min(next_rows);
+            pending_fold = Some((active_next, next_even, rj, in_interleaved));
             cur_rows = next_rows;
+            active_cur = active_next;
             b_round += 1;
         }
 
+        let active_even = ((active_cur + 1) & !1).min(cur_rows);
         let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("gkr_b_il_readback_enc"),
         });
         let mut keep_alive = Vec::new();
-        if let Some((fold_rows, fold_r, from_il)) = pending_fold.take() {
+        let read_rows = if let Some((fold_rows, _fold_even, fold_r, from_il)) = pending_fold.take()
+        {
             if from_il {
                 keep_alive.push(self.encode_fold_b_rows(
                     &mut encoder,
@@ -2012,12 +2168,19 @@ impl WebGpuGkrProver {
                 std::mem::swap(&mut p0_a, &mut p0_b);
                 std::mem::swap(&mut p1_a, &mut p1_b);
             }
-        }
-        let (p0, p1) = self
-            .read_gf128_pair_from_gpu_async(encoder, &p0_a, &p1_a, cur_rows * l2)
+            fold_rows
+        } else {
+            active_cur
+        };
+        let (mut p0, mut p1) = self
+            .read_gf128_pair_from_gpu_async(encoder, &p0_a, &p1_a, read_rows * l2)
             .await?;
         drop(keep_alive);
-        Ok((p0, p1, b_round, cur_rows))
+        if active_even > read_rows {
+            p0.resize(active_even * l2, F::one());
+            p1.resize(active_even * l2, F::one());
+        }
+        Ok((p0, p1, b_round, cur_rows, active_cur))
     }
 
     /// Reduce `count` GPU-resident `[t0, t_inf]` pairs down to 1 single 32-byte pair on GPU,
