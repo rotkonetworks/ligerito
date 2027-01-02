@@ -223,27 +223,61 @@ pub fn bitify_matrix(
     if f.len() != rows_f * l2 {
         return Err(BitzError::InvalidParams("f.len() != rows_f * l2".into()));
     }
+    if rows_f == 0 || l2 == 0 {
+        return Ok(vec![0u8; l1 * l2]);
+    }
+    if bits_per_elem == 0 {
+        if let Some(&v) = f.iter().find(|&&v| v >= 1) {
+            return Err(BitzError::RangeViolation { value: v, bits: 0 });
+        }
+        return Ok(vec![0u8; l1 * l2]);
+    }
     let limit = 1u64 << bits_per_elem;
     let mut bits = vec![0u8; l1 * l2];
     let chunk_size = bits_per_elem * l2;
     let fill_row = |(r, dst): (usize, &mut [u8])| -> Result<(), BitzError> {
         let src = &f[r * l2..(r + 1) * l2];
-        for c in 0..l2 {
-            let v = src[c];
-            if v >= limit {
-                return Err(BitzError::RangeViolation {
-                    value: v,
-                    bits: bits_per_elem,
-                });
+        let mut or_all = 0u64;
+        for &v in src {
+            or_all |= v;
+        }
+        if or_all >= limit {
+            for &v in src {
+                if v >= limit {
+                    return Err(BitzError::RangeViolation {
+                        value: v,
+                        bits: bits_per_elem,
+                    });
+                }
             }
-            for b in 0..bits_per_elem {
-                dst[b * l2 + c] = ((v >> b) & 1) as u8;
+        }
+        const TILE: usize = 256;
+        let mut byte_buf = [0u8; TILE];
+        let num_bytes = (bits_per_elem + 7) / 8;
+        let mut c0 = 0;
+        while c0 < l2 {
+            let len = (l2 - c0).min(TILE);
+            let src_tile = &src[c0..c0 + len];
+            for byte_idx in 0..num_bytes {
+                let shift = byte_idx * 8;
+                for (b_out, &v) in byte_buf[..len].iter_mut().zip(src_tile) {
+                    *b_out = (v >> shift) as u8;
+                }
+                let bits_in_byte = (bits_per_elem - shift).min(8);
+                for k in 0..bits_in_byte {
+                    let plane_start = (shift + k) * l2 + c0;
+                    let dst_slice = &mut dst[plane_start..plane_start + len];
+                    for (out, &byte) in dst_slice.iter_mut().zip(&byte_buf[..len]) {
+                        *out = (byte >> k) & 1;
+                    }
+                }
             }
+            c0 += len;
         }
         Ok(())
     };
     #[cfg(feature = "parallel")]
-    if rows_f >= 16 {
+    if rows_f * l2 >= 4096 {
         bits[..rows_f * chunk_size]
             .par_chunks_mut(chunk_size)
             .enumerate()
@@ -524,15 +558,13 @@ impl BitzPcs {
 
         let mut fs = FiatShamir::new_sha256(0);
         fs.absorb_bytes(b"ligerito-bitz-post-commit-v2", context);
-        let mut shape = Vec::with_capacity(13);
-        shape.extend_from_slice(&[
-            bits_per_elem as u8,
-            r1 as u8,
-            r2 as u8,
-            log_poly as u8,
-            log_inv_rate as u8,
-        ]);
-        shape.extend_from_slice(&(rows_f as u64).to_le_bytes());
+        let mut shape = [0u8; 13];
+        shape[0] = bits_per_elem as u8;
+        shape[1] = r1 as u8;
+        shape[2] = r2 as u8;
+        shape[3] = log_poly as u8;
+        shape[4] = log_inv_rate as u8;
+        shape[5..13].copy_from_slice(&(rows_f as u64).to_le_bytes());
         fs.absorb_bytes(b"bitz-shape", &shape);
 
         let _p_core = prof::start("ligerito prove (commit+sumcheck+open+claims)");
@@ -567,6 +599,7 @@ impl BitzPcs {
                 let mut lin_claims: Vec<LinearClaim<F>> =
                     Vec::with_capacity(claims.len() + extra_claims.len());
                 let mut openings: Vec<BitzClaimOpening> = Vec::with_capacity(claims.len());
+                let mut mu_buf = Vec::with_capacity(if claims.is_empty() { 0 } else { l2 * 16 });
                 let active_rows = rows_f * bits_per_elem;
 
                 for cl in &claims {
@@ -635,7 +668,7 @@ impl BitzPcs {
                     #[cfg(not(feature = "parallel"))]
                     let g_mu: Vec<F> = col_mu.iter().map(|&m| pow_g(m)).collect();
 
-                    let mut mu_buf = Vec::with_capacity(col_mu.len() * 16);
+                    mu_buf.clear();
                     for &m in &col_mu {
                         mu_buf.extend_from_slice(&m.to_le_bytes());
                     }
@@ -820,15 +853,13 @@ impl BitzPcs {
 
         let mut fs = FiatShamir::new_sha256(0);
         fs.absorb_bytes(b"ligerito-bitz-post-commit-v2", context);
-        let mut shape = Vec::with_capacity(13);
-        shape.extend_from_slice(&[
-            proof.bits_per_elem as u8,
-            proof.r1 as u8,
-            proof.r2 as u8,
-            proof.log_poly as u8,
-            proof.log_inv_rate,
-        ]);
-        shape.extend_from_slice(&(proof.rows_f as u64).to_le_bytes());
+        let mut shape = [0u8; 13];
+        shape[0] = proof.bits_per_elem as u8;
+        shape[1] = proof.r1 as u8;
+        shape[2] = proof.r2 as u8;
+        shape[3] = proof.log_poly as u8;
+        shape[4] = proof.log_inv_rate;
+        shape[5..13].copy_from_slice(&(proof.rows_f as u64).to_le_bytes());
         fs.absorb_bytes(b"bitz-shape", &shape);
 
         let ok = verify_grinded_with_post_commit_linear_claims(
@@ -845,10 +876,14 @@ impl BitzPcs {
                     return None;
                 }
                 let mut lin_claims = Vec::with_capacity(claims.len() + extra_claims.len());
+                let mut mu_buf =
+                    Vec::with_capacity(if claims.is_empty() { 0 } else { proof.l2 * 16 });
                 for (cl, op) in claims.iter().zip(&proof.openings) {
                     if cl.v1.len() != proof.rows_f
                         || cl.v2.len() != proof.l2
                         || op.col_mu.len() != proof.l2
+                        || op.gkr.r1 != proof.r1
+                        || op.gkr.r2 != proof.r2
                         || validate_prime_no_overflow(cl.q, l1).is_err()
                     {
                         return None;
@@ -877,15 +912,11 @@ impl BitzPcs {
                     #[cfg(not(feature = "parallel"))]
                     let g_mu: Vec<F> = op.col_mu.iter().map(|&m| pow_g(m)).collect();
 
-                    let mut mu_buf = Vec::with_capacity(op.col_mu.len() * 16);
+                    mu_buf.clear();
                     for &m in &op.col_mu {
                         mu_buf.extend_from_slice(&m.to_le_bytes());
                     }
                     fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
-
-                    if op.gkr.r1 != proof.r1 || op.gkr.r2 != proof.r2 {
-                        return None;
-                    }
                     let red = verify_batched_grand_product(&op.gkr, &y, &g_mu, fs)?;
                     let alpha = challenge(fs);
                     let gamma = challenge(fs);
@@ -1150,6 +1181,57 @@ mod tests {
                 assert_eq!(fast_u1, expected_u1);
                 assert_eq!(fast_y2, expected_y);
             }
+        }
+    }
+
+    #[test]
+    fn bitify_matrix_matches_scalar_reference_and_range_checks() {
+        let mut s = 0x1234_5678_9abc_def0u64;
+        // Cover both sequential (< 4096) and parallel (>= 4096) paths, non-byte-aligned bit widths,
+        // non-tile-aligned l2, and zero-padded trailing rows.
+        for &(rows_f, l2, bits_per_elem) in &[
+            (3usize, 32usize, 1usize),
+            (5, 64, 7),
+            (7, 300, 13),
+            (16, 512, 32),
+            (4, 1024, 63),
+        ] {
+            let l1 = (rows_f * bits_per_elem).next_power_of_two() + 4;
+            let mask = (1u64 << bits_per_elem) - 1;
+            let mut f = Vec::with_capacity(rows_f * l2);
+            for i in 0..rows_f * l2 {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let v = match i {
+                    0 => 0,
+                    1 => 1,
+                    2 => mask,
+                    _ => s & mask,
+                };
+                f.push(v);
+            }
+
+            let got = bitify_matrix(&f, rows_f, l2, bits_per_elem, l1).expect("bitify_matrix");
+            let mut expected = vec![0u8; l1 * l2];
+            for r in 0..rows_f {
+                for c in 0..l2 {
+                    let v = f[r * l2 + c];
+                    for b in 0..bits_per_elem {
+                        expected[(r * bits_per_elem + b) * l2 + c] = ((v >> b) & 1) as u8;
+                    }
+                }
+            }
+            assert_eq!(got, expected, "mismatch for ({rows_f}, {l2}, {bits_per_elem})");
+
+            // Range violation detection.
+            let mut bad = f.clone();
+            bad[rows_f * l2 - 1] = 1u64 << bits_per_elem;
+            assert!(matches!(
+                bitify_matrix(&bad, rows_f, l2, bits_per_elem, l1),
+                Err(BitzError::RangeViolation { value, bits })
+                    if value == (1u64 << bits_per_elem) && bits == bits_per_elem
+            ));
         }
     }
 }

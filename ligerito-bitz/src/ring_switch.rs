@@ -91,6 +91,25 @@ pub fn decompose_bits_128(x: F) -> [u32; 4] {
     [c as u32, (c >> 32) as u32, (c >> 64) as u32, (c >> 96) as u32]
 }
 
+#[inline(always)]
+fn pack_8_bits(b: [u8; 8]) -> u8 {
+    let x = u64::from_le_bytes(b) & 0x0101_0101_0101_0101u64;
+    (x.wrapping_mul(0x0102_0408_1020_4080u64) >> 56) as u8
+}
+
+#[inline(always)]
+fn pack_32_bits(chunk: &[u8]) -> u32 {
+    let c: &[u8; 32] = match chunk.try_into() {
+        Ok(arr) => arr,
+        Err(_) => unreachable!(),
+    };
+    let b0 = pack_8_bits([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+    let b1 = pack_8_bits([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+    let b2 = pack_8_bits([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]);
+    let b3 = pack_8_bits([c[24], c[25], c[26], c[27], c[28], c[29], c[30], c[31]]);
+    u32::from_le_bytes([b0, b1, b2, b3])
+}
+
 /// Pack an `l1 x l2` row-major bit matrix (`bits[i * l2 + j] in {0, 1}`) into `l1 * (l2 / 32)`
 /// `BinaryElem32` elements. `l2` must be a positive multiple of 32.
 /// Pads up to `target_len` (power of two >= `l1 * (l2 / 32)`) with zeros.
@@ -101,27 +120,21 @@ pub fn pack_bits_matrix(bits: &[u8], l1: usize, l2: usize, target_len: usize) ->
     let used = l1 * cols_packed;
     assert!(target_len >= used && target_len.is_power_of_two());
     let mut out = vec![T::zero(); target_len];
-    let pack_row = |i: usize, dst: &mut [T]| {
-        let row = &bits[i * l2..(i + 1) * l2];
-        for k in 0..cols_packed {
-            let mut word = 0u32;
-            for b in 0..32 {
-                word |= ((row[k * 32 + b] & 1) as u32) << b;
-            }
-            dst[k] = T::from(word);
+    let pack_slice = |dst: &mut [T], src: &[u8]| {
+        for (out_elem, chunk) in dst.iter_mut().zip(src.chunks_exact(32)) {
+            *out_elem = T::from(pack_32_bits(chunk));
         }
     };
     #[cfg(feature = "parallel")]
-    if l1 >= 64 {
+    if used >= 4096 {
+        const CHUNK_WORDS: usize = 1024;
         out[..used]
-            .par_chunks_mut(cols_packed)
-            .enumerate()
-            .for_each(|(i, dst)| pack_row(i, dst));
+            .par_chunks_mut(CHUNK_WORDS)
+            .zip(bits.par_chunks(CHUNK_WORDS * 32))
+            .for_each(|(dst, src)| pack_slice(dst, src));
         return out;
     }
-    for (i, dst) in out[..used].chunks_mut(cols_packed).enumerate() {
-        pack_row(i, dst);
-    }
+    pack_slice(&mut out[..used], bits);
     out
 }
 
@@ -334,5 +347,40 @@ mod tests {
             let k = idx % cols_packed;
             assert_eq!(w, expected_row_w[i].mul(&a_pows[k]), "mismatch at ({i}, {k})");
         });
+    }
+
+    #[test]
+    fn pack_bits_matrix_matches_scalar_reference() {
+        let mut s = 0xdead_beef_cafe_babeu64;
+        // Cover both sequential (< 4096 words) and parallel (>= 4096 words) paths,
+        // non-1024-aligned word counts, upper-bit masking, and zero padding.
+        for &(l1, l2, target_len) in &[
+            (1usize, 32usize, 4usize),
+            (17, 64, 64),
+            (513, 256, 8192),
+            (128, 1024, 8192),
+        ] {
+            let mut bits = Vec::with_capacity(l1 * l2);
+            for _ in 0..l1 * l2 {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                // Include non-zero upper bits to verify `& 1` masking parity.
+                bits.push(s as u8);
+            }
+            let got = pack_bits_matrix(&bits, l1, l2, target_len);
+            let cols_packed = l2 / 32;
+            let mut expected = vec![T::zero(); target_len];
+            for i in 0..l1 {
+                for k in 0..cols_packed {
+                    let mut word = 0u32;
+                    for b in 0..32 {
+                        word |= ((bits[i * l2 + k * 32 + b] & 1) as u32) << b;
+                    }
+                    expected[i * cols_packed + k] = T::from(word);
+                }
+            }
+            assert_eq!(got, expected, "mismatch for ({l1}, {l2}, {target_len})");
+        }
     }
 }
