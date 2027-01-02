@@ -37,20 +37,23 @@ fn gf128_mul_x_mod(v: vec4<u32>) -> vec4<u32> {
 
 // Branchless 4-bit nibble LUT multiply by uniform params.r_fold (zero multiplies).
 fn mul_r_lut(d: vec4<u32>) -> vec4<u32> {
-    var acc = ZERO;
     var w0 = d.x;
     var w1 = d.y;
     var w2 = d.z;
     var w3 = d.w;
-    for (var k: u32 = 0u; k < 8u; k += 1u) {
-        acc ^= sh_r_lut[(k << 4u) | (w0 & 15u)];
-        acc ^= sh_r_lut[((k + 8u) << 4u) | (w1 & 15u)];
-        acc ^= sh_r_lut[((k + 16u) << 4u) | (w2 & 15u)];
-        acc ^= sh_r_lut[((k + 24u) << 4u) | (w3 & 15u)];
+    var acc = sh_r_lut[w0 & 15u]
+            ^ sh_r_lut[0x80u | (w1 & 15u)]
+            ^ sh_r_lut[0x100u | (w2 & 15u)]
+            ^ sh_r_lut[0x180u | (w3 & 15u)];
+    for (var k: u32 = 1u; k < 8u; k += 1u) {
         w0 = w0 >> 4u;
         w1 = w1 >> 4u;
         w2 = w2 >> 4u;
         w3 = w3 >> 4u;
+        acc ^= sh_r_lut[(k << 4u) | (w0 & 15u)];
+        acc ^= sh_r_lut[((k + 8u) << 4u) | (w1 & 15u)];
+        acc ^= sh_r_lut[((k + 16u) << 4u) | (w2 & 15u)];
+        acc ^= sh_r_lut[((k + 24u) << 4u) | (w3 & 15u)];
     }
     return acc;
 }
@@ -72,19 +75,20 @@ fn gkr_fold_b_rows(
     }
     workgroupBarrier();
 
-    for (var i: u32 = 0u; i < 4u; i += 1u) {
-        let lut_idx = lid + i * 128u;
-        let k = lut_idx >> 4u;
-        let nib = lut_idx & 15u;
-        let x0 = sh_r_base[k];
-        let x1 = gf128_mul_x_mod(x0);
-        let x2 = gf128_mul_x_mod(x1);
-        let x3 = gf128_mul_x_mod(x2);
-        sh_r_lut[lut_idx] = select(ZERO, x0, (nib & 1u) != 0u)
-                          ^ select(ZERO, x1, (nib & 2u) != 0u)
-                          ^ select(ZERO, x2, (nib & 4u) != 0u)
-                          ^ select(ZERO, x3, (nib & 8u) != 0u);
-    }
+    // Each thread populates 4 consecutive LUT entries sharing the same k (1 base load + 3 mul_x_mod).
+    let base_idx = lid << 2u;
+    let k_lut = lid >> 2u;
+    let base_nib = (lid & 3u) << 2u;
+    let x0 = sh_r_base[k_lut];
+    let x1 = gf128_mul_x_mod(x0);
+    let x2 = gf128_mul_x_mod(x1);
+    let x3 = gf128_mul_x_mod(x2);
+    let hi_part = select(ZERO, x2, (base_nib & 4u) != 0u)
+                ^ select(ZERO, x3, (base_nib & 8u) != 0u);
+    sh_r_lut[base_idx] = hi_part;
+    sh_r_lut[base_idx + 1u] = hi_part ^ x0;
+    sh_r_lut[base_idx + 2u] = hi_part ^ x1;
+    sh_r_lut[base_idx + 3u] = hi_part ^ x0 ^ x1;
     workgroupBarrier();
 
     let linear_wg = wg_id.y * params.grid_x + wg_id.x;
@@ -105,10 +109,12 @@ fn gkr_fold_b_rows(
         let s = params.stride;
         let off1 = s - 1u;
 
-        let ra0 = ((2u * b) * s) * l2 + c;
-        let ra1 = ((2u * b + 1u) * s) * l2 + c;
-        let rb0 = ((2u * b) * s + off1) * l2 + c;
-        let rb1 = ((2u * b + 1u) * s + off1) * l2 + c;
+        let step_l2 = s * l2;
+        let off1_l2 = off1 * l2;
+        let ra0 = (b << 1u) * step_l2 + c;
+        let ra1 = ra0 + step_l2;
+        let rb0 = ra0 + off1_l2;
+        let rb1 = ra1 + off1_l2;
 
         let a0 = p0_in[ra0];
         let a1 = p0_in[ra1];

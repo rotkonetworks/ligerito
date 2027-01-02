@@ -4,7 +4,7 @@
 //! - **Zero secret-indexed lookup tables** (eliminates cache-timing side channels
 //!   that existed in the prior 57 KB `NIBBLE_POW_TABLE`),
 //! - **Zero branches on `x == 0`** (in GF(2^128), `0^(2^128 - 2) = 0` naturally),
-//! - **Branchless SWAR bit-interleaving** for `x -> x^2`, taking 127 squarings + 12 muls
+//! - **Branchless SWAR bit-interleaving** for `x -> x^2`, taking 127 squarings + 10 muls
 //!   with constant memory access pattern across x86_64, aarch64, and `wasm32`.
 //!
 //! ## References
@@ -42,11 +42,10 @@ pub(crate) fn square_gf128(x: u128) -> u128 {
     lo ^ tmp ^ (tmp << 1) ^ (tmp << 2) ^ (tmp << 7)
 }
 
-/// Compute `value^(2^(2^n))` via `2^n` constant-time squarings (zero table lookups).
+/// Compute `value^(2^n)` via `n` constant-time squarings (zero table lookups).
 #[inline(always)]
-fn pow_2_2_n(mut value: u128, n: usize) -> u128 {
-    let squarings = 1usize << n;
-    for _ in 0..squarings {
+fn square_n(mut value: u128, n: usize) -> u128 {
+    for _ in 0..n {
         value = square_gf128(value);
     }
     value
@@ -61,77 +60,110 @@ fn ct_zero_mask(v: u128) -> u128 {
 
 /// Invert a field element in GF(2^128) in constant time.
 ///
-/// Computes `x^(-1) = x^(2^128 - 2)` using branchless Itoh–Tsujii.
+/// Computes `x^(-1) = x^(2^128 - 2)` using an optimal branchless Itoh–Tsujii
+/// addition chain for `127 = 2^7 - 1`:
+/// `1 -> 2 -> 3 -> 6 -> 12 -> 15 -> 30 -> 60 -> 63 -> 126 -> 127`
+/// requiring **127 squarings + 10 multiplications** (down from 12 muls).
 /// Naturally evaluates to `0` when `value == 0` without any early-return branch.
 #[inline]
 pub fn invert_gf128(value: u128) -> u128 {
-    // self_pow_2_pow_k1s holds value^(2^(2^k) - 1) (exponent: 2^k ones in binary).
-    let mut self_pow_2_pow_k1s = value;
-
-    // Square once to get exponent = 2 (binary: 10).
-    let mut res = square_gf128(self_pow_2_pow_k1s);
-
-    // self_pow_2_pow_k1s_to_k0s holds value^((2^(2^k) - 1) * 2^(2^k)).
-    let mut self_pow_2_pow_k1s_to_k0s = res;
-
-    // Build exponent 2^128 - 2 = 111...110 (127 ones followed by a zero):
-    // 1 + 2 + 4 + 8 + 16 + 32 + 64 = 127 squarings + 12 multiplications.
-    for k in 1..7 {
-        self_pow_2_pow_k1s = mul_gf128(self_pow_2_pow_k1s, self_pow_2_pow_k1s_to_k0s);
-        self_pow_2_pow_k1s_to_k0s = pow_2_2_n(self_pow_2_pow_k1s, k);
-        res = mul_gf128(res, self_pow_2_pow_k1s_to_k0s);
-    }
-
-    res
+    let x1 = value;
+    let x2 = mul_gf128(square_gf128(x1), x1); // 2^2 - 1
+    let x3 = mul_gf128(square_gf128(x2), x1); // 2^3 - 1
+    let x6 = mul_gf128(square_n(x3, 3), x3); // 2^6 - 1
+    let x12 = mul_gf128(square_n(x6, 6), x6); // 2^12 - 1
+    let x15 = mul_gf128(square_n(x12, 3), x3); // 2^15 - 1
+    let x30 = mul_gf128(square_n(x15, 15), x15); // 2^30 - 1
+    let x60 = mul_gf128(square_n(x30, 30), x30); // 2^60 - 1
+    let x63 = mul_gf128(square_n(x60, 3), x3); // 2^63 - 1
+    let x126 = mul_gf128(square_n(x63, 63), x63); // 2^126 - 1
+    let x127 = mul_gf128(square_gf128(x126), x1); // 2^127 - 1
+    square_gf128(x127) // 2^128 - 2
 }
 
 /// Batch invert multiple field elements using constant-time Montgomery's trick.
 ///
 /// Given `N` elements, computes `N` inversions using `3(N-1)` multiplications
-/// plus a single constant-time inversion. Zero inputs are masked to `1` during
-/// prefix/suffix products and masked back to `0` at the end, avoiding any
-/// secret-dependent branching on zero positions.
+/// plus a single constant-time inversion and a single `Vec<u128>` allocation
+/// (reusing the output buffer for prefix products). Zero inputs are masked to
+/// `1` during prefix/suffix products and masked back to `0` at the end,
+/// avoiding any secret-dependent branching on zero positions.
 pub fn batch_invert_gf128(values: &[u128]) -> Vec<u128> {
-    if values.is_empty() {
+    let n = values.len();
+    if n == 0 {
         return Vec::new();
     }
+    if n == 1 {
+        return vec![invert_gf128(values[0])];
+    }
 
-    let n = values.len();
-    let mut zero_masks = vec![0u128; n];
-    let mut safe_vals = vec![0u128; n];
-    let mut prefix_products = vec![0u128; n];
-
+    // Store prefix products directly in `result`; backward pass reads
+    // `result[i - 1]` before overwriting `result[i]`.
+    let mut result = Vec::with_capacity(n);
     let mut running = 1u128;
-    for i in 0..n {
-        let zmask = ct_zero_mask(values[i]);
+    for &v in values {
+        let zmask = ct_zero_mask(v);
         // Replace 0 with 1 branchlessly so cumulative product never collapses to 0.
-        let safe = values[i] | (zmask & 1);
-        zero_masks[i] = zmask;
-        safe_vals[i] = safe;
+        let safe = v | (zmask & 1);
         running = mul_gf128(running, safe);
-        prefix_products[i] = running;
+        result.push(running);
     }
 
     // Single constant-time inversion of the cumulative product.
     let mut inv_suffix = invert_gf128(running);
 
-    let mut result = vec![0u128; n];
     for i in (1..n).rev() {
-        let inv_i = mul_gf128(prefix_products[i - 1], inv_suffix);
-        result[i] = inv_i & !zero_masks[i];
-        inv_suffix = mul_gf128(inv_suffix, safe_vals[i]);
+        let v = values[i];
+        let zmask = ct_zero_mask(v);
+        let safe = v | (zmask & 1);
+        let inv_i = mul_gf128(result[i - 1], inv_suffix);
+        result[i] = inv_i & !zmask;
+        inv_suffix = mul_gf128(inv_suffix, safe);
     }
-    result[0] = inv_suffix & !zero_masks[0];
+    let zmask0 = ct_zero_mask(values[0]);
+    result[0] = inv_suffix & !zmask0;
 
     result
 }
 
-/// Batch invert in-place (more memory efficient)
+/// Batch invert in-place (single scratch allocation of length `N - 1`, zero for `N <= 1`).
 ///
 /// Modifies the input slice in-place, replacing each element with its inverse.
 pub fn batch_invert_gf128_in_place(values: &mut [u128]) {
-    let inverted = batch_invert_gf128(values);
-    values.copy_from_slice(&inverted);
+    let n = values.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        values[0] = invert_gf128(values[0]);
+        return;
+    }
+
+    let mut prefix_products = Vec::with_capacity(n - 1);
+    let mut running = 1u128;
+    for &v in &values[..n - 1] {
+        let zmask = ct_zero_mask(v);
+        let safe = v | (zmask & 1);
+        running = mul_gf128(running, safe);
+        prefix_products.push(running);
+    }
+    let last_v = values[n - 1];
+    let last_zmask = ct_zero_mask(last_v);
+    let last_safe = last_v | (last_zmask & 1);
+    running = mul_gf128(running, last_safe);
+
+    let mut inv_suffix = invert_gf128(running);
+
+    for i in (1..n).rev() {
+        let v = values[i];
+        let zmask = ct_zero_mask(v);
+        let safe = v | (zmask & 1);
+        let inv_i = mul_gf128(prefix_products[i - 1], inv_suffix);
+        values[i] = inv_i & !zmask;
+        inv_suffix = mul_gf128(inv_suffix, safe);
+    }
+    let zmask0 = ct_zero_mask(values[0]);
+    values[0] = inv_suffix & !zmask0;
 }
 
 /// Multiply two elements in GF(2^128)

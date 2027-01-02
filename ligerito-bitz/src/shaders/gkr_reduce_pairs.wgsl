@@ -25,27 +25,37 @@ fn gkr_reduce_pairs(
     let lid = local_id.x;
     let idx = linear_wg * 64u + lid;
 
+    let src_base = idx << 1u;
     if (idx < params.count) {
-        sh_t0[lid] = src_pairs[2u * idx];
-        sh_tinf[lid] = src_pairs[2u * idx + 1u];
+        sh_t0[lid] = src_pairs[src_base];
+        sh_tinf[lid] = src_pairs[src_base + 1u];
     } else {
         sh_t0[lid] = vec4<u32>(0u);
         sh_tinf[lid] = vec4<u32>(0u);
     }
     workgroupBarrier();
 
-    var stride: u32 = 32u;
-    while (stride > 1u) {
-        if (lid < stride) {
-            sh_t0[lid] ^= sh_t0[lid + stride];
-            sh_tinf[lid] ^= sh_tinf[lid + stride];
-        }
-        workgroupBarrier();
-        stride = stride >> 1u;
+    if (lid < 32u) {
+        sh_t0[lid] ^= sh_t0[lid + 32u];
+        sh_tinf[lid] ^= sh_tinf[lid + 32u];
     }
+    workgroupBarrier();
+
+    if (lid < 16u) {
+        sh_t0[lid] ^= sh_t0[lid + 16u];
+        sh_tinf[lid] ^= sh_tinf[lid + 16u];
+    }
+    workgroupBarrier();
 
     if (lid == 0u) {
-        dst_pairs[2u * linear_wg] = sh_t0[0] ^ sh_t0[1];
-        dst_pairs[2u * linear_wg + 1u] = sh_tinf[0] ^ sh_tinf[1];
+        var s0 = sh_t0[0];
+        var s1 = sh_tinf[0];
+        for (var i: u32 = 1u; i < 16u; i += 1u) {
+            s0 ^= sh_t0[i];
+            s1 ^= sh_tinf[i];
+        }
+        let dst_base = linear_wg << 1u;
+        dst_pairs[dst_base] = s0;
+        dst_pairs[dst_base + 1u] = s1;
     }
 }

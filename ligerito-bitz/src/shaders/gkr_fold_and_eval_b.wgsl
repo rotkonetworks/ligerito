@@ -50,20 +50,23 @@ fn gf128_mul_x_mod(v: vec4<u32>) -> vec4<u32> {
 
 // Branchless 4-bit nibble LUT multiply by uniform params.r_fold (zero multiplies).
 fn mul_r_lut(d: vec4<u32>) -> vec4<u32> {
-    var acc = ZERO;
     var w0 = d.x;
     var w1 = d.y;
     var w2 = d.z;
     var w3 = d.w;
-    for (var k: u32 = 0u; k < 8u; k += 1u) {
-        acc ^= sh_r_lut[(k << 4u) | (w0 & 15u)];
-        acc ^= sh_r_lut[((k + 8u) << 4u) | (w1 & 15u)];
-        acc ^= sh_r_lut[((k + 16u) << 4u) | (w2 & 15u)];
-        acc ^= sh_r_lut[((k + 24u) << 4u) | (w3 & 15u)];
+    var acc = sh_r_lut[w0 & 15u]
+            ^ sh_r_lut[0x80u | (w1 & 15u)]
+            ^ sh_r_lut[0x100u | (w2 & 15u)]
+            ^ sh_r_lut[0x180u | (w3 & 15u)];
+    for (var k: u32 = 1u; k < 8u; k += 1u) {
         w0 = w0 >> 4u;
         w1 = w1 >> 4u;
         w2 = w2 >> 4u;
         w3 = w3 >> 4u;
+        acc ^= sh_r_lut[(k << 4u) | (w0 & 15u)];
+        acc ^= sh_r_lut[((k + 8u) << 4u) | (w1 & 15u)];
+        acc ^= sh_r_lut[((k + 16u) << 4u) | (w2 & 15u)];
+        acc ^= sh_r_lut[((k + 24u) << 4u) | (w3 & 15u)];
     }
     return acc;
 }
@@ -87,19 +90,20 @@ fn gkr_fold_and_eval_b(
     }
     workgroupBarrier();
 
-    for (var i: u32 = 0u; i < 4u; i += 1u) {
-        let lut_idx = lid + i * 128u;
-        let k = lut_idx >> 4u;
-        let nib = lut_idx & 15u;
-        let x0 = sh_r_base[k];
-        let x1 = gf128_mul_x_mod(x0);
-        let x2 = gf128_mul_x_mod(x1);
-        let x3 = gf128_mul_x_mod(x2);
-        sh_r_lut[lut_idx] = select(ZERO, x0, (nib & 1u) != 0u)
-                          ^ select(ZERO, x1, (nib & 2u) != 0u)
-                          ^ select(ZERO, x2, (nib & 4u) != 0u)
-                          ^ select(ZERO, x3, (nib & 8u) != 0u);
-    }
+    // Each thread populates 4 consecutive LUT entries sharing the same k (1 base load + 3 mul_x_mod).
+    let base_idx = lid << 2u;
+    let k_lut = lid >> 2u;
+    let base_nib = (lid & 3u) << 2u;
+    let x0 = sh_r_base[k_lut];
+    let x1 = gf128_mul_x_mod(x0);
+    let x2 = gf128_mul_x_mod(x1);
+    let x3 = gf128_mul_x_mod(x2);
+    let hi_part = select(ZERO, x2, (base_nib & 4u) != 0u)
+                ^ select(ZERO, x3, (base_nib & 8u) != 0u);
+    sh_r_lut[base_idx] = hi_part;
+    sh_r_lut[base_idx + 1u] = hi_part ^ x0;
+    sh_r_lut[base_idx + 2u] = hi_part ^ x1;
+    sh_r_lut[base_idx + 3u] = hi_part ^ x0 ^ x1;
     workgroupBarrier();
 
     var acc0 = U256(ZERO, ZERO);
@@ -109,22 +113,24 @@ fn gkr_fold_and_eval_b(
         let s = params.stride;
         let off1 = s - 1u;
 
-        let row0 = 2u * br;
-        let row1 = 2u * br + 1u;
+        let row0 = br << 1u;
+        let row1 = row0 + 1u;
         let has_row1 = row1 < params.fold_rows;
         let pad_row1 = !has_row1 && (row1 < params.fold_even);
 
-        let ra00 = ((2u * row0) * s) * l2;
-        let ra01 = ((2u * row0 + 1u) * s) * l2;
-        let rb00 = ((2u * row0) * s + off1) * l2;
-        let rb01 = ((2u * row0 + 1u) * s + off1) * l2;
+        let step_l2 = s * l2;
+        let off1_l2 = off1 * l2;
+        let ra00 = (row0 << 1u) * step_l2;
+        let ra01 = ra00 + step_l2;
+        let rb00 = ra00 + off1_l2;
+        let rb01 = ra01 + off1_l2;
         let out0 = row0 * l2;
 
-        let ra10 = ((2u * row1) * s) * l2;
-        let ra11 = ((2u * row1 + 1u) * s) * l2;
-        let rb10 = ((2u * row1) * s + off1) * l2;
-        let rb11 = ((2u * row1 + 1u) * s + off1) * l2;
-        let out1 = row1 * l2;
+        let ra10 = ra01 + step_l2;
+        let ra11 = ra10 + step_l2;
+        let rb10 = ra10 + off1_l2;
+        let rb11 = ra11 + off1_l2;
+        let out1 = out0 + l2;
 
         var c = lid;
         while (c + 128u < l2) {
@@ -243,21 +249,34 @@ fn gkr_fold_and_eval_b(
     sh_s2[lid] = gf128_reduce_256(acc2);
     workgroupBarrier();
 
-    var step: u32 = 64u;
-    while (step > 1u) {
-        if (lid < step) {
-            sh_s0[lid] ^= sh_s0[lid + step];
-            sh_s2[lid] ^= sh_s2[lid + step];
-        }
-        workgroupBarrier();
-        step = step >> 1u;
+    if (lid < 64u) {
+        sh_s0[lid] ^= sh_s0[lid + 64u];
+        sh_s2[lid] ^= sh_s2[lid + 64u];
     }
+    workgroupBarrier();
+
+    if (lid < 32u) {
+        sh_s0[lid] ^= sh_s0[lid + 32u];
+        sh_s2[lid] ^= sh_s2[lid + 32u];
+    }
+    workgroupBarrier();
+
+    if (lid < 16u) {
+        sh_s0[lid] ^= sh_s0[lid + 16u];
+        sh_s2[lid] ^= sh_s2[lid + 16u];
+    }
+    workgroupBarrier();
 
     if (in_bounds && lid == 0u) {
         let eb = eq_b_rest[br];
-        let s0 = sh_s0[0] ^ sh_s0[1];
-        let s2 = sh_s2[0] ^ sh_s2[1];
-        out_pairs[2u * br] = gf128_mul(eb, s0);
-        out_pairs[2u * br + 1u] = gf128_mul(eb, s2);
+        var s0 = sh_s0[0];
+        var s2 = sh_s2[0];
+        for (var i: u32 = 1u; i < 16u; i += 1u) {
+            s0 ^= sh_s0[i];
+            s2 ^= sh_s2[i];
+        }
+        let dst = br << 1u;
+        out_pairs[dst] = gf128_mul(eb, s0);
+        out_pairs[dst + 1u] = gf128_mul(eb, s2);
     }
 }

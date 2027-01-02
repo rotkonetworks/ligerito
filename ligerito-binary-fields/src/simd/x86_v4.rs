@@ -186,6 +186,25 @@ pub(crate) unsafe fn batch_mul_gf128_avx512_impl(
     let op = out.as_mut_ptr() as *mut u8;
     let poly = _mm512_set_epi64(0, 0x87, 0, 0x87, 0, 0x87, 0, 0x87);
     let mut i = 0usize;
+    while i + 8 <= n {
+        if i + 24 <= n {
+            let pf = (i + 16) * 16;
+            _mm_prefetch::<_MM_HINT_T0>(ap.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(bp.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(ap.add(pf + 64) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(bp.add(pf + 64) as *const i8);
+        }
+        let off = i * 16;
+        let a0 = _mm512_loadu_si512(ap.add(off) as *const _);
+        let b0 = _mm512_loadu_si512(bp.add(off) as *const _);
+        let a1 = _mm512_loadu_si512(ap.add(off + 64) as *const _);
+        let b1 = _mm512_loadu_si512(bp.add(off + 64) as *const _);
+        let r0 = ghash_mul_zmm(a0, b0, poly);
+        let r1 = ghash_mul_zmm(a1, b1, poly);
+        _mm512_storeu_si512(op.add(off) as *mut _, r0);
+        _mm512_storeu_si512(op.add(off + 64) as *mut _, r1);
+        i += 8;
+    }
     while i + 4 <= n {
         let off = i * 16;
         let va = _mm512_loadu_si512(ap.add(off) as *const _);
@@ -220,6 +239,25 @@ pub(crate) unsafe fn axpy_gf128_avx512_impl(
     let lam_xor = _mm512_xor_si512(lam, _mm512_shuffle_epi32(lam, 0x4E));
     let poly = _mm512_set_epi64(0, 0x87, 0, 0x87, 0, 0x87, 0, 0x87);
     let mut i = 0usize;
+    while i + 8 <= n {
+        if i + 24 <= n {
+            let pf = (i + 16) * 16;
+            _mm_prefetch::<_MM_HINT_T0>(sp.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(dp.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(sp.add(pf + 64) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(dp.add(pf + 64) as *const i8);
+        }
+        let off = i * 16;
+        let s0 = _mm512_loadu_si512(sp.add(off) as *const _);
+        let s1 = _mm512_loadu_si512(sp.add(off + 64) as *const _);
+        let p0 = ghash_mul_zmm_karatsuba(s0, lam, lam_xor, poly);
+        let p1 = ghash_mul_zmm_karatsuba(s1, lam, lam_xor, poly);
+        let d0 = _mm512_loadu_si512(dp.add(off) as *const _);
+        let d1 = _mm512_loadu_si512(dp.add(off + 64) as *const _);
+        _mm512_storeu_si512(dp.add(off) as *mut _, _mm512_xor_si512(d0, p0));
+        _mm512_storeu_si512(dp.add(off + 64) as *mut _, _mm512_xor_si512(d1, p1));
+        i += 8;
+    }
     while i + 4 <= n {
         let off = i * 16;
         let vs = _mm512_loadu_si512(sp.add(off) as *const _);
@@ -245,6 +283,16 @@ pub(crate) unsafe fn butterfly_gf128_zero_avx512_impl(
     let up = u.as_ptr() as *const u8;
     let wp = w.as_mut_ptr() as *mut u8;
     let mut i = 0usize;
+    while i + 8 <= n {
+        let off = i * 16;
+        let u0 = _mm512_loadu_si512(up.add(off) as *const _);
+        let w0 = _mm512_loadu_si512(wp.add(off) as *const _);
+        let u1 = _mm512_loadu_si512(up.add(off + 64) as *const _);
+        let w1 = _mm512_loadu_si512(wp.add(off + 64) as *const _);
+        _mm512_storeu_si512(wp.add(off) as *mut _, _mm512_xor_si512(w0, u0));
+        _mm512_storeu_si512(wp.add(off + 64) as *mut _, _mm512_xor_si512(w1, u1));
+        i += 8;
+    }
     while i + 4 <= n {
         let off = i * 16;
         let vu = _mm512_loadu_si512(up.add(off) as *const _);
@@ -284,6 +332,37 @@ pub unsafe fn fft_butterfly_gf128_avx512_impl(
     let poly = _mm512_set_epi64(0, 0x87, 0, 0x87, 0, 0x87, 0, 0x87);
 
     let mut i = 0usize;
+    while i + 16 <= n {
+        if i + 24 <= n {
+            let pf = (i + 16) * 16;
+            _mm_prefetch::<_MM_HINT_T0>(up.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(wp.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(up.add(pf + 64) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(wp.add(pf + 64) as *const i8);
+        }
+        let o0 = i * 16;
+        let w0 = _mm512_loadu_si512(wp.add(o0) as *const _);
+        let w1 = _mm512_loadu_si512(wp.add(o0 + 64) as *const _);
+        let w2 = _mm512_loadu_si512(wp.add(o0 + 128) as *const _);
+        let w3 = _mm512_loadu_si512(wp.add(o0 + 192) as *const _);
+        let p0 = ghash_mul_zmm_karatsuba(w0, lam, lam_xor, poly);
+        let p1 = ghash_mul_zmm_karatsuba(w1, lam, lam_xor, poly);
+        let p2 = ghash_mul_zmm_karatsuba(w2, lam, lam_xor, poly);
+        let p3 = ghash_mul_zmm_karatsuba(w3, lam, lam_xor, poly);
+        let u0 = _mm512_xor_si512(_mm512_loadu_si512(up.add(o0) as *const _), p0);
+        let u1 = _mm512_xor_si512(_mm512_loadu_si512(up.add(o0 + 64) as *const _), p1);
+        let u2 = _mm512_xor_si512(_mm512_loadu_si512(up.add(o0 + 128) as *const _), p2);
+        let u3 = _mm512_xor_si512(_mm512_loadu_si512(up.add(o0 + 192) as *const _), p3);
+        _mm512_storeu_si512(up.add(o0) as *mut _, u0);
+        _mm512_storeu_si512(up.add(o0 + 64) as *mut _, u1);
+        _mm512_storeu_si512(up.add(o0 + 128) as *mut _, u2);
+        _mm512_storeu_si512(up.add(o0 + 192) as *mut _, u3);
+        _mm512_storeu_si512(wp.add(o0) as *mut _, _mm512_xor_si512(w0, u0));
+        _mm512_storeu_si512(wp.add(o0 + 64) as *mut _, _mm512_xor_si512(w1, u1));
+        _mm512_storeu_si512(wp.add(o0 + 128) as *mut _, _mm512_xor_si512(w2, u2));
+        _mm512_storeu_si512(wp.add(o0 + 192) as *mut _, _mm512_xor_si512(w3, u3));
+        i += 16;
+    }
     while i + 8 <= n {
         let o0 = i * 16;
         let o1 = (i + 4) * 16;

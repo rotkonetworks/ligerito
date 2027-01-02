@@ -89,14 +89,15 @@ fn gf128_mul_raw(a: vec4<u32>, b: vec4<u32>) -> U256 {
 // Reduce a 256-bit polynomial product modulo x^128 + x^7 + x^2 + x + 1 (0b10000111).
 // Strictly linear over GF(2) XOR, so multiple unreduced products can be XOR-accumulated
 // and reduced once.
+// Since `s.w` is at most 7 bits (< 128), XORing it into `hi.x` cannot affect bits >= 25,
+// so the upper carry terms `s.xyz` can be computed directly from `hi` without waiting
+// on `fold_hi` (eliminates a redundant scalar shift/xor chain and the `c` temporary).
 fn gf128_reduce_256(p: U256) -> vec4<u32> {
     let hi = p.hi;
-    let fold_hi = (hi.w >> 31u) ^ (hi.w >> 30u) ^ (hi.w >> 25u);
-    let t = vec4<u32>(hi.x ^ fold_hi, hi.y, hi.z, hi.w);
-    let c = vec4<u32>(0u, t.x, t.y, t.z);
+    let s = (hi >> vec4<u32>(31u)) ^ (hi >> vec4<u32>(30u)) ^ (hi >> vec4<u32>(25u));
+    let t = vec4<u32>(hi.x ^ s.w, hi.y, hi.z, hi.w);
     let lo_part = t ^ (t << vec4<u32>(1u)) ^ (t << vec4<u32>(2u)) ^ (t << vec4<u32>(7u));
-    let hi_part = (c >> vec4<u32>(31u)) ^ (c >> vec4<u32>(30u)) ^ (c >> vec4<u32>(25u));
-    return p.lo ^ lo_part ^ hi_part;
+    return p.lo ^ lo_part ^ vec4<u32>(0u, s.x, s.y, s.z);
 }
 
 // GF(2^128) multiplication with FULL reduction (consensus-critical!)
@@ -111,7 +112,7 @@ fn gf128_mul(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
 //
 
 fn gf128_is_zero(a: vec4<u32>) -> bool {
-    return all(a == ZERO);
+    return (a.x | a.y | a.z | a.w) == 0u;
 }
 
 fn gf128_equal(a: vec4<u32>, b: vec4<u32>) -> bool {

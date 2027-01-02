@@ -109,7 +109,7 @@ fn gkr_mat_and_eval_b(
             let r = select(row0, row1, is_row1);
             let is_odd = (slot & 1u) != 0u;
             let is_p1 = (slot & 2u) != 0u;
-            let base = (2u * r + select(0u, 1u, is_odd)) * 16u + k;
+            let base = (((r << 1u) + (slot & 1u)) << 4u) | k;
             let factor = select(params.one_m, params.r_fold, is_odd);
             var raw: vec4<u32>;
             if (is_p1) {
@@ -135,6 +135,7 @@ fn gkr_mat_and_eval_b(
     var acc0 = U256(ZERO, ZERO);
     var acc2 = U256(ZERO, ZERO);
     if (in_bounds) {
+        let mode = params.mode;
         let base_row0 = row0 * l2;
         let base_row1 = row1 * l2;
 
@@ -161,24 +162,26 @@ fn gkr_mat_and_eval_b(
                     let word1 = nib16_packed[pair_base1 + p];
                     let nib1_0 = word1 & 0xFFFFu;
                     let nib1_1 = word1 >> 16u;
-                    let sp1_0 = split_nib16(nib1_0, params.mode);
+                    let out1_0 = base_row1 + c0;
+                    let sp1_0 = split_nib16(nib1_0, mode);
                     a1_0 = sh_a0_1[sp1_0.x] ^ sh_a1_1[sp1_0.z];
                     b1_0 = sh_b0_1[sp1_0.y] ^ sh_b1_1[sp1_0.w];
-                    p0_out[base_row1 + c0] = a1_0;
-                    p1_out[base_row1 + c0] = b1_0;
+                    p0_out[out1_0] = a1_0;
+                    p1_out[out1_0] = b1_0;
 
-                    let sp1_1 = split_nib16(nib1_1, params.mode);
+                    let sp1_1 = split_nib16(nib1_1, mode);
                     a1_1 = sh_a0_1[sp1_1.x] ^ sh_a1_1[sp1_1.z];
                     b1_1 = sh_b0_1[sp1_1.y] ^ sh_b1_1[sp1_1.w];
-                    p0_out[base_row1 + c1] = a1_1;
-                    p1_out[base_row1 + c1] = b1_1;
+                    p0_out[out1_0 + 1u] = a1_1;
+                    p1_out[out1_0 + 1u] = b1_1;
                 }
 
-                let sp0_0 = split_nib16(nib0_0, params.mode);
+                let out0_0 = base_row0 + c0;
+                let sp0_0 = split_nib16(nib0_0, mode);
                 let a0_0 = sh_a0_0[sp0_0.x] ^ sh_a1_0[sp0_0.z];
                 let b0_0 = sh_b0_0[sp0_0.y] ^ sh_b1_0[sp0_0.w];
-                p0_out[base_row0 + c0] = a0_0;
-                p1_out[base_row0 + c0] = b0_0;
+                p0_out[out0_0] = a0_0;
+                p1_out[out0_0] = b0_0;
 
                 let da0 = a0_0 ^ a1_0;
                 let db0 = b0_0 ^ b1_0;
@@ -189,11 +192,11 @@ fn gkr_mat_and_eval_b(
                 acc2.lo ^= q2_0.lo;
                 acc2.hi ^= q2_0.hi;
 
-                let sp0_1 = split_nib16(nib0_1, params.mode);
+                let sp0_1 = split_nib16(nib0_1, mode);
                 let a0_1 = sh_a0_0[sp0_1.x] ^ sh_a1_0[sp0_1.z];
                 let b0_1 = sh_b0_0[sp0_1.y] ^ sh_b1_0[sp0_1.w];
-                p0_out[base_row0 + c1] = a0_1;
-                p1_out[base_row0 + c1] = b0_1;
+                p0_out[out0_0 + 1u] = a0_1;
+                p1_out[out0_0 + 1u] = b0_1;
 
                 let da1 = a0_1 ^ a1_1;
                 let db1 = b0_1 ^ b1_1;
@@ -229,20 +232,20 @@ fn gkr_mat_and_eval_b(
                     let nib1_0 = read_nib16(idx1_0);
                     let nib1_1 = read_nib16(idx1_1);
 
-                    let sp1_0 = split_nib16(nib1_0, params.mode);
+                    let sp1_0 = split_nib16(nib1_0, mode);
                     a1_0 = sh_a0_1[sp1_0.x] ^ sh_a1_1[sp1_0.z];
                     b1_0 = sh_b0_1[sp1_0.y] ^ sh_b1_1[sp1_0.w];
                     p0_out[idx1_0] = a1_0;
                     p1_out[idx1_0] = b1_0;
 
-                    let sp1_1 = split_nib16(nib1_1, params.mode);
+                    let sp1_1 = split_nib16(nib1_1, mode);
                     a1_1 = sh_a0_1[sp1_1.x] ^ sh_a1_1[sp1_1.z];
                     b1_1 = sh_b0_1[sp1_1.y] ^ sh_b1_1[sp1_1.w];
                     p0_out[idx1_1] = a1_1;
                     p1_out[idx1_1] = b1_1;
                 }
 
-                let sp0_0 = split_nib16(nib0_0, params.mode);
+                let sp0_0 = split_nib16(nib0_0, mode);
                 let a0_0 = sh_a0_0[sp0_0.x] ^ sh_a1_0[sp0_0.z];
                 let b0_0 = sh_b0_0[sp0_0.y] ^ sh_b1_0[sp0_0.w];
                 p0_out[idx0_0] = a0_0;
@@ -257,7 +260,7 @@ fn gkr_mat_and_eval_b(
                 acc2.lo ^= q2_0.lo;
                 acc2.hi ^= q2_0.hi;
 
-                let sp0_1 = split_nib16(nib0_1, params.mode);
+                let sp0_1 = split_nib16(nib0_1, mode);
                 let a0_1 = sh_a0_0[sp0_1.x] ^ sh_a1_0[sp0_1.z];
                 let b0_1 = sh_b0_0[sp0_1.y] ^ sh_b1_0[sp0_1.w];
                 p0_out[idx0_1] = a0_1;
@@ -276,7 +279,7 @@ fn gkr_mat_and_eval_b(
             }
             if (c < l2) {
                 let idx0 = base_row0 + c;
-                let sp0 = split_nib16(read_nib16(idx0), params.mode);
+                let sp0 = split_nib16(read_nib16(idx0), mode);
                 let a0 = sh_a0_0[sp0.x] ^ sh_a1_0[sp0.z];
                 let b0 = sh_b0_0[sp0.y] ^ sh_b1_0[sp0.w];
                 p0_out[idx0] = a0;
@@ -286,7 +289,7 @@ fn gkr_mat_and_eval_b(
                 var b1 = ONE;
                 if (has_row1) {
                     let idx1 = base_row1 + c;
-                    let sp1 = split_nib16(read_nib16(idx1), params.mode);
+                    let sp1 = split_nib16(read_nib16(idx1), mode);
                     a1 = sh_a0_1[sp1.x] ^ sh_a1_1[sp1.z];
                     b1 = sh_b0_1[sp1.y] ^ sh_b1_1[sp1.w];
                     p0_out[idx1] = a1;
@@ -310,21 +313,34 @@ fn gkr_mat_and_eval_b(
     sh_s2[lid] = gf128_reduce_256(acc2);
     workgroupBarrier();
 
-    var step: u32 = 64u;
-    while (step > 1u) {
-        if (lid < step) {
-            sh_s0[lid] ^= sh_s0[lid + step];
-            sh_s2[lid] ^= sh_s2[lid + step];
-        }
-        workgroupBarrier();
-        step = step >> 1u;
+    if (lid < 64u) {
+        sh_s0[lid] ^= sh_s0[lid + 64u];
+        sh_s2[lid] ^= sh_s2[lid + 64u];
     }
+    workgroupBarrier();
+
+    if (lid < 32u) {
+        sh_s0[lid] ^= sh_s0[lid + 32u];
+        sh_s2[lid] ^= sh_s2[lid + 32u];
+    }
+    workgroupBarrier();
+
+    if (lid < 16u) {
+        sh_s0[lid] ^= sh_s0[lid + 16u];
+        sh_s2[lid] ^= sh_s2[lid + 16u];
+    }
+    workgroupBarrier();
 
     if (in_bounds && lid == 0u) {
         let eb = eq_b_rest[br];
-        let s0 = sh_s0[0] ^ sh_s0[1];
-        let s2 = sh_s2[0] ^ sh_s2[1];
-        out_pairs[2u * br] = gf128_mul(eb, s0);
-        out_pairs[2u * br + 1u] = gf128_mul(eb, s2);
+        var s0 = sh_s0[0];
+        var s2 = sh_s2[0];
+        for (var i: u32 = 1u; i < 16u; i += 1u) {
+            s0 ^= sh_s0[i];
+            s2 ^= sh_s2[i];
+        }
+        let dst = br << 1u;
+        out_pairs[dst] = gf128_mul(eb, s0);
+        out_pairs[dst + 1u] = gf128_mul(eb, s2);
     }
 }

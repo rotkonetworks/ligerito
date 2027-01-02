@@ -39,10 +39,12 @@ fn gkr_eval_b_round(
         let s = params.stride;
         let off1 = s - 1u;
 
-        let ra0 = ((2u * br) * s) * l2;
-        let ra1 = ((2u * br + 1u) * s) * l2;
-        let rb0 = ((2u * br) * s + off1) * l2;
-        let rb1 = ((2u * br + 1u) * s + off1) * l2;
+        let step_l2 = s * l2;
+        let off1_l2 = off1 * l2;
+        let ra0 = (br << 1u) * step_l2;
+        let ra1 = ra0 + step_l2;
+        let rb0 = ra0 + off1_l2;
+        let rb1 = ra1 + off1_l2;
 
         var c = lid;
         while (c + 128u < l2) {
@@ -100,21 +102,34 @@ fn gkr_eval_b_round(
     sh_s2[lid] = gf128_reduce_256(acc2);
     workgroupBarrier();
 
-    var step: u32 = 64u;
-    while (step > 1u) {
-        if (lid < step) {
-            sh_s0[lid] ^= sh_s0[lid + step];
-            sh_s2[lid] ^= sh_s2[lid + step];
-        }
-        workgroupBarrier();
-        step = step >> 1u;
+    if (lid < 64u) {
+        sh_s0[lid] ^= sh_s0[lid + 64u];
+        sh_s2[lid] ^= sh_s2[lid + 64u];
     }
+    workgroupBarrier();
+
+    if (lid < 32u) {
+        sh_s0[lid] ^= sh_s0[lid + 32u];
+        sh_s2[lid] ^= sh_s2[lid + 32u];
+    }
+    workgroupBarrier();
+
+    if (lid < 16u) {
+        sh_s0[lid] ^= sh_s0[lid + 16u];
+        sh_s2[lid] ^= sh_s2[lid + 16u];
+    }
+    workgroupBarrier();
 
     if (in_bounds && lid == 0u) {
         let eb = eq_b_rest[br];
-        let s0 = sh_s0[0] ^ sh_s0[1];
-        let s2 = sh_s2[0] ^ sh_s2[1];
-        out_pairs[2u * br] = gf128_mul(eb, s0);
-        out_pairs[2u * br + 1u] = gf128_mul(eb, s2);
+        var s0 = sh_s0[0];
+        var s2 = sh_s2[0];
+        for (var i: u32 = 1u; i < 16u; i += 1u) {
+            s0 ^= sh_s0[i];
+            s2 ^= sh_s2[i];
+        }
+        let dst = br << 1u;
+        out_pairs[dst] = gf128_mul(eb, s0);
+        out_pairs[dst + 1u] = gf128_mul(eb, s2);
     }
 }

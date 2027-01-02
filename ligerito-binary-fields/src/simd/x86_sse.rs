@@ -175,16 +175,44 @@ pub(crate) unsafe fn batch_mul_gf128_sse_impl(
 ) {
     assert_eq!(a.len(), b.len());
     assert_eq!(a.len(), out.len());
+    let n = a.len();
     let poly = _mm_set_epi64x(0, 0x87);
     let ap = a.as_ptr() as *const u8;
     let bp = b.as_ptr() as *const u8;
     let op = out.as_mut_ptr() as *mut u8;
-    for i in 0..a.len() {
+    let mut i = 0usize;
+    while i + 4 <= n {
+        if i + 20 <= n {
+            let pf = (i + 16) * 16;
+            _mm_prefetch::<_MM_HINT_T0>(ap.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(bp.add(pf) as *const i8);
+        }
+        let off = i * 16;
+        let a0 = _mm_loadu_si128(ap.add(off) as *const __m128i);
+        let b0 = _mm_loadu_si128(bp.add(off) as *const __m128i);
+        let a1 = _mm_loadu_si128(ap.add(off + 16) as *const __m128i);
+        let b1 = _mm_loadu_si128(bp.add(off + 16) as *const __m128i);
+        let a2 = _mm_loadu_si128(ap.add(off + 32) as *const __m128i);
+        let b2 = _mm_loadu_si128(bp.add(off + 32) as *const __m128i);
+        let a3 = _mm_loadu_si128(ap.add(off + 48) as *const __m128i);
+        let b3 = _mm_loadu_si128(bp.add(off + 48) as *const __m128i);
+        let r0 = ghash_mul_xmm(a0, b0, poly);
+        let r1 = ghash_mul_xmm(a1, b1, poly);
+        let r2 = ghash_mul_xmm(a2, b2, poly);
+        let r3 = ghash_mul_xmm(a3, b3, poly);
+        _mm_storeu_si128(op.add(off) as *mut __m128i, r0);
+        _mm_storeu_si128(op.add(off + 16) as *mut __m128i, r1);
+        _mm_storeu_si128(op.add(off + 32) as *mut __m128i, r2);
+        _mm_storeu_si128(op.add(off + 48) as *mut __m128i, r3);
+        i += 4;
+    }
+    while i < n {
         let off = i * 16;
         let va = _mm_loadu_si128(ap.add(off) as *const __m128i);
         let vb = _mm_loadu_si128(bp.add(off) as *const __m128i);
         let vr = ghash_mul_xmm(va, vb, poly);
         _mm_storeu_si128(op.add(off) as *mut __m128i, vr);
+        i += 1;
     }
 }
 
@@ -200,17 +228,45 @@ pub(crate) unsafe fn axpy_gf128_sse_impl(
     if lv == 0 {
         return;
     }
+    let n = dst.len();
     let dp = dst.as_mut_ptr() as *mut u8;
     let sp = src.as_ptr() as *const u8;
     let lam = _mm_loadu_si128(&lv as *const u128 as *const __m128i);
     let lam_xor = _mm_xor_si128(lam, _mm_shuffle_epi32(lam, 0x4E));
     let poly = _mm_set_epi64x(0, 0x87);
-    for i in 0..dst.len() {
+    let mut i = 0usize;
+    while i + 4 <= n {
+        if i + 20 <= n {
+            let pf = (i + 16) * 16;
+            _mm_prefetch::<_MM_HINT_T0>(sp.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(dp.add(pf) as *const i8);
+        }
+        let off = i * 16;
+        let s0 = _mm_loadu_si128(sp.add(off) as *const __m128i);
+        let s1 = _mm_loadu_si128(sp.add(off + 16) as *const __m128i);
+        let s2 = _mm_loadu_si128(sp.add(off + 32) as *const __m128i);
+        let s3 = _mm_loadu_si128(sp.add(off + 48) as *const __m128i);
+        let p0 = ghash_mul_xmm_karatsuba(s0, lam, lam_xor, poly);
+        let p1 = ghash_mul_xmm_karatsuba(s1, lam, lam_xor, poly);
+        let p2 = ghash_mul_xmm_karatsuba(s2, lam, lam_xor, poly);
+        let p3 = ghash_mul_xmm_karatsuba(s3, lam, lam_xor, poly);
+        let d0 = _mm_loadu_si128(dp.add(off) as *const __m128i);
+        let d1 = _mm_loadu_si128(dp.add(off + 16) as *const __m128i);
+        let d2 = _mm_loadu_si128(dp.add(off + 32) as *const __m128i);
+        let d3 = _mm_loadu_si128(dp.add(off + 48) as *const __m128i);
+        _mm_storeu_si128(dp.add(off) as *mut __m128i, _mm_xor_si128(d0, p0));
+        _mm_storeu_si128(dp.add(off + 16) as *mut __m128i, _mm_xor_si128(d1, p1));
+        _mm_storeu_si128(dp.add(off + 32) as *mut __m128i, _mm_xor_si128(d2, p2));
+        _mm_storeu_si128(dp.add(off + 48) as *mut __m128i, _mm_xor_si128(d3, p3));
+        i += 4;
+    }
+    while i < n {
         let off = i * 16;
         let vs = _mm_loadu_si128(sp.add(off) as *const __m128i);
         let vd = _mm_loadu_si128(dp.add(off) as *const __m128i);
         let p = ghash_mul_xmm_karatsuba(vs, lam, lam_xor, poly);
         _mm_storeu_si128(dp.add(off) as *mut __m128i, _mm_xor_si128(vd, p));
+        i += 1;
     }
 }
 
@@ -218,13 +274,32 @@ pub(crate) unsafe fn axpy_gf128_sse_impl(
 #[target_feature(enable = "pclmulqdq,sse4.1")]
 pub(crate) unsafe fn butterfly_gf128_zero_sse_impl(u: &[BinaryElem128], w: &mut [BinaryElem128]) {
     debug_assert_eq!(u.len(), w.len());
+    let n = u.len();
     let up = u.as_ptr() as *const u8;
     let wp = w.as_mut_ptr() as *mut u8;
-    for i in 0..u.len() {
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let off = i * 16;
+        let u0 = _mm_loadu_si128(up.add(off) as *const __m128i);
+        let w0 = _mm_loadu_si128(wp.add(off) as *const __m128i);
+        let u1 = _mm_loadu_si128(up.add(off + 16) as *const __m128i);
+        let w1 = _mm_loadu_si128(wp.add(off + 16) as *const __m128i);
+        let u2 = _mm_loadu_si128(up.add(off + 32) as *const __m128i);
+        let w2 = _mm_loadu_si128(wp.add(off + 32) as *const __m128i);
+        let u3 = _mm_loadu_si128(up.add(off + 48) as *const __m128i);
+        let w3 = _mm_loadu_si128(wp.add(off + 48) as *const __m128i);
+        _mm_storeu_si128(wp.add(off) as *mut __m128i, _mm_xor_si128(w0, u0));
+        _mm_storeu_si128(wp.add(off + 16) as *mut __m128i, _mm_xor_si128(w1, u1));
+        _mm_storeu_si128(wp.add(off + 32) as *mut __m128i, _mm_xor_si128(w2, u2));
+        _mm_storeu_si128(wp.add(off + 48) as *mut __m128i, _mm_xor_si128(w3, u3));
+        i += 4;
+    }
+    while i < n {
         let off = i * 16;
         let vu = _mm_loadu_si128(up.add(off) as *const __m128i);
         let vw = _mm_loadu_si128(wp.add(off) as *const __m128i);
         _mm_storeu_si128(wp.add(off) as *mut __m128i, _mm_xor_si128(vw, vu));
+        i += 1;
     }
 }
 
@@ -249,6 +324,35 @@ pub unsafe fn fft_butterfly_gf128_sse_impl(
     let poly = _mm_set_epi64x(0, 0x87);
 
     let mut i = 0usize;
+    while i + 4 <= n {
+        if i + 20 <= n {
+            let pf = (i + 16) * 16;
+            _mm_prefetch::<_MM_HINT_T0>(up.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(wp.add(pf) as *const i8);
+        }
+        let o0 = i * 16;
+        let w0 = _mm_loadu_si128(wp.add(o0) as *const __m128i);
+        let w1 = _mm_loadu_si128(wp.add(o0 + 16) as *const __m128i);
+        let w2 = _mm_loadu_si128(wp.add(o0 + 32) as *const __m128i);
+        let w3 = _mm_loadu_si128(wp.add(o0 + 48) as *const __m128i);
+        let p0 = ghash_mul_xmm_karatsuba(w0, lam, lam_xor, poly);
+        let p1 = ghash_mul_xmm_karatsuba(w1, lam, lam_xor, poly);
+        let p2 = ghash_mul_xmm_karatsuba(w2, lam, lam_xor, poly);
+        let p3 = ghash_mul_xmm_karatsuba(w3, lam, lam_xor, poly);
+        let u0 = _mm_xor_si128(_mm_loadu_si128(up.add(o0) as *const __m128i), p0);
+        let u1 = _mm_xor_si128(_mm_loadu_si128(up.add(o0 + 16) as *const __m128i), p1);
+        let u2 = _mm_xor_si128(_mm_loadu_si128(up.add(o0 + 32) as *const __m128i), p2);
+        let u3 = _mm_xor_si128(_mm_loadu_si128(up.add(o0 + 48) as *const __m128i), p3);
+        _mm_storeu_si128(up.add(o0) as *mut __m128i, u0);
+        _mm_storeu_si128(up.add(o0 + 16) as *mut __m128i, u1);
+        _mm_storeu_si128(up.add(o0 + 32) as *mut __m128i, u2);
+        _mm_storeu_si128(up.add(o0 + 48) as *mut __m128i, u3);
+        _mm_storeu_si128(wp.add(o0) as *mut __m128i, _mm_xor_si128(w0, u0));
+        _mm_storeu_si128(wp.add(o0 + 16) as *mut __m128i, _mm_xor_si128(w1, u1));
+        _mm_storeu_si128(wp.add(o0 + 32) as *mut __m128i, _mm_xor_si128(w2, u2));
+        _mm_storeu_si128(wp.add(o0 + 48) as *mut __m128i, _mm_xor_si128(w3, u3));
+        i += 4;
+    }
     while i + 2 <= n {
         let o0 = i * 16;
         let o1 = (i + 1) * 16;

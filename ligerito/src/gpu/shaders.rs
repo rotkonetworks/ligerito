@@ -18,9 +18,18 @@ pub const MERKLE_COMMIT_SHADER: &str = include_str!("shaders/merkle_commit.wgsl"
 /// Merkle sibling gather shader for query openings.
 pub const GATHER_NODES_SHADER: &str = include_str!("shaders/gather_nodes.wgsl");
 
+use std::sync::OnceLock;
+
+/// Cached concatenated shader source (field ops + legacy FFT).
+pub fn fft_shader_source() -> &'static str {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| format!("{}\n\n{}", BINARY_FIELD_SHADER, FFT_SHADER))
+        .as_str()
+}
+
 /// Combined shader (field ops + legacy FFT).
 pub fn get_fft_shader_source() -> String {
-    format!("{}\n\n{}", BINARY_FIELD_SHADER, FFT_SHADER)
+    fft_shader_source().to_owned()
 }
 
 /// Partial evaluation + lift kernel body for GF(2^32) -> GF(2^128).
@@ -35,29 +44,64 @@ pub const PROVER_INDUCE_BASIS_BODY: &str = include_str!("shaders/prover_induce_b
 /// Product sumcheck round reduction and LSB folding kernel body for GF(2^128).
 pub const PROVER_SUMCHECK_BODY: &str = include_str!("shaders/prover_sumcheck.wgsl");
 
+/// Cached concatenated shader source (GF(2^128) field ops + GF32->GF128 partial_eval_lift).
+pub fn prover_lift_gf32_shader_source() -> &'static str {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| format!("{}\n\n{}", BINARY_FIELD_SHADER, PROVER_LIFT_GF32_BODY))
+        .as_str()
+}
+
 /// Combined shader (GF(2^128) field ops + GF32->GF128 partial_eval_lift).
 pub fn get_prover_lift_gf32_shader_source() -> String {
-    format!("{}\n\n{}", BINARY_FIELD_SHADER, PROVER_LIFT_GF32_BODY)
+    prover_lift_gf32_shader_source().to_owned()
+}
+
+/// Cached concatenated shader source (GF(2^128) field ops + GF128->GF128 partial_eval_lift).
+pub fn prover_lift_gf128_shader_source() -> &'static str {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| format!("{}\n\n{}", BINARY_FIELD_SHADER, PROVER_LIFT_GF128_BODY))
+        .as_str()
 }
 
 /// Combined shader (GF(2^128) field ops + GF128->GF128 partial_eval_lift).
 pub fn get_prover_lift_gf128_shader_source() -> String {
-    format!("{}\n\n{}", BINARY_FIELD_SHADER, PROVER_LIFT_GF128_BODY)
+    prover_lift_gf128_shader_source().to_owned()
+}
+
+/// Cached concatenated shader source (GF(2^128) field ops + basis induction and gluing).
+pub fn prover_induce_basis_shader_source() -> &'static str {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| format!("{}\n\n{}", BINARY_FIELD_SHADER, PROVER_INDUCE_BASIS_BODY))
+        .as_str()
 }
 
 /// Combined shader (GF(2^128) field ops + basis induction and gluing).
 pub fn get_prover_induce_basis_shader_source() -> String {
-    format!("{}\n\n{}", BINARY_FIELD_SHADER, PROVER_INDUCE_BASIS_BODY)
+    prover_induce_basis_shader_source().to_owned()
+}
+
+/// Cached concatenated shader source (GF(2^128) field ops + sumcheck reduce & fold).
+pub fn prover_sumcheck_shader_source() -> &'static str {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| format!("{}\n\n{}", BINARY_FIELD_SHADER, PROVER_SUMCHECK_BODY))
+        .as_str()
 }
 
 /// Combined shader (GF(2^128) field ops + sumcheck reduce & fold).
 pub fn get_prover_sumcheck_shader_source() -> String {
-    format!("{}\n\n{}", BINARY_FIELD_SHADER, PROVER_SUMCHECK_BODY)
+    prover_sumcheck_shader_source().to_owned()
+}
+
+/// Cached concatenated shader source (GF(2^128) field ops + non-systematic RS encoder).
+pub fn rs_encode_gf128_shader_source() -> &'static str {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| format!("{}\n\n{}", BINARY_FIELD_SHADER, RS_ENCODE_GF128_BODY))
+        .as_str()
 }
 
 /// Combined shader (GF(2^128) field ops + non-systematic RS encoder).
 pub fn get_rs_encode_gf128_shader_source() -> String {
-    format!("{}\n\n{}", BINARY_FIELD_SHADER, RS_ENCODE_GF128_BODY)
+    rs_encode_gf128_shader_source().to_owned()
 }
 
 /// Legacy FFT butterfly shader (retained for backward compatibility).

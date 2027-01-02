@@ -174,6 +174,33 @@ pub(crate) unsafe fn batch_mul_gf128_avx2_impl(
     let op = out.as_mut_ptr() as *mut u8;
     let poly = _mm256_set_epi64x(0, 0x87, 0, 0x87);
     let mut i = 0usize;
+    while i + 8 <= n {
+        if i + 24 <= n {
+            let pf = (i + 16) * 16;
+            _mm_prefetch::<_MM_HINT_T0>(ap.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(bp.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(ap.add(pf + 64) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(bp.add(pf + 64) as *const i8);
+        }
+        let off = i * 16;
+        let a0 = _mm256_loadu_si256(ap.add(off) as *const __m256i);
+        let b0 = _mm256_loadu_si256(bp.add(off) as *const __m256i);
+        let a1 = _mm256_loadu_si256(ap.add(off + 32) as *const __m256i);
+        let b1 = _mm256_loadu_si256(bp.add(off + 32) as *const __m256i);
+        let a2 = _mm256_loadu_si256(ap.add(off + 64) as *const __m256i);
+        let b2 = _mm256_loadu_si256(bp.add(off + 64) as *const __m256i);
+        let a3 = _mm256_loadu_si256(ap.add(off + 96) as *const __m256i);
+        let b3 = _mm256_loadu_si256(bp.add(off + 96) as *const __m256i);
+        let r0 = ghash_mul_ymm(a0, b0, poly);
+        let r1 = ghash_mul_ymm(a1, b1, poly);
+        let r2 = ghash_mul_ymm(a2, b2, poly);
+        let r3 = ghash_mul_ymm(a3, b3, poly);
+        _mm256_storeu_si256(op.add(off) as *mut __m256i, r0);
+        _mm256_storeu_si256(op.add(off + 32) as *mut __m256i, r1);
+        _mm256_storeu_si256(op.add(off + 64) as *mut __m256i, r2);
+        _mm256_storeu_si256(op.add(off + 96) as *mut __m256i, r3);
+        i += 8;
+    }
     while i + 2 <= n {
         let off = i * 16;
         let va = _mm256_loadu_si256(ap.add(off) as *const __m256i);
@@ -208,6 +235,33 @@ pub(crate) unsafe fn axpy_gf128_avx2_impl(
     let lam_xor = _mm256_xor_si256(lam, _mm256_shuffle_epi32(lam, 0x4E));
     let poly = _mm256_set_epi64x(0, 0x87, 0, 0x87);
     let mut i = 0usize;
+    while i + 8 <= n {
+        if i + 24 <= n {
+            let pf = (i + 16) * 16;
+            _mm_prefetch::<_MM_HINT_T0>(sp.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(dp.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(sp.add(pf + 64) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(dp.add(pf + 64) as *const i8);
+        }
+        let off = i * 16;
+        let s0 = _mm256_loadu_si256(sp.add(off) as *const __m256i);
+        let s1 = _mm256_loadu_si256(sp.add(off + 32) as *const __m256i);
+        let s2 = _mm256_loadu_si256(sp.add(off + 64) as *const __m256i);
+        let s3 = _mm256_loadu_si256(sp.add(off + 96) as *const __m256i);
+        let p0 = ghash_mul_ymm_karatsuba(s0, lam, lam_xor, poly);
+        let p1 = ghash_mul_ymm_karatsuba(s1, lam, lam_xor, poly);
+        let p2 = ghash_mul_ymm_karatsuba(s2, lam, lam_xor, poly);
+        let p3 = ghash_mul_ymm_karatsuba(s3, lam, lam_xor, poly);
+        let d0 = _mm256_loadu_si256(dp.add(off) as *const __m256i);
+        let d1 = _mm256_loadu_si256(dp.add(off + 32) as *const __m256i);
+        let d2 = _mm256_loadu_si256(dp.add(off + 64) as *const __m256i);
+        let d3 = _mm256_loadu_si256(dp.add(off + 96) as *const __m256i);
+        _mm256_storeu_si256(dp.add(off) as *mut __m256i, _mm256_xor_si256(d0, p0));
+        _mm256_storeu_si256(dp.add(off + 32) as *mut __m256i, _mm256_xor_si256(d1, p1));
+        _mm256_storeu_si256(dp.add(off + 64) as *mut __m256i, _mm256_xor_si256(d2, p2));
+        _mm256_storeu_si256(dp.add(off + 96) as *mut __m256i, _mm256_xor_si256(d3, p3));
+        i += 8;
+    }
     while i + 2 <= n {
         let off = i * 16;
         let vs = _mm256_loadu_si256(sp.add(off) as *const __m256i);
@@ -233,6 +287,22 @@ pub(crate) unsafe fn butterfly_gf128_zero_avx2_impl(
     let up = u.as_ptr() as *const u8;
     let wp = w.as_mut_ptr() as *mut u8;
     let mut i = 0usize;
+    while i + 8 <= n {
+        let off = i * 16;
+        let u0 = _mm256_loadu_si256(up.add(off) as *const __m256i);
+        let w0 = _mm256_loadu_si256(wp.add(off) as *const __m256i);
+        let u1 = _mm256_loadu_si256(up.add(off + 32) as *const __m256i);
+        let w1 = _mm256_loadu_si256(wp.add(off + 32) as *const __m256i);
+        let u2 = _mm256_loadu_si256(up.add(off + 64) as *const __m256i);
+        let w2 = _mm256_loadu_si256(wp.add(off + 64) as *const __m256i);
+        let u3 = _mm256_loadu_si256(up.add(off + 96) as *const __m256i);
+        let w3 = _mm256_loadu_si256(wp.add(off + 96) as *const __m256i);
+        _mm256_storeu_si256(wp.add(off) as *mut __m256i, _mm256_xor_si256(w0, u0));
+        _mm256_storeu_si256(wp.add(off + 32) as *mut __m256i, _mm256_xor_si256(w1, u1));
+        _mm256_storeu_si256(wp.add(off + 64) as *mut __m256i, _mm256_xor_si256(w2, u2));
+        _mm256_storeu_si256(wp.add(off + 96) as *mut __m256i, _mm256_xor_si256(w3, u3));
+        i += 8;
+    }
     while i + 2 <= n {
         let off = i * 16;
         let vu = _mm256_loadu_si256(up.add(off) as *const __m256i);
@@ -272,6 +342,37 @@ pub unsafe fn fft_butterfly_gf128_avx2_impl(
     let poly = _mm256_set_epi64x(0, 0x87, 0, 0x87);
 
     let mut i = 0usize;
+    while i + 8 <= n {
+        if i + 24 <= n {
+            let pf = (i + 16) * 16;
+            _mm_prefetch::<_MM_HINT_T0>(up.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(wp.add(pf) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(up.add(pf + 64) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(wp.add(pf + 64) as *const i8);
+        }
+        let o0 = i * 16;
+        let w0 = _mm256_loadu_si256(wp.add(o0) as *const __m256i);
+        let w1 = _mm256_loadu_si256(wp.add(o0 + 32) as *const __m256i);
+        let w2 = _mm256_loadu_si256(wp.add(o0 + 64) as *const __m256i);
+        let w3 = _mm256_loadu_si256(wp.add(o0 + 96) as *const __m256i);
+        let p0 = ghash_mul_ymm_karatsuba(w0, lam, lam_xor, poly);
+        let p1 = ghash_mul_ymm_karatsuba(w1, lam, lam_xor, poly);
+        let p2 = ghash_mul_ymm_karatsuba(w2, lam, lam_xor, poly);
+        let p3 = ghash_mul_ymm_karatsuba(w3, lam, lam_xor, poly);
+        let u0 = _mm256_xor_si256(_mm256_loadu_si256(up.add(o0) as *const __m256i), p0);
+        let u1 = _mm256_xor_si256(_mm256_loadu_si256(up.add(o0 + 32) as *const __m256i), p1);
+        let u2 = _mm256_xor_si256(_mm256_loadu_si256(up.add(o0 + 64) as *const __m256i), p2);
+        let u3 = _mm256_xor_si256(_mm256_loadu_si256(up.add(o0 + 96) as *const __m256i), p3);
+        _mm256_storeu_si256(up.add(o0) as *mut __m256i, u0);
+        _mm256_storeu_si256(up.add(o0 + 32) as *mut __m256i, u1);
+        _mm256_storeu_si256(up.add(o0 + 64) as *mut __m256i, u2);
+        _mm256_storeu_si256(up.add(o0 + 96) as *mut __m256i, u3);
+        _mm256_storeu_si256(wp.add(o0) as *mut __m256i, _mm256_xor_si256(w0, u0));
+        _mm256_storeu_si256(wp.add(o0 + 32) as *mut __m256i, _mm256_xor_si256(w1, u1));
+        _mm256_storeu_si256(wp.add(o0 + 64) as *mut __m256i, _mm256_xor_si256(w2, u2));
+        _mm256_storeu_si256(wp.add(o0 + 96) as *mut __m256i, _mm256_xor_si256(w3, u3));
+        i += 8;
+    }
     while i + 4 <= n {
         let o0 = i * 16;
         let o1 = (i + 2) * 16;

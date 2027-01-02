@@ -1,7 +1,12 @@
 //! WebGPU device initialization, adapter limit probing, and typed GPU errors.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
-use wgpu::{Adapter, Device, DeviceDescriptor, Features, Instance, Limits, Queue};
+use wgpu::{
+    Adapter, BindGroupLayout, ComputePipeline, Device, DeviceDescriptor, Features, Instance,
+    Limits, Queue, ShaderModule, ShaderModuleDescriptor, ShaderSource,
+};
 
 /// Minimum compute workgroup size along X required by Ligerito's WGSL shaders.
 pub const MIN_WORKGROUP_SIZE_X: u32 = 256;
@@ -274,6 +279,23 @@ impl DeviceLimits {
     }
 }
 
+#[derive(Default)]
+struct PipelineCacheInner {
+    shader_modules: HashMap<&'static str, Arc<ShaderModule>>,
+    bind_group_layouts: HashMap<&'static str, Arc<BindGroupLayout>>,
+    compute_pipelines: HashMap<(&'static str, &'static str), Arc<ComputePipeline>>,
+}
+
+/// Reusable cache of compiled WebGPU shader modules, bind group layouts, and compute pipelines.
+///
+/// Uses `Arc` handles so cached objects avoid extra `Clone` bounds across `wgpu` versions,
+/// and releases the mutex before running builder closures to prevent lock contention and
+/// re-entrant deadlocks during driver compilation.
+#[derive(Default)]
+struct PipelineCache {
+    inner: Mutex<PipelineCacheInner>,
+}
+
 /// GPU device with queue for command submission.
 pub struct GpuDevice {
     pub device: Device,
@@ -281,6 +303,7 @@ pub struct GpuDevice {
     pub adapter: Adapter,
     pub limits: DeviceLimits,
     pub capabilities: GpuCapabilities,
+    pipeline_cache: PipelineCache,
 }
 
 /// GPU capabilities detected at runtime.
@@ -347,7 +370,130 @@ impl GpuDevice {
             adapter,
             limits,
             capabilities,
+            pipeline_cache: PipelineCache::default(),
         })
+    }
+
+    /// Retrieve or compile a cached WebGPU [`ShaderModule`] identified by `key`.
+    ///
+    /// Releases the cache mutex while invoking `build` so driver shader compilation
+    /// never blocks other lookups or deadlocks on re-entrant cache calls.
+    pub fn get_or_create_shader_module<F>(&self, key: &'static str, build: F) -> Arc<ShaderModule>
+    where
+        F: FnOnce(&Device) -> ShaderModule,
+    {
+        {
+            let inner = self
+                .pipeline_cache
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(module) = inner.shader_modules.get(key) {
+                return Arc::clone(module);
+            }
+        }
+        let created = Arc::new(build(&self.device));
+        let mut inner = self
+            .pipeline_cache
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(inner.shader_modules.entry(key).or_insert(created))
+    }
+
+    /// Retrieve or compile a cached WGSL [`ShaderModule`] from source text.
+    pub fn cached_wgsl_shader_module(&self, key: &'static str, source: &str) -> Arc<ShaderModule> {
+        self.get_or_create_shader_module(key, |device| {
+            device.create_shader_module(ShaderModuleDescriptor {
+                label: Some(key),
+                source: ShaderSource::Wgsl(source.into()),
+            })
+        })
+    }
+
+    /// Retrieve or create a cached WebGPU [`BindGroupLayout`] identified by `key`.
+    pub fn get_or_create_bind_group_layout<F>(
+        &self,
+        key: &'static str,
+        build: F,
+    ) -> Arc<BindGroupLayout>
+    where
+        F: FnOnce(&Device) -> BindGroupLayout,
+    {
+        {
+            let inner = self
+                .pipeline_cache
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(layout) = inner.bind_group_layouts.get(key) {
+                return Arc::clone(layout);
+            }
+        }
+        let created = Arc::new(build(&self.device));
+        let mut inner = self
+            .pipeline_cache
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(inner.bind_group_layouts.entry(key).or_insert(created))
+    }
+
+    /// Retrieve or compile a cached WebGPU [`ComputePipeline`] identified by
+    /// `(shader_key, entry_point)`.
+    pub fn get_or_create_compute_pipeline<F>(
+        &self,
+        shader_key: &'static str,
+        entry_point: &'static str,
+        build: F,
+    ) -> Arc<ComputePipeline>
+    where
+        F: FnOnce(&Device) -> ComputePipeline,
+    {
+        let key = (shader_key, entry_point);
+        {
+            let inner = self
+                .pipeline_cache
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(pipeline) = inner.compute_pipelines.get(&key) {
+                return Arc::clone(pipeline);
+            }
+        }
+        let created = Arc::new(build(&self.device));
+        let mut inner = self
+            .pipeline_cache
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(inner.compute_pipelines.entry(key).or_insert(created))
+    }
+
+    /// Return `(shader_modules, bind_group_layouts, compute_pipelines)` currently cached.
+    pub fn pipeline_cache_stats(&self) -> (usize, usize, usize) {
+        let inner = self
+            .pipeline_cache
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            inner.shader_modules.len(),
+            inner.bind_group_layouts.len(),
+            inner.compute_pipelines.len(),
+        )
+    }
+
+    /// Drop all cached shader modules, bind group layouts, and compute pipelines.
+    pub fn clear_pipeline_cache(&self) {
+        let mut inner = self
+            .pipeline_cache
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        inner.compute_pipelines.clear();
+        inner.bind_group_layouts.clear();
+        inner.shader_modules.clear();
     }
 
     /// Check if device can handle a buffer of given size.

@@ -210,30 +210,33 @@ pub fn pack_zk_poly<T: BinaryFieldElement>(
     let mut poly = vec![T::zero(); layout.poly_len()];
     let data_cols = layout.data_cols();
     let n0 = layout.n0;
+    let row_blind_len = layout.blinding_rows * n0;
 
     // 1. Fill row blinding (ALL columns of the FIRST `blinding_rows = q` rows: deg < q basis!)
-    for row in 0..layout.blinding_rows {
-        let base = row * n0;
-        for c in 0..n0 {
-            poly[base + c] = random_field_elem::<T>(&mut prng);
+    for elem in &mut poly[..row_blind_len] {
+        *elem = random_field_elem::<T>(&mut prng);
+    }
+
+    // 2. Copy public data row-by-row into rows `blinding_rows .. blinding_rows + public_rows`, cols `0..data_cols`
+    if data_cols > 0 {
+        for (row_offset, chunk) in public_data.chunks(data_cols).enumerate() {
+            let base = (layout.blinding_rows + row_offset) * n0;
+            poly[base..base + chunk.len()].copy_from_slice(chunk);
+        }
+
+        // 3. Copy private witness row-by-row into rows `blinding_rows + public_rows .. m0`, cols `0..data_cols`
+        let priv_start_row = layout.blinding_rows + layout.public_rows;
+        for (row_offset, chunk) in private_witness.chunks(data_cols).enumerate() {
+            let base = (priv_start_row + row_offset) * n0;
+            poly[base..base + chunk.len()].copy_from_slice(chunk);
         }
     }
 
-    // 2. Copy public data into rows `blinding_rows .. blinding_rows + public_rows`, cols `0..data_cols`
-    for (i, &val) in public_data.iter().enumerate() {
-        poly[layout.public_index(i)] = val;
-    }
-
-    // 3. Copy private witness into rows `blinding_rows + public_rows .. m0`, cols `0..data_cols`
-    for (i, &val) in private_witness.iter().enumerate() {
-        poly[layout.private_index(i)] = val;
-    }
-
     // 4. Fill column blinding (last `blinding_cols` columns of EVERY remaining row)
-    for row in layout.blinding_rows..layout.m0 {
-        let base = row * n0 + data_cols;
-        for c in 0..layout.blinding_cols {
-            poly[base + c] = random_field_elem::<T>(&mut prng);
+    let blind_end = data_cols + layout.blinding_cols;
+    for row in poly[row_blind_len..].chunks_exact_mut(n0) {
+        for elem in &mut row[data_cols..blind_end] {
+            *elem = random_field_elem::<T>(&mut prng);
         }
     }
 

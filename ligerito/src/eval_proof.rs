@@ -350,7 +350,8 @@ where
     T: BinaryFieldElement,
     U: BinaryFieldElement + From<T>,
 {
-    let mut p: Vec<U> = poly.iter().map(|&x| U::from(x)).collect();
+    let mut p: Vec<U> = Vec::with_capacity(poly.len());
+    p.extend(poly.iter().map(|&x| U::from(x)));
     let mut q = compute_batched_eq::<T, U>(claims, alphas, n);
 
     let mut rounds = Vec::with_capacity(n);
@@ -359,16 +360,16 @@ where
     for _round in 0..n {
         let half = p.len() / 2;
 
-        // Compute round coefficients
+        // Compute round coefficients without per-element bounds checks
         let mut s0 = U::zero();
         let mut s1 = U::zero();
         let mut s2 = U::zero();
 
-        for j in 0..half {
-            let p0 = p[2 * j];
-            let p1 = p[2 * j + 1];
-            let q0 = q[2 * j];
-            let q1 = q[2 * j + 1];
+        for (pc, qc) in p.chunks_exact(2).zip(q.chunks_exact(2)) {
+            let p0 = pc[0];
+            let p1 = pc[1];
+            let q0 = qc[0];
+            let q1 = qc[1];
 
             // s0 = Σ P_even · Q_even (x_i = 0)
             s0 = s0.add(&p0.mul(&q0));
@@ -390,19 +391,22 @@ where
         // Get challenge
         let r: U = fs.get_challenge();
 
-        // Fold P and Q
-        let mut p_new = Vec::with_capacity(half);
-        let mut q_new = Vec::with_capacity(half);
+        // Fold P and Q in-place (j <= 2*j for all j >= 0, so writes never alias unread pairs)
         for j in 0..half {
+            let idx = 2 * j;
+            let p0 = p[idx];
+            let p1 = p[idx + 1];
+            let q0 = q[idx];
+            let q1 = q[idx + 1];
             // p_new[j] = p[2j] + r·(p[2j+1] + p[2j])
-            p_new.push(p[2 * j].add(&r.mul(&p[2 * j + 1].add(&p[2 * j]))));
-            q_new.push(q[2 * j].add(&r.mul(&q[2 * j + 1].add(&q[2 * j]))));
+            p[j] = p0.add(&r.mul(&p1.add(&p0)));
+            q[j] = q0.add(&r.mul(&q1.add(&q0)));
         }
+        p.truncate(half);
+        q.truncate(half);
 
         rounds.push(round);
         challenges.push(r);
-        p = p_new;
-        q = q_new;
     }
 
     debug_assert_eq!(p.len(), 1);

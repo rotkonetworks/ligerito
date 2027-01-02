@@ -61,21 +61,34 @@ fn gkr_build_layer_start(
         return;
     }
 
-    if (lid < 16u) {
-        let y_base = b * 8u;
-        var v_lo = ONE;
-        if ((lid & 1u) != 0u) { v_lo = gf128_mul(v_lo, y_or_prev[y_base + 0u]); }
-        if ((lid & 2u) != 0u) { v_lo = gf128_mul(v_lo, y_or_prev[y_base + 1u]); }
-        if ((lid & 4u) != 0u) { v_lo = gf128_mul(v_lo, y_or_prev[y_base + 2u]); }
-        if ((lid & 8u) != 0u) { v_lo = gf128_mul(v_lo, y_or_prev[y_base + 3u]); }
-        sh_lo[lid] = v_lo;
-
-        var v_hi = ONE;
-        if ((lid & 1u) != 0u) { v_hi = gf128_mul(v_hi, y_or_prev[y_base + 4u]); }
-        if ((lid & 2u) != 0u) { v_hi = gf128_mul(v_hi, y_or_prev[y_base + 5u]); }
-        if ((lid & 4u) != 0u) { v_hi = gf128_mul(v_hi, y_or_prev[y_base + 6u]); }
-        if ((lid & 8u) != 0u) { v_hi = gf128_mul(v_hi, y_or_prev[y_base + 7u]); }
-        sh_hi[lid] = v_hi;
+    // Parallelize sh_lo (lid 0..15) and sh_hi (lid 16..31) across 32 threads (1 wave)
+    // and skip trivial multiplication by ONE on the first set bit.
+    if (lid < 32u) {
+        let k = lid & 15u;
+        let y_off = b * 8u + select(0u, 4u, lid >= 16u);
+        var v = ONE;
+        var has_v = false;
+        if ((k & 1u) != 0u) {
+            v = y_or_prev[y_off + 0u];
+            has_v = true;
+        }
+        if ((k & 2u) != 0u) {
+            let y1 = y_or_prev[y_off + 1u];
+            if (has_v) { v = gf128_mul(v, y1); } else { v = y1; has_v = true; }
+        }
+        if ((k & 4u) != 0u) {
+            let y2 = y_or_prev[y_off + 2u];
+            if (has_v) { v = gf128_mul(v, y2); } else { v = y2; has_v = true; }
+        }
+        if ((k & 8u) != 0u) {
+            let y3 = y_or_prev[y_off + 3u];
+            if (has_v) { v = gf128_mul(v, y3); } else { v = y3; }
+        }
+        if (lid < 16u) {
+            sh_lo[k] = v;
+        } else {
+            sh_hi[k] = v;
+        }
     }
     workgroupBarrier();
 
@@ -84,10 +97,26 @@ fn gkr_build_layer_start(
     let nib_base = nib_g * l2;
 
     if (l2 >= 256u) {
-        let idx0 = lid;
-        let idx1 = lid + 128u;
-        sh_oct[idx0] = gf128_mul(sh_lo[idx0 & 0xFu], sh_hi[idx0 >> 4u]);
-        sh_oct[idx1] = gf128_mul(sh_lo[idx1 & 0xFu], sh_hi[idx1 >> 4u]);
+        // Hoist lo_val since lid and lid + 128 share the same low nibble (lid & 0xFu).
+        let lo_idx = lid & 0xFu;
+        let lo_val = sh_lo[lo_idx];
+        let hi0 = lid >> 4u;
+        let hi1 = (lid + 128u) >> 4u;
+        var v0 = sh_hi[hi0];
+        if (lo_idx != 0u) {
+            if (hi0 == 0u) {
+                v0 = lo_val;
+            } else {
+                v0 = gf128_mul(lo_val, v0);
+            }
+        }
+        sh_oct[lid] = v0;
+        let v1 = sh_hi[hi1];
+        if (lo_idx == 0u) {
+            sh_oct[lid + 128u] = v1;
+        } else {
+            sh_oct[lid + 128u] = gf128_mul(lo_val, v1);
+        }
         workgroupBarrier();
 
         if ((l2 & 1u) == 0u) {

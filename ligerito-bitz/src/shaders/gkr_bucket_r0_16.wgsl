@@ -1,10 +1,12 @@
 // BitZ GKR Layer `r1 - 1`, Round 0: 16-bucket workgroup shared-memory histogram.
 // Concatenated after `ligerito/src/gpu/shaders/binary_field.wgsl`.
 //
-// Workgroup shared memory: 2 * (16 * 4 * 4) (dual atomic u32 histograms) + 16 * 16 (vec4<u32>) = 768 bytes.
-// Zero GF(2^128) multiplications in the O(l2) histogram loop; 16-thread parallel contraction.
-// Dual wave-separated histograms halve shared-memory atomic contention; paired u32 reads halve
-// global nib16_packed transactions; unreduced U256 accumulation reduces s0 with a single reduction.
+// Workgroup shared memory: 2 * (16 * 4 * 4) (dual atomic u32 SOA histograms) + (16 + 4) * 16 (vec4<u32>) = 832 bytes.
+// Zero GF(2^128) multiplications in the O(l2) histogram loop; 16-thread parallel s2 contraction
+// overlapped with 4-thread parallel s0 partial contraction.
+// Dual wave-separated SOA histograms (`bucket + word * 16u`) halve atomic contention and eliminate
+// 2-way bank conflicts across all 16 buckets; paired u32 reads halve global nib16_packed
+// transactions with zero-word fast skip; fused zero-bucket recovery eliminates the merge barrier.
 // Uses exact GF(2^128) zero-bucket elimination: H[0] = 1 ^ XOR_{b=1..15} H[b].
 
 struct BucketR0Params {
@@ -24,6 +26,7 @@ struct BucketR0Params {
 var<workgroup> sh_h2_a: array<atomic<u32>, 64>;
 var<workgroup> sh_h2_b: array<atomic<u32>, 64>;
 var<workgroup> sh_s2: array<vec4<u32>, 16>;
+var<workgroup> sh_s0: array<vec4<u32>, 4>;
 
 fn read_nib16(idx: u32) -> u32 {
     let word = nib16_packed[idx >> 1u];
@@ -31,19 +34,26 @@ fn read_nib16(idx: u32) -> u32 {
 }
 
 fn accum_h2_a(n4: u32, ec: vec4<u32>) {
-    let base = n4 * 4u;
-    atomicXor(&sh_h2_a[base], ec.x);
-    atomicXor(&sh_h2_a[base + 1u], ec.y);
-    atomicXor(&sh_h2_a[base + 2u], ec.z);
-    atomicXor(&sh_h2_a[base + 3u], ec.w);
+    atomicXor(&sh_h2_a[n4], ec.x);
+    atomicXor(&sh_h2_a[n4 + 16u], ec.y);
+    atomicXor(&sh_h2_a[n4 + 32u], ec.z);
+    atomicXor(&sh_h2_a[n4 + 48u], ec.w);
 }
 
 fn accum_h2_b(n4: u32, ec: vec4<u32>) {
-    let base = n4 * 4u;
-    atomicXor(&sh_h2_b[base], ec.x);
-    atomicXor(&sh_h2_b[base + 1u], ec.y);
-    atomicXor(&sh_h2_b[base + 2u], ec.z);
-    atomicXor(&sh_h2_b[base + 3u], ec.w);
+    atomicXor(&sh_h2_b[n4], ec.x);
+    atomicXor(&sh_h2_b[n4 + 16u], ec.y);
+    atomicXor(&sh_h2_b[n4 + 32u], ec.z);
+    atomicXor(&sh_h2_b[n4 + 48u], ec.w);
+}
+
+fn load_h_merged(b: u32) -> vec4<u32> {
+    return vec4<u32>(
+        atomicLoad(&sh_h2_a[b]) ^ atomicLoad(&sh_h2_b[b]),
+        atomicLoad(&sh_h2_a[b + 16u]) ^ atomicLoad(&sh_h2_b[b + 16u]),
+        atomicLoad(&sh_h2_a[b + 32u]) ^ atomicLoad(&sh_h2_b[b + 32u]),
+        atomicLoad(&sh_h2_a[b + 48u]) ^ atomicLoad(&sh_h2_b[b + 48u]),
+    );
 }
 
 @compute @workgroup_size(64)
@@ -71,32 +81,37 @@ fn gkr_bucket_r0_16(
         let half_l2 = l2 >> 1u;
         let pair_base = row_base >> 1u;
         let nib_shift_hi = 16u + nib_shift;
+        let mask_both = (0xFu << nib_shift) | (0xFu << nib_shift_hi);
         var pair = lid;
         if (lid < 32u) {
             while (pair < half_l2) {
                 let word = nib16_packed[pair_base + pair];
-                let n4_0 = (word >> nib_shift) & 0xFu;
-                let n4_1 = (word >> nib_shift_hi) & 0xFu;
-                let c0 = pair << 1u;
-                if (n4_0 != 0u) {
-                    accum_h2_a(n4_0, eq_c[c0]);
-                }
-                if (n4_1 != 0u) {
-                    accum_h2_a(n4_1, eq_c[c0 | 1u]);
+                if ((word & mask_both) != 0u) {
+                    let n4_0 = (word >> nib_shift) & 0xFu;
+                    let n4_1 = (word >> nib_shift_hi) & 0xFu;
+                    let c0 = pair << 1u;
+                    if (n4_0 != 0u) {
+                        accum_h2_a(n4_0, eq_c[c0]);
+                    }
+                    if (n4_1 != 0u) {
+                        accum_h2_a(n4_1, eq_c[c0 | 1u]);
+                    }
                 }
                 pair += 64u;
             }
         } else {
             while (pair < half_l2) {
                 let word = nib16_packed[pair_base + pair];
-                let n4_0 = (word >> nib_shift) & 0xFu;
-                let n4_1 = (word >> nib_shift_hi) & 0xFu;
-                let c0 = pair << 1u;
-                if (n4_0 != 0u) {
-                    accum_h2_b(n4_0, eq_c[c0]);
-                }
-                if (n4_1 != 0u) {
-                    accum_h2_b(n4_1, eq_c[c0 | 1u]);
+                if ((word & mask_both) != 0u) {
+                    let n4_0 = (word >> nib_shift) & 0xFu;
+                    let n4_1 = (word >> nib_shift_hi) & 0xFu;
+                    let c0 = pair << 1u;
+                    if (n4_0 != 0u) {
+                        accum_h2_b(n4_0, eq_c[c0]);
+                    }
+                    if (n4_1 != 0u) {
+                        accum_h2_b(n4_1, eq_c[c0 | 1u]);
+                    }
                 }
                 pair += 64u;
             }
@@ -123,80 +138,58 @@ fn gkr_bucket_r0_16(
     }
     workgroupBarrier();
 
-    // Merge dual wave histograms into sh_h2_a (1 u32 per thread).
-    atomicStore(&sh_h2_a[lid], atomicLoad(&sh_h2_a[lid]) ^ atomicLoad(&sh_h2_b[lid]));
-    workgroupBarrier();
-
-    // Exact GF(2^128) zero-bucket recovery: H[0] = 1 ^ XOR_{b=1..15} H[b].
+    // Fused merge + exact GF(2^128) zero-bucket recovery: H[0] = 1 ^ XOR_{b=1..15} (H_a[b] ^ H_b[b]).
+    // Writes H[0] into sh_h2_a[lid * 16u]; sh_h2_b[lid * 16u] was never touched (remains 0u).
     if (lid < 4u) {
+        let base = lid * 16u;
         var acc = select(0u, 1u, lid == 0u);
         for (var b: u32 = 1u; b < 16u; b += 1u) {
-            acc ^= atomicLoad(&sh_h2_a[b * 4u + lid]);
+            acc ^= atomicLoad(&sh_h2_a[base + b]) ^ atomicLoad(&sh_h2_b[base + b]);
         }
-        atomicStore(&sh_h2_a[lid], acc);
+        atomicStore(&sh_h2_a[base], acc);
     }
     workgroupBarrier();
 
-    // 16-thread parallel contraction for s2.
+    // 16-thread parallel contraction for s2 (lid 0..15) overlapped with
+    // 4-thread parallel partial contraction for s0 (lid 16..19).
     if (lid < 16u) {
         let y00 = y_vals[4u * br];
         let y10 = y_vals[4u * br + 1u];
         let y01 = y_vals[4u * br + 2u];
         let y11 = y_vals[4u * br + 3u];
-        let b0 = lid & 1u;
-        let b1 = (lid >> 1u) & 1u;
-        let b2 = (lid >> 2u) & 1u;
-        let b3 = (lid >> 3u) & 1u;
-        let da = select(ONE, y00, b0 == 1u) ^ select(ONE, y01, b2 == 1u);
-        let db = select(ONE, y10, b1 == 1u) ^ select(ONE, y11, b3 == 1u);
-        let base = lid * 4u;
-        let hv = vec4<u32>(
-            atomicLoad(&sh_h2_a[base]),
-            atomicLoad(&sh_h2_a[base + 1u]),
-            atomicLoad(&sh_h2_a[base + 2u]),
-            atomicLoad(&sh_h2_a[base + 3u]),
-        );
+        let da = select(ONE, y00, (lid & 1u) == 1u) ^ select(ONE, y01, (lid & 4u) == 4u);
+        let db = select(ONE, y10, (lid & 2u) == 2u) ^ select(ONE, y11, (lid & 8u) == 8u);
+        let hv = load_h_merged(lid);
         sh_s2[lid] = gf128_reduce_256(gf128_mul_raw(gf128_mul(da, db), hv));
+    } else if (lid < 20u) {
+        let k = lid - 16u;
+        let h0 = load_h_merged(k)
+            ^ load_h_merged(k | 4u)
+            ^ load_h_merged(k | 8u)
+            ^ load_h_merged(k | 12u);
+        sh_s0[k] = h0;
     }
     workgroupBarrier();
 
     if (lid == 0u) {
         let y00 = y_vals[4u * br];
         let y10 = y_vals[4u * br + 1u];
-        var acc0 = U256(ZERO, ZERO);
-        for (var k: u32 = 0u; k < 4u; k += 1u) {
-            var h0 = ZERO;
-            for (var hi: u32 = 0u; hi < 4u; hi += 1u) {
-                let base = (k | (hi << 2u)) * 4u;
-                h0 ^= vec4<u32>(
-                    atomicLoad(&sh_h2_a[base]),
-                    atomicLoad(&sh_h2_a[base + 1u]),
-                    atomicLoad(&sh_h2_a[base + 2u]),
-                    atomicLoad(&sh_h2_a[base + 3u]),
-                );
-            }
-            if (k == 0u) {
-                acc0.lo ^= h0;
-            } else {
-                var coeff: vec4<u32>;
-                if (k == 1u) {
-                    coeff = y00;
-                } else if (k == 2u) {
-                    coeff = y10;
-                } else {
-                    coeff = gf128_mul(y00, y10);
-                }
-                let p = gf128_mul_raw(coeff, h0);
-                acc0.lo ^= p.lo;
-                acc0.hi ^= p.hi;
-            }
-        }
+        var acc0 = U256(sh_s0[0u], ZERO);
+        let p1 = gf128_mul_raw(y00, sh_s0[1u]);
+        acc0.lo ^= p1.lo;
+        acc0.hi ^= p1.hi;
+        let p2 = gf128_mul_raw(y10, sh_s0[2u]);
+        acc0.lo ^= p2.lo;
+        acc0.hi ^= p2.hi;
+        let p3 = gf128_mul_raw(gf128_mul(y00, y10), sh_s0[3u]);
+        acc0.lo ^= p3.lo;
+        acc0.hi ^= p3.hi;
         let s0 = gf128_reduce_256(acc0);
 
-        var s2 = ZERO;
-        for (var i: u32 = 0u; i < 16u; i += 1u) {
-            s2 ^= sh_s2[i];
-        }
+        let s2 = (sh_s2[0u] ^ sh_s2[1u] ^ sh_s2[2u] ^ sh_s2[3u])
+            ^ (sh_s2[4u] ^ sh_s2[5u] ^ sh_s2[6u] ^ sh_s2[7u])
+            ^ (sh_s2[8u] ^ sh_s2[9u] ^ sh_s2[10u] ^ sh_s2[11u])
+            ^ (sh_s2[12u] ^ sh_s2[13u] ^ sh_s2[14u] ^ sh_s2[15u]);
 
         let eb = eq_b_rest[br];
         out_pairs[2u * br] = gf128_mul(eb, s0);
