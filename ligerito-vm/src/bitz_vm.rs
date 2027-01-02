@@ -1877,25 +1877,35 @@ fn build_rv32im_r1cs(l2: usize, stmt: &Statement) -> IntegerR1cs {
 
 // ---------------------------------------------------------------- Witness Filling
 
-fn fill_witness(
-    program: &Program,
+const WITNESS_TILE: usize = 64;
+/// Stride of 9 cache lines (`gcd(9, 64) == 1`) avoids L1 set-associativity aliasing across rows.
+const WITNESS_TILE_STRIDE: usize = 72;
+
+#[inline]
+fn fill_witness_tile(
+    tile: &mut [u64],
+    cycles: &[crate::isa::CycleRecord],
+    t0: usize,
     stmt: &Statement,
-    l2: usize,
-) -> Result<(Vec<u64>, u32, Vec<u32>, Vec<u32>, Vec<u32>), VmError> {
-    let trace = execute(program, stmt, &[])?;
-    let mut f = vec![0u64; ROWS_F * l2];
-    let set = |f: &mut [u64], row: usize, c: usize, v: u64| {
-        f[row * l2 + c] = v;
+) {
+    assert_eq!(tile.len(), ROWS_F * WITNESS_TILE_STRIDE);
+    assert!(cycles.len() <= WITNESS_TILE);
+    let mut f = tile;
+    let set = |f: &mut &mut [u64], row: usize, c: usize, v: u64| {
+        (*f)[row * WITNESS_TILE_STRIDE + (c - t0)] = v;
     };
 
-    for t in 0..l2 {
-        let r = &trace.cycles[t];
+    for (dt, r) in cycles.iter().enumerate() {
+        let t = t0 + dt;
         let d = r.instr.decode();
-        let enc = r.instr.encode_u128();
-        let instr_lo = enc as u32;
-        let instr_hi = (enc >> 32) as u32;
         let imm_lo11 = d.imm & 0x7ff;
         let imm_hi21 = d.imm >> 11;
+        let instr_lo = (d.op as u32)
+            | (((d.rd & 0x1f) as u32) << 6)
+            | (((d.rs1 & 0x1f) as u32) << 11)
+            | (((d.rs2 & 0x1f) as u32) << 16)
+            | (imm_lo11 << 21);
+        let instr_hi = imm_hi21;
 
         set(&mut f, CYCLE_IDX, t, t as u64);
         set(&mut f, PC, t, r.pc as u64);
@@ -2087,9 +2097,9 @@ fn fill_witness(
         let s2 = s1 << (sh & 2);
         let s3 = s2 << (sh & 4);
         let s4 = s3 << (sh & 8);
-        let sll_full = (r.rs1_val as u64) * pow2_sh;
-        let srl_q = (r.rs1_val as u64) / pow2_sh;
-        let srl_r = (r.rs1_val as u64) % pow2_sh;
+        let sll_full = (r.rs1_val as u64) << sh;
+        let srl_q = (r.rs1_val as u64) >> sh;
+        let srl_r = (r.rs1_val as u64) & (pow2_sh - 1);
         let sra_fill = if !is_sh_zero && sa == 1 {
             (1u64 << 32) - pow2_inv
         } else {
@@ -2421,6 +2431,74 @@ fn fill_witness(
         set(&mut f, DO_WRITE, t, do_write);
         set(&mut f, RD_NEW_TAKE, t, if do_write == 1 { rd_wv } else { 0 });
         set(&mut f, RD_OLD_KEEP, t, if do_write == 1 { 0 } else { r.rd_old_val as u64 });
+    }
+}
+
+fn fill_witness(
+    program: &Program,
+    stmt: &Statement,
+    l2: usize,
+) -> Result<(Vec<u64>, u32, Vec<u32>, Vec<u32>, Vec<u32>), VmError> {
+    let trace = execute(program, stmt, &[])?;
+    let mut f = vec![0u64; ROWS_F * l2];
+
+    #[cfg(feature = "parallel")]
+    let used_parallel = if l2 >= 512 {
+        const BATCH_TILES: usize = 16;
+        let num_tiles = l2.div_ceil(WITNESS_TILE);
+        let mut tiles: Vec<Vec<u64>> = (0..BATCH_TILES.min(num_tiles))
+            .map(|_| vec![0u64; ROWS_F * WITNESS_TILE_STRIDE])
+            .collect();
+        for batch_start in (0..num_tiles).step_by(BATCH_TILES) {
+            let batch_end = (batch_start + BATCH_TILES).min(num_tiles);
+            let batch_count = batch_end - batch_start;
+            let first_batch = batch_start == 0;
+            tiles[..batch_count]
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(bi, tile)| {
+                    if !first_batch {
+                        tile.fill(0);
+                    }
+                    let t0 = (batch_start + bi) * WITNESS_TILE;
+                    let t1 = (t0 + WITNESS_TILE).min(l2);
+                    fill_witness_tile(tile, &trace.cycles[t0..t1], t0, stmt);
+                });
+            let batch_t0 = batch_start * WITNESS_TILE;
+            f.par_chunks_exact_mut(l2)
+                .enumerate()
+                .for_each(|(row, dst_row)| {
+                    let src_off = row * WITNESS_TILE_STRIDE;
+                    for (bi, tile) in tiles[..batch_count].iter().enumerate() {
+                        let t0 = batch_t0 + bi * WITNESS_TILE;
+                        let len = (l2 - t0).min(WITNESS_TILE);
+                        dst_row[t0..t0 + len]
+                            .copy_from_slice(&tile[src_off..src_off + len]);
+                    }
+                });
+        }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(feature = "parallel"))]
+    let used_parallel = false;
+
+    if !used_parallel {
+        let mut tile = vec![0u64; ROWS_F * WITNESS_TILE_STRIDE];
+        for t0 in (0..l2).step_by(WITNESS_TILE) {
+            let t1 = (t0 + WITNESS_TILE).min(l2);
+            let len = t1 - t0;
+            if t0 > 0 {
+                tile.fill(0);
+            }
+            fill_witness_tile(&mut tile, &trace.cycles[t0..t1], t0, stmt);
+            for row in 0..ROWS_F {
+                let src_off = row * WITNESS_TILE_STRIDE;
+                f[row * l2 + t0..row * l2 + t1]
+                    .copy_from_slice(&tile[src_off..src_off + len]);
+            }
+        }
     }
 
     let final_pc = trace.cycles[l2 - 1].next_pc;
@@ -3454,19 +3532,10 @@ fn prove_gp_steps(
     let m = lay.m;
     let total = 2 * m;
     let n_vars = total.trailing_zeros() as usize;
-
-    let mut prev_p = Vec::with_capacity(total);
-    let mut cur_p = Vec::with_capacity(total);
-    let mut fac = Vec::with_capacity(total);
-    for side in 0..2 {
-        let p_off = if side == 0 { lay.ws_p_off } else { lay.rs_p_off };
-        let f_off = if side == 0 { lay.ws_f_off } else { lay.rs_f_off };
-        for k in 0..m {
-            prev_p.push(if k == 0 { F::one() } else { e[p_off + k - 1] });
-            cur_p.push(e[p_off + k]);
-            fac.push(e[f_off + k]);
-        }
-    }
+    let ws_p = &e[lay.ws_p_off..lay.ws_p_off + m];
+    let rs_p = &e[lay.rs_p_off..lay.rs_p_off + m];
+    let ws_f = &e[lay.ws_f_off..lay.ws_f_off + m];
+    let rs_f = &e[lay.rs_f_off..lay.rs_f_off + m];
 
     let tau: Vec<F> = (0..n_vars).map(|_| chal(fs)).collect();
     let mut eq = eq_table(&tau);
@@ -3476,15 +3545,23 @@ fn prove_gp_steps(
 
     // Round 0 shortcut: since `cur_p[i] == prev_p[i] * fac[i]` at every index,
     //   P_i(0) = P_i(1) = 0, and P_i(2) = P_i(3) = dp * df * fe(6).
-    let half0 = total / 2;
+    // Read directly from `e` (ws/rs slices) to avoid copying `2 * m` elements before round 0.
+    let half0 = m;
+    let half_m = m / 2;
     let eval_pair0 = |acc: &mut [Acc256; 2], i: usize| {
-        let p0 = prev_p[2 * i];
-        let dp = prev_p[2 * i + 1].add(&p0);
+        let (p_slice, f_slice, j) = if i < half_m {
+            (ws_p, ws_f, i)
+        } else {
+            (rs_p, rs_f, i - half_m)
+        };
+        let k = 2 * j;
+        let p0 = if k == 0 { F::one() } else { p_slice[k - 1] };
+        let dp = p_slice[k].add(&p0);
         if dp == F::zero() {
             return;
         }
-        let f0 = fac[2 * i];
-        let df = fac[2 * i + 1].add(&f0);
+        let f0 = f_slice[k];
+        let df = f_slice[k + 1].add(&f0);
         if df == F::zero() {
             return;
         }
@@ -3544,26 +3621,58 @@ fn prove_gp_steps(
     rounds.push(g0_round.map(val));
     r_pts.push(r0);
 
-    let mut prev_p_next = vec![F::zero(); half0];
-    let mut cur_p_next = vec![F::zero(); half0];
-    let mut fac_next = vec![F::zero(); half0];
+    // Fold round 0 straight from `e` into half-length (`m`) working buffers.
+    let mut prev_p = vec![F::zero(); half0];
+    let mut cur_p = vec![F::zero(); half0];
+    let mut fac = vec![F::zero(); half0];
     let mut eq_next = vec![F::zero(); half0];
-    fold_cols4_into(
-        &prev_p,
-        &cur_p,
-        &fac,
-        &eq,
-        &mut prev_p_next,
-        &mut cur_p_next,
-        &mut fac_next,
-        &mut eq_next,
-        half0,
-        r0,
-    );
-    std::mem::swap(&mut prev_p, &mut prev_p_next);
-    std::mem::swap(&mut cur_p, &mut cur_p_next);
-    std::mem::swap(&mut fac, &mut fac_next);
+    let fold_chunk0 = |base: usize,
+                       o_prev: &mut [F],
+                       o_cur: &mut [F],
+                       o_fac: &mut [F],
+                       o_eq: &mut [F]| {
+        for off in 0..o_prev.len() {
+            let i = base + off;
+            let (p_slice, f_slice, j) = if i < half_m {
+                (ws_p, ws_f, i)
+            } else {
+                (rs_p, rs_f, i - half_m)
+            };
+            let k = 2 * j;
+            let p0 = if k == 0 { F::one() } else { p_slice[k - 1] };
+            let c0 = p_slice[k];
+            let c1 = p_slice[k + 1];
+            let f0 = f_slice[k];
+            let f1 = f_slice[k + 1];
+            let e_idx = 2 * i;
+            o_prev[off] = fold_pair_f(p0, c0, r0);
+            o_cur[off] = fold_pair_f(c0, c1, r0);
+            o_fac[off] = fold_pair_f(f0, f1, r0);
+            o_eq[off] = fold_pair_f(eq[e_idx], eq[e_idx + 1], r0);
+        }
+    };
+    #[cfg(feature = "parallel")]
+    if half0 >= 1024 {
+        const CHUNK: usize = 512;
+        prev_p
+            .par_chunks_mut(CHUNK)
+            .zip(cur_p.par_chunks_mut(CHUNK))
+            .zip(fac.par_chunks_mut(CHUNK))
+            .zip(eq_next.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(ci, (((o_prev, o_cur), o_fac), o_eq))| {
+                fold_chunk0(ci * CHUNK, o_prev, o_cur, o_fac, o_eq);
+            });
+    } else {
+        fold_chunk0(0, &mut prev_p, &mut cur_p, &mut fac, &mut eq_next);
+    }
+    #[cfg(not(feature = "parallel"))]
+    fold_chunk0(0, &mut prev_p, &mut cur_p, &mut fac, &mut eq_next);
+
     std::mem::swap(&mut eq, &mut eq_next);
+    let mut prev_p_next = vec![F::zero(); half_m];
+    let mut cur_p_next = vec![F::zero(); half_m];
+    let mut fac_next = vec![F::zero(); half_m];
     let mut cur_len = half0;
 
     for _ in 1..n_vars {
