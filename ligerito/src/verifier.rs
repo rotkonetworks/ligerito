@@ -4,9 +4,9 @@ use core::any::Any;
 
 use crate::{
     eval_proof::{absorb_claims, absorb_linear_claims, EvalClaim, LinearClaim, LinearClaimForm},
-    sumcheck_polys::{eval_round_poly, precompute_alpha_powers},
+    sumcheck_polys::eval_round_poly,
     transcript::{FiatShamir, Transcript, QUERY_GRIND_DOMAIN},
-    utils::{eq_table_lsb, eval_sk_at_vks, hash_row},
+    utils::{eval_sk_at_vks, hash_row},
     FinalizedLigeritoProof, VerifierConfig,
 };
 use binary_fields::{
@@ -464,22 +464,58 @@ fn subspace_evals_into<F: BinaryFieldElement>(x: F, k: usize, sks_vks: &[F], out
     }
 }
 
-/// `s_j(x)` for `j < k`, lifted directly into `U` with a single allocation.
-fn subspace_evals_lifted<F, U>(x: F, k: usize, sks_vks: &[F]) -> Vec<U>
+/// Fill `out` with `eq(rho, c)` for all `c in [0, 2^|rho|)` (lsb order), reusing `out`.
+#[inline]
+fn fill_eq_table_lsb<U: BinaryFieldElement>(rho: &[U], out: &mut Vec<U>) {
+    let n = 1usize << rho.len();
+    out.clear();
+    out.resize(n, U::zero());
+    let one = U::one();
+    out[0] = one;
+    for (j, &r) in rho.iter().enumerate() {
+        let half = 1 << j;
+        let one_r = one.add(&r);
+        for i in 0..half {
+            let base = out[i];
+            out[half + i] = base.mul(&r);
+            out[i] = base.mul(&one_r);
+        }
+    }
+}
+
+/// Fill `out` with `[1, alpha, alpha^2, ..., alpha^(n-1)]`, reusing `out`.
+#[inline]
+fn fill_alpha_powers<U: BinaryFieldElement>(alpha: U, n: usize, out: &mut Vec<U>) {
+    out.clear();
+    if out.capacity() < n {
+        out.reserve(n);
+    }
+    if n > 0 {
+        let mut cur = U::one();
+        out.push(cur);
+        for _ in 1..n {
+            cur = cur.mul(&alpha);
+            out.push(cur);
+        }
+    }
+}
+
+/// Write `s_j(x)` for `j < k`, lifted directly into `U`, into `out` (length `k`).
+#[inline]
+fn subspace_evals_lifted_into<F, U>(x: F, k: usize, sks_vks: &[F], out: &mut [U])
 where
     F: BinaryFieldElement,
     U: BinaryFieldElement + From<F>,
 {
-    let mut s = Vec::with_capacity(k);
+    debug_assert_eq!(out.len(), k);
     if k > 0 {
         let mut p = x;
-        s.push(U::from(p));
+        out[0] = U::from(p);
         for j in 1..k {
             p = p.mul(&p).add(&sks_vks[j - 1].mul(&p));
-            s.push(U::from(p));
+            out[j] = U::from(p);
         }
     }
-    s
 }
 
 /// `⟨y, ⊗_j (1, a_j)⟩` with `a_0` on the lsb of the index.
@@ -550,7 +586,7 @@ fn verify_final_rows<U>(
     yr: &[U],
     opened_rows: &[Vec<U>],
     queries: &[usize],
-    rs: &[U],
+    eq_rs: &Vec<U>,
     log_dim: usize,
     log_rows: usize,
     sks_vks_u: &[U],
@@ -558,8 +594,7 @@ fn verify_final_rows<U>(
 where
     U: BinaryFieldElement + Send + Sync + 'static,
 {
-    let eq_rs = eq_table_lsb(rs);
-    let eq128 = as_gf128_slice(&eq_rs);
+    let eq128 = as_gf128_slice(eq_rs);
 
     #[cfg(feature = "prover")]
     {
@@ -573,7 +608,7 @@ where
             cfg!(feature = "parallel"),
         );
         let row_ok = |(&q, row): (&usize, &Vec<U>)| {
-            dot_row_with_eq(row, &eq_rs, eq128) == encoded_yr[q]
+            dot_row_with_eq(row, eq_rs, eq128) == encoded_yr[q]
         };
         #[cfg(feature = "parallel")]
         if opened_rows.len() >= 16 {
@@ -597,7 +632,7 @@ where
                     || (Vec::with_capacity(log_dim), Vec::with_capacity(scratch_cap)),
                     |(a_buf, fold_buf), (&q, row)| {
                         subspace_evals_into(U::from_bits(q as u64), log_dim, sks_vks_u, a_buf);
-                        if dot_row_with_eq(row, &eq_rs, eq128)
+                        if dot_row_with_eq(row, eq_rs, eq128)
                             == tensor_inner_with_scratch(yr, a_buf, fold_buf)
                         {
                             Ok(())
@@ -612,7 +647,7 @@ where
         let mut fold_buf = Vec::with_capacity(scratch_cap);
         queries.iter().zip(opened_rows).all(|(&q, row)| {
             subspace_evals_into(U::from_bits(q as u64), log_dim, sks_vks_u, &mut a_buf);
-            dot_row_with_eq(row, &eq_rs, eq128)
+            dot_row_with_eq(row, eq_rs, eq128)
                 == tensor_inner_with_scratch(yr, &a_buf, &mut fold_buf)
         })
     }
@@ -622,18 +657,32 @@ where
 /// length-`m` vector: a sum of scaled generator rows `c · ⊗_{j≥off}(1, a_j)`
 /// plus a sparse part from evaluation claims.
 ///
+/// All `a_j` evaluations are stored contiguously in `a_slab` to eliminate
+/// per-query heap allocations and improve cache locality during folding/inner.
+///
 /// Binding the lsb variable of `c · (1, a_off) ⊗ rest` to `r` gives
 /// `c · (1 + r·(a_off + 1)) · rest`, so each fold is O(#terms) and the final
 /// `⟨yr, B⟩` is O(#terms · |yr|), independent of the initial message length.
 struct FactoredBasis<U> {
-    rows: Vec<(U, Vec<U>, usize)>,
+    a_slab: Vec<U>,
+    /// `(coeff, slab_start, slab_end)` — `fold` advances `slab_start`.
+    rows: Vec<(U, usize, usize)>,
     sparse: Vec<(usize, U)>,
 }
 
 impl<U: BinaryFieldElement> FactoredBasis<U> {
+    fn with_capacity(row_cap: usize, a_cap: usize) -> Self {
+        Self {
+            a_slab: Vec::with_capacity(a_cap),
+            rows: Vec::with_capacity(row_cap),
+            sparse: Vec::new(),
+        }
+    }
+
     /// Add `scale · Σ_k α^k · G[q_k]` for a code with message length `2^log_m`
-    /// over field `F`, using precomputed `sks_vks` and `eq_rs = eq_table_lsb(rs)`,
-    /// and return `Σ_k α^k · ⟨row_k, eq(rs)⟩` (the claim it enforces on the next message).
+    /// over field `F`, using precomputed `sks_vks`, `eq_rs = eq_table_lsb(rs)`,
+    /// and reusable `alpha_pows` buffer, and return `Σ_k α^k · ⟨row_k, eq(rs)⟩`
+    /// (the claim it enforces on the next message).
     fn add_queries_with_eq_and_sks<F>(
         &mut self,
         log_m: usize,
@@ -643,53 +692,73 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
         eq_rs: &Vec<U>,
         alpha: U,
         scale: U,
+        alpha_pows: &mut Vec<U>,
     ) -> U
     where
         F: BinaryFieldElement + Sync,
         U: From<F> + Send + Sync + 'static,
     {
-        let alpha_pows = precompute_alpha_powers(alpha, queries.len());
+        let n = queries.len();
+        fill_alpha_powers(alpha, n, alpha_pows);
         let eq128 = as_gf128_slice(eq_rs);
+        let base = self.a_slab.len();
+        self.rows.reserve(n);
 
         #[cfg(feature = "parallel")]
-        if rows.len() >= 16 {
+        if n >= 16 {
             use rayon::prelude::*;
-            let items: Vec<(U, (U, Vec<U>, usize))> = rows
-                .par_iter()
-                .zip(queries.par_iter())
-                .zip(alpha_pows.par_iter())
-                .map(|((row, &q), &ak)| {
-                    let dot = ak.mul(&dot_row_with_eq(row, eq_rs, eq128));
-                    let a = subspace_evals_lifted(F::from_bits(q as u64), log_m, sks_vks);
-                    (dot, (scale.mul(&ak), a, 0))
-                })
-                .collect();
-            let mut sum = U::zero();
-            self.rows.reserve(items.len());
-            for (dot, entry) in items {
-                sum = sum.add(&dot);
-                self.rows.push(entry);
+            let sum = if log_m > 0 {
+                let total_a = n * log_m;
+                self.a_slab.resize(base + total_a, U::zero());
+                rows.par_iter()
+                    .zip(queries.par_iter())
+                    .zip(alpha_pows.par_iter())
+                    .zip(self.a_slab[base..base + total_a].par_chunks_exact_mut(log_m))
+                    .map(|(((row, &q), &ak), a_slot)| {
+                        subspace_evals_lifted_into(F::from_bits(q as u64), log_m, sks_vks, a_slot);
+                        ak.mul(&dot_row_with_eq(row, eq_rs, eq128))
+                    })
+                    .reduce(U::zero, |a, b| a.add(&b))
+            } else {
+                rows.par_iter()
+                    .zip(alpha_pows.par_iter())
+                    .map(|(row, &ak)| ak.mul(&dot_row_with_eq(row, eq_rs, eq128)))
+                    .reduce(U::zero, |a, b| a.add(&b))
+            };
+            for (k, &ak) in alpha_pows.iter().enumerate() {
+                let start = base + k * log_m;
+                self.rows.push((scale.mul(&ak), start, start + log_m));
             }
             return sum;
         }
 
+        self.a_slab.resize(base + n * log_m, U::zero());
         let mut sum = U::zero();
-        self.rows.reserve(rows.len());
-        for ((row, &q), &ak) in rows.iter().zip(queries).zip(&alpha_pows) {
+        let mut off = base;
+        for ((row, &q), &ak) in rows.iter().zip(queries).zip(alpha_pows.iter()) {
             let dot = ak.mul(&dot_row_with_eq(row, eq_rs, eq128));
-            let a = subspace_evals_lifted(F::from_bits(q as u64), log_m, sks_vks);
+            let end = off + log_m;
+            subspace_evals_lifted_into(
+                F::from_bits(q as u64),
+                log_m,
+                sks_vks,
+                &mut self.a_slab[off..end],
+            );
             sum = sum.add(&dot);
-            self.rows.push((scale.mul(&ak), a, 0));
+            self.rows.push((scale.mul(&ak), off, end));
+            off = end;
         }
         sum
     }
 
+    #[inline]
     fn fold(&mut self, r: U) {
         let one = U::one();
         let one_r = one.add(&r);
-        for (c, a, off) in &mut self.rows {
-            *c = c.mul(&one.add(&r.mul(&a[*off].add(&one))));
-            *off += 1;
+        let a_slab = &self.a_slab;
+        for (c, start, _end) in &mut self.rows {
+            *c = c.mul(&one.add(&r.mul(&a_slab[*start].add(&one))));
+            *start += 1;
         }
         // `sparse` is maintained in non-decreasing index order, so after `i >>= 1`
         // equal indices are always adjacent and can be coalesced in O(n).
@@ -709,6 +778,7 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
         self.sparse.truncate(out_len);
     }
 
+    #[inline]
     fn scale(&mut self, beta: U) {
         for (c, _, _) in &mut self.rows {
             *c = c.mul(&beta);
@@ -723,6 +793,7 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
         U: Send + Sync,
     {
         let scratch_cap = y.len() / 2;
+        let a_slab = &self.a_slab;
         #[cfg(feature = "parallel")]
         let rows = if self.rows.len() >= 16 {
             use rayon::prelude::*;
@@ -730,11 +801,15 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
                 .par_iter()
                 .fold(
                     || (U::zero(), Vec::with_capacity(scratch_cap)),
-                    |(acc, mut scratch), (c, a, off)| {
+                    |(acc, mut scratch), (c, start, end)| {
                         let term = if *c == U::zero() {
                             U::zero()
                         } else {
-                            c.mul(&tensor_inner_with_scratch(y, &a[*off..], &mut scratch))
+                            c.mul(&tensor_inner_with_scratch(
+                                y,
+                                &a_slab[*start..*end],
+                                &mut scratch,
+                            ))
                         };
                         (acc.add(&term), scratch)
                     },
@@ -743,22 +818,30 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
                 .reduce(U::zero, |x, z| x.add(&z))
         } else {
             let mut scratch = Vec::with_capacity(scratch_cap);
-            self.rows.iter().fold(U::zero(), |acc, (c, a, off)| {
+            self.rows.iter().fold(U::zero(), |acc, (c, start, end)| {
                 if *c == U::zero() {
                     acc
                 } else {
-                    acc.add(&c.mul(&tensor_inner_with_scratch(y, &a[*off..], &mut scratch)))
+                    acc.add(&c.mul(&tensor_inner_with_scratch(
+                        y,
+                        &a_slab[*start..*end],
+                        &mut scratch,
+                    )))
                 }
             })
         };
         #[cfg(not(feature = "parallel"))]
         let rows = {
             let mut scratch = Vec::with_capacity(scratch_cap);
-            self.rows.iter().fold(U::zero(), |acc, (c, a, off)| {
+            self.rows.iter().fold(U::zero(), |acc, (c, start, end)| {
                 if *c == U::zero() {
                     acc
                 } else {
-                    acc.add(&c.mul(&tensor_inner_with_scratch(y, &a[*off..], &mut scratch)))
+                    acc.add(&c.mul(&tensor_inner_with_scratch(
+                        y,
+                        &a_slab[*start..*end],
+                        &mut scratch,
+                    )))
                 }
             })
         };
@@ -794,7 +877,7 @@ where
 }
 
 /// Queries for one round, optionally verifying a Fiat-Shamir grinding nonce first,
-/// then checking shape and Merkle membership.
+/// then checking shape and Merkle membership. Reuses `hashed_buf` across rounds.
 ///
 /// Returns `None` if the grinding nonce fails, or if the opened rows do not have
 /// the expected count and width or do not open `root` at the transcript-chosen positions.
@@ -807,6 +890,7 @@ fn open_round_grinded<F: BinaryFieldElement + Sync>(
     log_rows: usize,
     row_len: usize,
     grind: Option<(u32, u64)>,
+    hashed_buf: &mut Vec<Hash>,
 ) -> Option<Vec<usize>> {
     if let Some((bits, nonce)) = grind {
         if bits > 0 && !fs.verify_grind(QUERY_GRIND_DOMAIN, bits, nonce) {
@@ -821,16 +905,20 @@ fn open_round_grinded<F: BinaryFieldElement + Sync>(
     {
         return None;
     }
+    hashed_buf.clear();
     #[cfg(feature = "parallel")]
-    let hashed: Vec<Hash> = if opened_rows.len() >= 16 {
+    if opened_rows.len() >= 16 {
         use rayon::prelude::*;
-        opened_rows.par_iter().map(|row| hash_row(row)).collect()
+        opened_rows
+            .par_iter()
+            .map(|row| hash_row(row))
+            .collect_into_vec(hashed_buf);
     } else {
-        opened_rows.iter().map(|row| hash_row(row)).collect()
-    };
+        hashed_buf.extend(opened_rows.iter().map(|row| hash_row(row)));
+    }
     #[cfg(not(feature = "parallel"))]
-    let hashed: Vec<Hash> = opened_rows.iter().map(|row| hash_row(row)).collect();
-    ligerito_merkle::verify(root, merkle_proof, log_rows, &hashed, &queries).then_some(queries)
+    hashed_buf.extend(opened_rows.iter().map(|row| hash_row(row)));
+    ligerito_merkle::verify(root, merkle_proof, log_rows, hashed_buf, &queries).then_some(queries)
 }
 
 fn open_round<F: BinaryFieldElement + Sync>(
@@ -841,6 +929,7 @@ fn open_round<F: BinaryFieldElement + Sync>(
     opened_rows: &[Vec<F>],
     log_rows: usize,
     row_len: usize,
+    hashed_buf: &mut Vec<Hash>,
 ) -> Option<Vec<usize>> {
     open_round_grinded(
         fs,
@@ -851,6 +940,7 @@ fn open_round<F: BinaryFieldElement + Sync>(
         log_rows,
         row_len,
         None,
+        hashed_buf,
     )
 }
 
@@ -928,6 +1018,12 @@ where
 
     fs.absorb_root(&proof.recursive_commitments[0].root);
 
+    let mut hashed_buf: Vec<Hash> = Vec::with_capacity(config.num_queries);
+    let mut alpha_pows_buf: Vec<U> = Vec::with_capacity(config.num_queries);
+    let max_k = config.ks.iter().copied().max().unwrap_or(0);
+    let mut rs = Vec::with_capacity(max_k);
+    let mut eq_buf: Vec<U> = Vec::with_capacity(1usize << max_k.max(config.initial_k));
+
     let initial = &proof.initial_ligero_proof;
     let Some(queries) = open_round(
         fs,
@@ -937,24 +1033,29 @@ where
         &initial.opened_rows,
         config.initial_dim + config.log_inv_rate,
         1 << config.initial_k,
+        &mut hashed_buf,
     ) else {
         return Ok(None);
     };
     let alpha = fs.get_challenge::<U>();
-    let mut basis = FactoredBasis {
-        rows: Vec::with_capacity(queries.len() * steps),
-        sparse: Vec::new(),
-    };
-    let eq_rho_0 = eq_table_lsb(&rho_0);
+    let total_a_cap = config
+        .num_queries
+        .saturating_mul(config.initial_dim + config.log_dims[..last].iter().sum::<usize>());
+    let mut basis = FactoredBasis::with_capacity(
+        config.num_queries.saturating_mul(steps),
+        total_a_cap,
+    );
+    fill_eq_table_lsb(&rho_0, &mut eq_buf);
     let sks_vks_t: Vec<T> = eval_sk_at_vks(1 << config.initial_dim);
     let s_0 = basis.add_queries_with_eq_and_sks::<T>(
         config.initial_dim,
         &sks_vks_t,
         &initial.opened_rows,
         &queries,
-        &eq_rho_0,
+        &eq_buf,
         alpha,
         U::one(),
+        &mut alpha_pows_buf,
     );
     fs.absorb_elem(s_0);
 
@@ -967,7 +1068,7 @@ where
         basis.scale(beta);
         let col_mask = (1usize << config.initial_k) - 1;
         for (c, &a) in claims.iter().zip(&eval_alphas) {
-            let w = a.mul(&eq_rho_0[c.index & col_mask]);
+            let w = a.mul(&eq_buf[c.index & col_mask]);
             basis.sparse.push((c.index >> config.initial_k, w));
         }
         sum = sum.add(&beta.mul(&s_0));
@@ -986,7 +1087,7 @@ where
     let mut rounds = proof.sumcheck_transcript.transcript.iter();
 
     for i in 0..steps {
-        let mut rs = Vec::with_capacity(config.ks[i]);
+        rs.clear();
         for _ in 0..config.ks[i] {
             let Some(&coeffs) = rounds.next() else {
                 return Ok(None);
@@ -1016,6 +1117,7 @@ where
                 &fin.opened_rows,
                 log_rows,
                 1 << config.ks[i],
+                &mut hashed_buf,
             ) else {
                 return Ok(None);
             };
@@ -1027,11 +1129,12 @@ where
 
             // every opened row of the final commitment must agree with yr:
             // ⟨row_q, eq(rs)⟩ = Enc(yr)[q] = ⟨yr, ⊗_j (1, s_j(ω_q))⟩
+            fill_eq_table_lsb(&rs, &mut eq_buf);
             if !verify_final_rows(
                 &fin.yr,
                 &fin.opened_rows,
                 &queries,
-                &rs,
+                &eq_buf,
                 config.log_dims[i],
                 log_rows,
                 &sks_vks_u,
@@ -1051,21 +1154,23 @@ where
             &ligero_proof.opened_rows,
             log_rows,
             1 << config.ks[i],
+            &mut hashed_buf,
         ) else {
             return Ok(None);
         };
         let alpha = fs.get_challenge::<U>();
         // β is drawn after s is absorbed, so add the rows unscaled and fix up
         let start = basis.rows.len();
-        let eq_rs = eq_table_lsb(&rs);
+        fill_eq_table_lsb(&rs, &mut eq_buf);
         let s = basis.add_queries_with_eq_and_sks::<U>(
             config.log_dims[i],
             &sks_vks_u,
             &ligero_proof.opened_rows,
             &queries,
-            &eq_rs,
+            &eq_buf,
             alpha,
             U::one(),
+            &mut alpha_pows_buf,
         );
         fs.absorb_elem(s);
         let beta = fs.get_challenge::<U>();
@@ -1237,6 +1342,12 @@ where
 
     fs.absorb_root(&proof.recursive_commitments[0].root);
 
+    let mut hashed_buf: Vec<Hash> = Vec::with_capacity(config.num_queries);
+    let mut alpha_pows_buf: Vec<U> = Vec::with_capacity(config.num_queries);
+    let max_k = config.ks.iter().copied().max().unwrap_or(0);
+    let mut rs = Vec::with_capacity(max_k);
+    let mut eq_buf: Vec<U> = Vec::with_capacity(1usize << max_k.max(config.initial_k));
+
     let initial = &proof.initial_ligero_proof;
     let g0 = next_grind(&mut nonce_iter);
     let Some(queries) = open_round_grinded(
@@ -1248,24 +1359,29 @@ where
         config.initial_dim + config.log_inv_rate,
         1 << config.initial_k,
         g0,
+        &mut hashed_buf,
     ) else {
         return Ok(false);
     };
     let alpha = fs.get_challenge::<U>();
-    let mut basis = FactoredBasis {
-        rows: Vec::with_capacity(queries.len() * steps),
-        sparse: Vec::new(),
-    };
-    let eq_rho_0 = eq_table_lsb(&rho_0);
+    let total_a_cap = config
+        .num_queries
+        .saturating_mul(config.initial_dim + config.log_dims[..last].iter().sum::<usize>());
+    let mut basis = FactoredBasis::with_capacity(
+        config.num_queries.saturating_mul(steps),
+        total_a_cap,
+    );
+    fill_eq_table_lsb(&rho_0, &mut eq_buf);
     let sks_vks_t: Vec<T> = eval_sk_at_vks(1 << config.initial_dim);
     let s_0 = basis.add_queries_with_eq_and_sks::<T>(
         config.initial_dim,
         &sks_vks_t,
         &initial.opened_rows,
         &queries,
-        &eq_rho_0,
+        &eq_buf,
         alpha,
         U::one(),
+        &mut alpha_pows_buf,
     );
     fs.absorb_elem(s_0);
 
@@ -1289,11 +1405,11 @@ where
             }
             match &c.form {
                 LinearClaimForm::Sparse(weights) => {
-                    scale_into(&eq_rho_0, a, &mut eq_col_scaled);
+                    scale_into(&eq_buf, a, &mut eq_col_scaled);
                     accumulate_sparse_entries(&mut row_acc, weights, &eq_col_scaled, k, col_mask);
                 }
                 LinearClaimForm::OuterProduct { row_w, col_w, .. } => {
-                    scale_into(&eq_rho_0, a, &mut eq_col_scaled);
+                    scale_into(&eq_buf, a, &mut eq_col_scaled);
                     let cols = col_w.len();
                     if cols >= row_width && cols % row_width == 0 {
                         accumulate_outer_wide(
@@ -1338,7 +1454,7 @@ where
                         let elem_width = row_width / 4;
                         let elem_mask = elem_width - 1;
                         let ek = k - 2;
-                        if !fill_eq_elem_scaled(&eq_rho_0, a, basis, elem_width, &mut eq_elem_scaled)
+                        if !fill_eq_elem_scaled(&eq_buf, a, basis, elem_width, &mut eq_elem_scaled)
                         {
                             continue;
                         }
@@ -1350,7 +1466,7 @@ where
                             elem_mask,
                         );
                     } else {
-                        scale_into(&eq_rho_0, a, &mut eq_col_scaled);
+                        scale_into(&eq_buf, a, &mut eq_col_scaled);
                         c.for_each_weight(|idx, w| {
                             let row_idx = idx >> k;
                             row_acc[row_idx] =
@@ -1370,7 +1486,7 @@ where
                         let elem_width = row_width / 4;
                         let elem_mask = elem_width - 1;
                         let ek = k - 2;
-                        if !fill_eq_elem_scaled(&eq_rho_0, a, basis, elem_width, &mut eq_elem_scaled)
+                        if !fill_eq_elem_scaled(&eq_buf, a, basis, elem_width, &mut eq_elem_scaled)
                         {
                             continue;
                         }
@@ -1418,7 +1534,7 @@ where
                             }
                         }
                     } else {
-                        scale_into(&eq_rho_0, a, &mut eq_col_scaled);
+                        scale_into(&eq_buf, a, &mut eq_col_scaled);
                         c.for_each_weight(|idx, w| {
                             let row_idx = idx >> k;
                             row_acc[row_idx] =
@@ -1449,7 +1565,7 @@ where
     let mut rounds = proof.sumcheck_transcript.transcript.iter();
 
     for i in 0..steps {
-        let mut rs = Vec::with_capacity(config.ks[i]);
+        rs.clear();
         for _ in 0..config.ks[i] {
             let Some(&coeffs) = rounds.next() else {
                 return Ok(false);
@@ -1481,17 +1597,19 @@ where
                 log_rows,
                 1 << config.ks[i],
                 gf,
+                &mut hashed_buf,
             ) else {
                 return Ok(false);
             };
             if basis.inner(&fin.yr) != sum {
                 return Ok(false);
             }
+            fill_eq_table_lsb(&rs, &mut eq_buf);
             return Ok(verify_final_rows(
                 &fin.yr,
                 &fin.opened_rows,
                 &queries,
-                &rs,
+                &eq_buf,
                 config.log_dims[i],
                 log_rows,
                 &sks_vks_u,
@@ -1510,20 +1628,22 @@ where
             log_rows,
             1 << config.ks[i],
             gi,
+            &mut hashed_buf,
         ) else {
             return Ok(false);
         };
         let alpha = fs.get_challenge::<U>();
         let start = basis.rows.len();
-        let eq_rs = eq_table_lsb(&rs);
+        fill_eq_table_lsb(&rs, &mut eq_buf);
         let s = basis.add_queries_with_eq_and_sks::<U>(
             config.log_dims[i],
             &sks_vks_u,
             &ligero_proof.opened_rows,
             &queries,
-            &eq_rs,
+            &eq_buf,
             alpha,
             U::one(),
+            &mut alpha_pows_buf,
         );
         fs.absorb_elem(s);
         let beta = fs.get_challenge::<U>();

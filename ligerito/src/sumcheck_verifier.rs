@@ -1,8 +1,45 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use crate::utils::partial_eval_multilinear;
 use binary_fields::BinaryFieldElement;
+
+/// Partially evaluate a multilinear polynomial directly into `out`,
+/// fusing the first fold to avoid cloning the full source polynomial.
+#[inline]
+fn partial_eval_multilinear_into<F: BinaryFieldElement>(
+    poly: &[F],
+    evals: &[F],
+    out: &mut Vec<F>,
+) {
+    if evals.is_empty() {
+        out.clear();
+        out.extend_from_slice(poly);
+        return;
+    }
+
+    let e0 = evals[0];
+    let mut n = poly.len() / 2;
+    out.clear();
+    if out.capacity() < n {
+        out.reserve(n);
+    }
+    for i in 0..n {
+        let p0 = poly[2 * i];
+        let p1 = poly[2 * i + 1];
+        out.push(p0.add(&e0.mul(&p1.add(&p0))));
+    }
+
+    for &e in &evals[1..] {
+        n /= 2;
+        for i in 0..n {
+            let p0 = out[2 * i];
+            let p1 = out[2 * i + 1];
+            out[i] = p0.add(&e.mul(&p1.add(&p0)));
+        }
+    }
+
+    out.truncate(n);
+}
 
 /// Error type for sumcheck verifier operations
 #[derive(Debug, Clone, PartialEq)]
@@ -32,11 +69,13 @@ pub struct LinearPoly<F: BinaryFieldElement> {
 }
 
 impl<F: BinaryFieldElement> LinearPoly<F> {
+    #[inline]
     pub fn new(b: F, c: F) -> Self {
         Self { b, c }
     }
 
     /// evaluate linear polynomial at point r: c + b*r
+    #[inline]
     pub fn eval(&self, r: F) -> F {
         self.c.add(&self.b.mul(&r))
     }
@@ -64,6 +103,7 @@ impl<F: BinaryFieldElement> QuadraticPoly<F> {
 /// create linear polynomial from two evaluations
 /// for binary field sumcheck: g(x) = s0 + (s0 + s2)*x
 /// where s0 = g(0) and s2 = g(1)
+#[inline]
 pub fn linear_from_evals<F: BinaryFieldElement>(s0: F, s2: F) -> LinearPoly<F> {
     // g(x) = s0 + (s0 + s2)*x
     // this gives g(0) = s0 and g(1) = s0 + (s0+s2) = s2 (in binary field)
@@ -95,6 +135,7 @@ pub fn quadratic_from_evals<F: BinaryFieldElement>(at0: F, at1: F, atx: F) -> Qu
 
 /// fold two linear polynomials with separation challenge
 /// result = p1 + alpha * p2
+#[inline]
 pub fn fold_linear<F: BinaryFieldElement>(
     p1: LinearPoly<F>,
     p2: LinearPoly<F>,
@@ -142,12 +183,13 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
     /// create new verifier instance with first basis polynomial and initial sum
     /// the first fold() call will read the first transcript entry
     pub fn new(b1: Vec<F>, h1: F, transcript: Vec<(F, F, F)>) -> Self {
+        let ris_cap = transcript.len();
         Self {
             basis_polys: vec![b1],
             separation_challenges: vec![F::one()],
             sum: h1,
             transcript,
-            ris: vec![],
+            ris: Vec::with_capacity(ris_cap),
             tr_reader: 0,
             running_poly: None,
             to_glue: None,
@@ -155,6 +197,7 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
     }
 
     /// read next transcript entry
+    #[inline]
     fn read_tr(&mut self) -> Result<(F, F, F), SumcheckError> {
         if self.tr_reader >= self.transcript.len() {
             return Err(SumcheckError::TranscriptExhausted);
@@ -165,6 +208,7 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
     }
 
     /// fold the sumcheck with random challenge r
+    #[inline]
     pub fn fold(&mut self, r: F) -> Result<(F, F, F), SumcheckError> {
         // read transcript entry for this round
         let (s0, s_total, s2) = self.read_tr()?;
@@ -207,6 +251,7 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
     }
 
     /// glue the pending polynomial with separation challenge alpha
+    #[inline]
     pub fn glue(&mut self, alpha: F) -> Result<(), SumcheckError> {
         if self.running_poly.is_none() {
             return Err(SumcheckError::NoRunningPoly);
@@ -229,19 +274,27 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
     fn evaluate_basis_polys(&mut self, r: F) -> Result<F, SumcheckError> {
         self.ris.push(r);
 
-        // evaluate first basis polynomial at all ris
-        let mut b0_copy = self.basis_polys[0].clone();
-        partial_eval_multilinear(&mut b0_copy, &self.ris);
+        let max_len = self
+            .basis_polys
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
+        let mut scratch = Vec::with_capacity(max_len / 2);
 
-        if b0_copy.len() != 1 {
+        // evaluate first basis polynomial at all ris
+        partial_eval_multilinear_into(&self.basis_polys[0], &self.ris, &mut scratch);
+
+        if scratch.len() != 1 {
             return Err(SumcheckError::IncompleteEvaluation);
         }
-        let mut b_eval = b0_copy[0];
+        let mut b_eval = scratch[0];
 
-        // evaluate other basis polynomials
+        // evaluate other basis polynomials reusing `scratch`
+        let num_rs = self.ris.len();
         for i in 1..self.basis_polys.len() {
-            let n = self.basis_polys[i].len().ilog2() as usize;
-            let num_rs = self.ris.len();
+            let bi = &self.basis_polys[i];
+            let n = bi.len().ilog2() as usize;
 
             // take the last n evaluation points for this basis polynomial
             let eval_pts = if num_rs >= n {
@@ -250,13 +303,15 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
                 &self.ris[..]
             };
 
-            let mut bi_copy = self.basis_polys[i].clone();
-            partial_eval_multilinear(&mut bi_copy, eval_pts);
-
-            if bi_copy.len() != 1 {
-                return Err(SumcheckError::IncompleteEvaluation);
-            }
-            let bi_eval = bi_copy[0];
+            let bi_eval = if eval_pts.is_empty() && bi.len() == 1 {
+                bi[0]
+            } else {
+                partial_eval_multilinear_into(bi, eval_pts, &mut scratch);
+                if scratch.len() != 1 {
+                    return Err(SumcheckError::IncompleteEvaluation);
+                }
+                scratch[0]
+            };
 
             // add scaled contribution
             b_eval = b_eval.add(&self.separation_challenges[i].mul(&bi_eval));
@@ -267,11 +322,10 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
 
     /// final verification check: f(r) * basis(r) == sum
     pub fn verify(&mut self, r: F, f_eval: F) -> Result<bool, SumcheckError> {
-        if self.running_poly.is_none() {
+        let Some(running_poly) = self.running_poly.as_ref() else {
             return Ok(false);
-        }
+        };
 
-        let running_poly = self.running_poly.as_ref().unwrap().clone();
         self.sum = running_poly.eval(r);
 
         let basis_evals = self.evaluate_basis_polys(r)?;
@@ -284,41 +338,44 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
     fn evaluate_basis_polys_partially(&mut self, r: F, k: usize) -> Result<Vec<F>, SumcheckError> {
         self.ris.push(r);
 
-        // evaluate first basis polynomial
-        let mut b0_copy = self.basis_polys[0].clone();
-        partial_eval_multilinear(&mut b0_copy, &self.ris);
-        let mut acc = b0_copy;
+        // evaluate first basis polynomial directly into `acc` without cloning b0
+        let mut acc = Vec::new();
+        partial_eval_multilinear_into(&self.basis_polys[0], &self.ris, &mut acc);
 
-        // evaluate and accumulate other basis polynomials
+        let num_rs = self.ris.len();
+        let max_other_len = self.basis_polys[1..]
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
+        let mut bi_scratch = Vec::with_capacity(max_other_len / 2);
+
+        // evaluate and accumulate other basis polynomials reusing `bi_scratch`
         for i in 1..self.basis_polys.len() {
-            let n = self.basis_polys[i].len().ilog2() as usize;
-            let num_rs = self.ris.len();
+            let bi = &self.basis_polys[i];
+            let n = bi.len().ilog2() as usize;
 
             // take the last (n - k) evaluation points for this basis polynomial
             // this leaves k variables unevaluated
-            let eval_len = n.saturating_sub(k);
-            let eval_len = eval_len.min(num_rs);
-
-            let eval_pts = if eval_len > 0 {
-                &self.ris[num_rs - eval_len..]
-            } else {
-                &[]
-            };
-
-            let mut bi_copy = self.basis_polys[i].clone();
-            if !eval_pts.is_empty() {
-                partial_eval_multilinear(&mut bi_copy, eval_pts);
-            }
-
+            let eval_len = n.saturating_sub(k).min(num_rs);
             let alpha = self.separation_challenges[i];
 
-            // accumulate: acc[j] += alpha * bi_eval[j]
-            if acc.len() != bi_copy.len() {
-                return Err(SumcheckError::LengthMismatch);
-            }
-
-            for j in 0..acc.len() {
-                acc[j] = acc[j].add(&alpha.mul(&bi_copy[j]));
+            if eval_len == 0 {
+                if acc.len() != bi.len() {
+                    return Err(SumcheckError::LengthMismatch);
+                }
+                for (a, &b) in acc.iter_mut().zip(bi.iter()) {
+                    *a = a.add(&alpha.mul(&b));
+                }
+            } else {
+                let eval_pts = &self.ris[num_rs - eval_len..];
+                partial_eval_multilinear_into(bi, eval_pts, &mut bi_scratch);
+                if acc.len() != bi_scratch.len() {
+                    return Err(SumcheckError::LengthMismatch);
+                }
+                for (a, &b) in acc.iter_mut().zip(bi_scratch.iter()) {
+                    *a = a.add(&alpha.mul(&b));
+                }
             }
         }
 
@@ -331,12 +388,12 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
     pub fn verify_partial(&mut self, r: F, f_partial_eval: &[F]) -> Result<bool, SumcheckError> {
         let k = f_partial_eval.len().ilog2() as usize;
 
-        if self.running_poly.is_none() {
+        let Some(running_poly) = self.running_poly.as_ref() else {
             return Ok(false);
-        }
+        };
 
         // evaluate running polynomial at r
-        self.sum = self.running_poly.as_ref().unwrap().eval(r);
+        self.sum = running_poly.eval(r);
 
         // evaluate basis polynomials partially
         let basis_evals = self.evaluate_basis_polys_partially(r, k)?;

@@ -106,10 +106,15 @@ impl FastMachine {
             i += 1;
         }
         // Bulk 4-byte aligned words
-        while i + 4 <= bytes.len() {
-            let wi = (start_off + i) >> 2;
-            self.ram[wi] = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-            i += 4;
+        let aligned_words = (bytes.len() - i) / 4;
+        if aligned_words > 0 {
+            let wi_start = (start_off + i) >> 2;
+            let dst = &mut self.ram[wi_start..wi_start + aligned_words];
+            let src = &bytes[i..i + aligned_words * 4];
+            for (word, chunk) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            i += aligned_words * 4;
         }
         // Handle trailing bytes
         while i < bytes.len() {
@@ -144,9 +149,13 @@ impl FastMachine {
             out.push(((self.ram[pos >> 2] >> ((pos & 3) * 8)) & 0xff) as u8);
             i += 1;
         }
-        while i + 4 <= len {
-            out.extend_from_slice(&self.ram[(start_off + i) >> 2].to_le_bytes());
-            i += 4;
+        let aligned_words = (len - i) / 4;
+        if aligned_words > 0 {
+            let wi_start = (start_off + i) >> 2;
+            for &word in &self.ram[wi_start..wi_start + aligned_words] {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            i += aligned_words * 4;
         }
         while i < len {
             let pos = start_off + i;
@@ -199,19 +208,39 @@ impl FastMachine {
     ) -> Result<FastRunResult, VmError> {
         let base_pc = program.base_pc;
         let instrs = program.instrs.as_slice();
-        let instr_len = instrs.len();
         let ram_base = self.ram_base;
         let ram = self.ram.as_mut_slice();
-        let ram_words = ram.len();
         let regs = &mut self.regs;
         regs[0] = 0;
         let mut pc = self.pc;
         let mut gas_used: u64 = 0;
-        let mut alu_gas: u64 = 0;
-        let mut branch_gas: u64 = 0;
-        let mut ram_gas: u64 = 0;
-        let mut muldiv_gas: u64 = 0;
+        let mut alu_ops: u64 = 0;
+        let mut branch_ops: u64 = 0;
+        let mut ram_ops: u64 = 0;
+        let mut muldiv_ops: u64 = 0;
         let mut cycles: u64 = 0;
+
+        macro_rules! charge_gas {
+            ($cost:expr, $cat:ident) => {{
+                let next_gas = gas_used.saturating_add($cost);
+                if next_gas > gas_limit {
+                    self.pc = pc;
+                    return Ok(FastRunResult {
+                        cycles,
+                        gas_used,
+                        alu_gas: alu_ops,
+                        branch_gas: branch_ops * 2,
+                        ram_gas: ram_ops * 3,
+                        muldiv_gas: muldiv_ops * 3,
+                        halted: true,
+                        out_of_gas: true,
+                    });
+                }
+                cycles += 1;
+                gas_used = next_gas;
+                $cat += 1;
+            }};
+        }
 
         while cycles < max_cycles {
             if pc < base_pc || (pc & 3) != 0 {
@@ -222,86 +251,66 @@ impl FastMachine {
                 });
             }
             let pc_idx = ((pc - base_pc) >> 2) as usize;
-            if pc_idx >= instr_len {
+            let Some(&instr) = instrs.get(pc_idx) else {
                 self.pc = pc;
                 return Err(VmError::PcOutOfBounds {
                     cycle: cycles as usize,
                     pc,
                 });
-            }
-            let instr = instrs[pc_idx];
-            let cost = instr.gas_cost() as u64;
-            let next_gas = gas_used.saturating_add(cost);
-            if next_gas > gas_limit {
-                self.pc = pc;
-                return Ok(FastRunResult {
-                    cycles,
-                    gas_used,
-                    alu_gas,
-                    branch_gas,
-                    ram_gas,
-                    muldiv_gas,
-                    halted: true,
-                    out_of_gas: true,
-                });
-            }
-            cycles += 1;
-            gas_used = next_gas;
-            if instr.is_muldiv() {
-                muldiv_gas += 3;
-            } else {
-                match cost {
-                    1 => alu_gas += 1,
-                    2 => branch_gas += 2,
-                    3 => ram_gas += 3,
-                    _ => {}
-                }
-            }
+            };
 
             match instr {
                 Instr::Add { rd, rs1, rs2 } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize].wrapping_add(regs[rs2 as usize]);
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Sub { rd, rs1, rs2 } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize].wrapping_sub(regs[rs2 as usize]);
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Xor { rd, rs1, rs2 } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize] ^ regs[rs2 as usize];
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Or { rd, rs1, rs2 } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize] | regs[rs2 as usize];
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::And { rd, rs1, rs2 } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize] & regs[rs2 as usize];
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Sll { rd, rs1, rs2 } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize] << (regs[rs2 as usize] & 31);
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Srl { rd, rs1, rs2 } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize] >> (regs[rs2 as usize] & 31);
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Sra { rd, rs1, rs2 } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] =
                             ((regs[rs1 as usize] as i32) >> (regs[rs2 as usize] & 31)) as u32;
@@ -309,6 +318,7 @@ impl FastMachine {
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Slt { rd, rs1, rs2 } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] =
                             ((regs[rs1 as usize] as i32) < (regs[rs2 as usize] as i32)) as u32;
@@ -316,72 +326,84 @@ impl FastMachine {
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Sltu { rd, rs1, rs2 } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = (regs[rs1 as usize] < regs[rs2 as usize]) as u32;
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Addi { rd, rs1, imm } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize].wrapping_add(imm as u32);
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Xori { rd, rs1, imm } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize] ^ (imm as u32);
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Ori { rd, rs1, imm } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize] | (imm as u32);
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Andi { rd, rs1, imm } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize] & (imm as u32);
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Slli { rd, rs1, shamt } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize] << (shamt & 31);
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Srli { rd, rs1, shamt } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize] >> (shamt & 31);
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Srai { rd, rs1, shamt } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = ((regs[rs1 as usize] as i32) >> (shamt & 31)) as u32;
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Slti { rd, rs1, imm } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = ((regs[rs1 as usize] as i32) < imm) as u32;
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Sltiu { rd, rs1, imm } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = (regs[rs1 as usize] < (imm as u32)) as u32;
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Lui { rd, imm } => {
+                    charge_gas!(1, alu_ops);
                     if rd != 0 {
                         regs[rd as usize] = imm as u32;
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Beq { rs1, rs2, offset } => {
+                    charge_gas!(2, branch_ops);
                     if regs[rs1 as usize] == regs[rs2 as usize] {
                         pc = pc.wrapping_add(offset as u32);
                     } else {
@@ -389,6 +411,7 @@ impl FastMachine {
                     }
                 }
                 Instr::Bne { rs1, rs2, offset } => {
+                    charge_gas!(2, branch_ops);
                     if regs[rs1 as usize] != regs[rs2 as usize] {
                         pc = pc.wrapping_add(offset as u32);
                     } else {
@@ -396,6 +419,7 @@ impl FastMachine {
                     }
                 }
                 Instr::Blt { rs1, rs2, offset } => {
+                    charge_gas!(2, branch_ops);
                     if (regs[rs1 as usize] as i32) < (regs[rs2 as usize] as i32) {
                         pc = pc.wrapping_add(offset as u32);
                     } else {
@@ -403,6 +427,7 @@ impl FastMachine {
                     }
                 }
                 Instr::Bge { rs1, rs2, offset } => {
+                    charge_gas!(2, branch_ops);
                     if (regs[rs1 as usize] as i32) >= (regs[rs2 as usize] as i32) {
                         pc = pc.wrapping_add(offset as u32);
                     } else {
@@ -410,6 +435,7 @@ impl FastMachine {
                     }
                 }
                 Instr::Bltu { rs1, rs2, offset } => {
+                    charge_gas!(2, branch_ops);
                     if regs[rs1 as usize] < regs[rs2 as usize] {
                         pc = pc.wrapping_add(offset as u32);
                     } else {
@@ -417,6 +443,7 @@ impl FastMachine {
                     }
                 }
                 Instr::Bgeu { rs1, rs2, offset } => {
+                    charge_gas!(2, branch_ops);
                     if regs[rs1 as usize] >= regs[rs2 as usize] {
                         pc = pc.wrapping_add(offset as u32);
                     } else {
@@ -424,6 +451,7 @@ impl FastMachine {
                     }
                 }
                 Instr::Jal { rd, offset } => {
+                    charge_gas!(2, branch_ops);
                     let link = pc.wrapping_add(4);
                     if rd != 0 {
                         regs[rd as usize] = link;
@@ -431,6 +459,7 @@ impl FastMachine {
                     pc = pc.wrapping_add(offset as u32);
                 }
                 Instr::Jalr { rd, rs1, offset } => {
+                    charge_gas!(2, branch_ops);
                     let target = regs[rs1 as usize].wrapping_add(offset as u32) & !1;
                     let link = pc.wrapping_add(4);
                     if rd != 0 {
@@ -439,6 +468,7 @@ impl FastMachine {
                     pc = target;
                 }
                 Instr::Lw { rd, rs1, offset } => {
+                    charge_gas!(3, ram_ops);
                     let addr = regs[rs1 as usize].wrapping_add(offset as u32);
                     if (addr & 3) != 0 || addr < ram_base {
                         self.pc = pc;
@@ -448,19 +478,20 @@ impl FastMachine {
                         });
                     }
                     let wi = ((addr - ram_base) >> 2) as usize;
-                    if wi >= ram_words {
+                    let Some(&word) = ram.get(wi) else {
                         self.pc = pc;
                         return Err(VmError::InvalidRamAccess {
                             cycle: (cycles - 1) as usize,
                             addr,
                         });
-                    }
+                    };
                     if rd != 0 {
-                        regs[rd as usize] = ram[wi];
+                        regs[rd as usize] = word;
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Sw { rs1, rs2, offset } => {
+                    charge_gas!(3, ram_ops);
                     let addr = regs[rs1 as usize].wrapping_add(offset as u32);
                     if (addr & 3) != 0 || addr < ram_base {
                         self.pc = pc;
@@ -470,17 +501,18 @@ impl FastMachine {
                         });
                     }
                     let wi = ((addr - ram_base) >> 2) as usize;
-                    if wi >= ram_words {
+                    let Some(slot) = ram.get_mut(wi) else {
                         self.pc = pc;
                         return Err(VmError::InvalidRamAccess {
                             cycle: (cycles - 1) as usize,
                             addr,
                         });
-                    }
-                    ram[wi] = regs[rs2 as usize];
+                    };
+                    *slot = regs[rs2 as usize];
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Lb { rd, rs1, offset } => {
+                    charge_gas!(3, ram_ops);
                     let addr = regs[rs1 as usize].wrapping_add(offset as u32);
                     if addr < ram_base {
                         self.pc = pc;
@@ -490,20 +522,21 @@ impl FastMachine {
                         });
                     }
                     let wi = ((addr - ram_base) >> 2) as usize;
-                    if wi >= ram_words {
+                    let Some(&word) = ram.get(wi) else {
                         self.pc = pc;
                         return Err(VmError::InvalidRamAccess {
                             cycle: (cycles - 1) as usize,
                             addr,
                         });
-                    }
-                    let byte = ((ram[wi] >> ((addr & 3) * 8)) & 0xff) as u8;
+                    };
+                    let byte = ((word >> ((addr & 3) * 8)) & 0xff) as u8;
                     if rd != 0 {
                         regs[rd as usize] = (byte as i8) as i32 as u32;
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Lbu { rd, rs1, offset } => {
+                    charge_gas!(3, ram_ops);
                     let addr = regs[rs1 as usize].wrapping_add(offset as u32);
                     if addr < ram_base {
                         self.pc = pc;
@@ -513,20 +546,21 @@ impl FastMachine {
                         });
                     }
                     let wi = ((addr - ram_base) >> 2) as usize;
-                    if wi >= ram_words {
+                    let Some(&word) = ram.get(wi) else {
                         self.pc = pc;
                         return Err(VmError::InvalidRamAccess {
                             cycle: (cycles - 1) as usize,
                             addr,
                         });
-                    }
-                    let byte = ((ram[wi] >> ((addr & 3) * 8)) & 0xff) as u8;
+                    };
+                    let byte = ((word >> ((addr & 3) * 8)) & 0xff) as u8;
                     if rd != 0 {
                         regs[rd as usize] = byte as u32;
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Lh { rd, rs1, offset } => {
+                    charge_gas!(3, ram_ops);
                     let addr = regs[rs1 as usize].wrapping_add(offset as u32);
                     if (addr & 1) != 0 || addr < ram_base {
                         self.pc = pc;
@@ -536,20 +570,21 @@ impl FastMachine {
                         });
                     }
                     let wi = ((addr - ram_base) >> 2) as usize;
-                    if wi >= ram_words {
+                    let Some(&word) = ram.get(wi) else {
                         self.pc = pc;
                         return Err(VmError::InvalidRamAccess {
                             cycle: (cycles - 1) as usize,
                             addr,
                         });
-                    }
-                    let half = ((ram[wi] >> ((addr & 2) * 8)) & 0xffff) as u16;
+                    };
+                    let half = ((word >> ((addr & 2) * 8)) & 0xffff) as u16;
                     if rd != 0 {
                         regs[rd as usize] = (half as i16) as i32 as u32;
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Lhu { rd, rs1, offset } => {
+                    charge_gas!(3, ram_ops);
                     let addr = regs[rs1 as usize].wrapping_add(offset as u32);
                     if (addr & 1) != 0 || addr < ram_base {
                         self.pc = pc;
@@ -559,20 +594,21 @@ impl FastMachine {
                         });
                     }
                     let wi = ((addr - ram_base) >> 2) as usize;
-                    if wi >= ram_words {
+                    let Some(&word) = ram.get(wi) else {
                         self.pc = pc;
                         return Err(VmError::InvalidRamAccess {
                             cycle: (cycles - 1) as usize,
                             addr,
                         });
-                    }
-                    let half = ((ram[wi] >> ((addr & 2) * 8)) & 0xffff) as u16;
+                    };
+                    let half = ((word >> ((addr & 2) * 8)) & 0xffff) as u16;
                     if rd != 0 {
                         regs[rd as usize] = half as u32;
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Sb { rs1, rs2, offset } => {
+                    charge_gas!(3, ram_ops);
                     let addr = regs[rs1 as usize].wrapping_add(offset as u32);
                     if addr < ram_base {
                         self.pc = pc;
@@ -582,19 +618,20 @@ impl FastMachine {
                         });
                     }
                     let wi = ((addr - ram_base) >> 2) as usize;
-                    if wi >= ram_words {
+                    let Some(slot) = ram.get_mut(wi) else {
                         self.pc = pc;
                         return Err(VmError::InvalidRamAccess {
                             cycle: (cycles - 1) as usize,
                             addr,
                         });
-                    }
+                    };
                     let shift = (addr & 3) * 8;
                     let mask = 0xffu32 << shift;
-                    ram[wi] = (ram[wi] & !mask) | ((regs[rs2 as usize] & 0xff) << shift);
+                    *slot = (*slot & !mask) | ((regs[rs2 as usize] & 0xff) << shift);
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Sh { rs1, rs2, offset } => {
+                    charge_gas!(3, ram_ops);
                     let addr = regs[rs1 as usize].wrapping_add(offset as u32);
                     if (addr & 1) != 0 || addr < ram_base {
                         self.pc = pc;
@@ -604,25 +641,27 @@ impl FastMachine {
                         });
                     }
                     let wi = ((addr - ram_base) >> 2) as usize;
-                    if wi >= ram_words {
+                    let Some(slot) = ram.get_mut(wi) else {
                         self.pc = pc;
                         return Err(VmError::InvalidRamAccess {
                             cycle: (cycles - 1) as usize,
                             addr,
                         });
-                    }
+                    };
                     let shift = (addr & 2) * 8;
                     let mask = 0xffffu32 << shift;
-                    ram[wi] = (ram[wi] & !mask) | ((regs[rs2 as usize] & 0xffff) << shift);
+                    *slot = (*slot & !mask) | ((regs[rs2 as usize] & 0xffff) << shift);
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Mul { rd, rs1, rs2 } => {
+                    charge_gas!(3, muldiv_ops);
                     if rd != 0 {
                         regs[rd as usize] = regs[rs1 as usize].wrapping_mul(regs[rs2 as usize]);
                     }
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Mulh { rd, rs1, rs2 } => {
+                    charge_gas!(3, muldiv_ops);
                     if rd != 0 {
                         let p = (regs[rs1 as usize] as i32 as i64)
                             .wrapping_mul(regs[rs2 as usize] as i32 as i64);
@@ -631,6 +670,7 @@ impl FastMachine {
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Mulhsu { rd, rs1, rs2 } => {
+                    charge_gas!(3, muldiv_ops);
                     if rd != 0 {
                         let p = (regs[rs1 as usize] as i32 as i128)
                             .wrapping_mul(regs[rs2 as usize] as u64 as i128);
@@ -639,6 +679,7 @@ impl FastMachine {
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Mulhu { rd, rs1, rs2 } => {
+                    charge_gas!(3, muldiv_ops);
                     if rd != 0 {
                         let p = (regs[rs1 as usize] as u64).wrapping_mul(regs[rs2 as usize] as u64);
                         regs[rd as usize] = (p >> 32) as u32;
@@ -646,6 +687,7 @@ impl FastMachine {
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Div { rd, rs1, rs2 } => {
+                    charge_gas!(3, muldiv_ops);
                     if rd != 0 {
                         let a = regs[rs1 as usize] as i32;
                         let b = regs[rs2 as usize] as i32;
@@ -660,6 +702,7 @@ impl FastMachine {
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Divu { rd, rs1, rs2 } => {
+                    charge_gas!(3, muldiv_ops);
                     if rd != 0 {
                         let a = regs[rs1 as usize];
                         let b = regs[rs2 as usize];
@@ -668,6 +711,7 @@ impl FastMachine {
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Rem { rd, rs1, rs2 } => {
+                    charge_gas!(3, muldiv_ops);
                     if rd != 0 {
                         let a = regs[rs1 as usize] as i32;
                         let b = regs[rs2 as usize] as i32;
@@ -682,6 +726,7 @@ impl FastMachine {
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Remu { rd, rs1, rs2 } => {
+                    charge_gas!(3, muldiv_ops);
                     if rd != 0 {
                         let a = regs[rs1 as usize];
                         let b = regs[rs2 as usize];
@@ -690,14 +735,15 @@ impl FastMachine {
                     pc = pc.wrapping_add(4);
                 }
                 Instr::Halt => {
+                    cycles += 1;
                     self.pc = pc;
                     return Ok(FastRunResult {
                         cycles,
                         gas_used,
-                        alu_gas,
-                        branch_gas,
-                        ram_gas,
-                        muldiv_gas,
+                        alu_gas: alu_ops,
+                        branch_gas: branch_ops * 2,
+                        ram_gas: ram_ops * 3,
+                        muldiv_gas: muldiv_ops * 3,
                         halted: true,
                         out_of_gas: false,
                     });
@@ -709,10 +755,10 @@ impl FastMachine {
         Ok(FastRunResult {
             cycles,
             gas_used,
-            alu_gas,
-            branch_gas,
-            ram_gas,
-            muldiv_gas,
+            alu_gas: alu_ops,
+            branch_gas: branch_ops * 2,
+            ram_gas: ram_ops * 3,
+            muldiv_gas: muldiv_ops * 3,
             halted: false,
             out_of_gas: false,
         })

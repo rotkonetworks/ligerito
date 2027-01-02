@@ -25,10 +25,12 @@ pub fn val(x: F) -> u128 {
 pub struct Lin(pub Vec<(Var, F)>);
 
 impl Lin {
+    #[inline]
     pub fn zero() -> Self {
         Self(Vec::new())
     }
 
+    #[inline]
     pub fn constant(c: F) -> Self {
         if c == F::zero() {
             Self::zero()
@@ -37,10 +39,12 @@ impl Lin {
         }
     }
 
+    #[inline]
     pub fn var(v: Var) -> Self {
         Self(vec![(v, F::one())])
     }
 
+    #[inline]
     pub fn scaled(v: Var, c: F) -> Self {
         if c == F::zero() {
             Self::zero()
@@ -49,16 +53,19 @@ impl Lin {
         }
     }
 
+    #[inline]
     pub fn add(mut self, other: &Lin) -> Self {
         self.0.extend_from_slice(&other.0);
         self
     }
 
+    #[inline]
     pub fn add_var(mut self, v: Var) -> Self {
         self.0.push((v, F::one()));
         self
     }
 
+    #[inline]
     pub fn add_scaled(mut self, v: Var, c: F) -> Self {
         if c != F::zero() {
             self.0.push((v, c));
@@ -66,6 +73,7 @@ impl Lin {
         self
     }
 
+    #[inline]
     pub fn add_const(mut self, c: F) -> Self {
         if c != F::zero() {
             self.0.push((ONE, c));
@@ -73,10 +81,11 @@ impl Lin {
         self
     }
 
+    #[inline]
     pub fn scale(mut self, c: F) -> Self {
         if c == F::zero() {
             self.0.clear();
-        } else {
+        } else if c != F::one() {
             for (_, coeff) in &mut self.0 {
                 *coeff = coeff.mul(&c);
             }
@@ -84,10 +93,22 @@ impl Lin {
         self
     }
 
+    #[inline]
     pub fn eval(&self, z: &[F]) -> F {
         let mut acc = F::zero();
         for &(v, c) in &self.0 {
-            acc = acc.add(&c.mul(&z[v]));
+            if c == F::one() {
+                acc = acc.add(&z[v]);
+            } else {
+                let zv = z[v];
+                if zv != F::zero() {
+                    if zv == F::one() {
+                        acc = acc.add(&c);
+                    } else {
+                        acc = acc.add(&c.mul(&zv));
+                    }
+                }
+            }
         }
         acc
     }
@@ -166,7 +187,7 @@ impl Cs {
     /// Pack an array of bit variables LSB-first into a single `GF(2^128)` linear combination:
     /// `Σ_{i} bits[i] * x^i`.
     pub fn pack_bits(&self, bits: &[Var]) -> Lin {
-        let mut lin = Lin::zero();
+        let mut lin = Lin(Vec::with_capacity(bits.len()));
         for (i, &b) in bits.iter().enumerate() {
             debug_assert!(i < 128);
             lin.0.push((b, F::from(1u128 << i)));
@@ -178,7 +199,12 @@ impl Cs {
     /// feeds many constraints to keep constraint rows sparse).
     pub fn alloc_packed_bits(&mut self, bits: &[Var]) -> Var {
         let packed = self.pack_bits(bits);
-        let v = self.alloc(packed.eval(&self.values));
+        let packed_val = if self.witness_present {
+            packed.eval(&self.values)
+        } else {
+            F::zero()
+        };
+        let v = self.alloc(packed_val);
         self.enforce_eq(Lin::var(v), packed);
         v
     }
@@ -202,7 +228,21 @@ impl Cs {
     /// Allocate `c = a * b` and constrain `a * b = c`.
     pub fn mul(&mut self, a: Lin, b: Lin) -> Var {
         let v = if self.witness_present {
-            a.eval(&self.values).mul(&b.eval(&self.values))
+            let av = a.eval(&self.values);
+            if av == F::zero() {
+                F::zero()
+            } else {
+                let bv = b.eval(&self.values);
+                if bv == F::zero() {
+                    F::zero()
+                } else if av == F::one() {
+                    bv
+                } else if bv == F::one() {
+                    av
+                } else {
+                    av.mul(&bv)
+                }
+            }
         } else {
             F::zero()
         };
@@ -213,20 +253,27 @@ impl Cs {
 
     /// Multiplexer: `out = sel ? if_one : if_zero = if_zero + sel * (if_one + if_zero)`.
     pub fn select(&mut self, sel: Var, if_one: Lin, if_zero: Lin) -> Var {
-        let diff = if_one.add(&if_zero);
-        let prod = if self.witness_present {
-            self.values[sel].mul(&diff.eval(&self.values))
-        } else {
-            F::zero()
-        };
         let out_val = if self.witness_present {
-            if_zero.eval(&self.values).add(&prod)
+            let s = self.values[sel];
+            let z0 = if_zero.eval(&self.values);
+            if s == F::zero() {
+                z0
+            } else if s == F::one() {
+                if_one.eval(&self.values)
+            } else {
+                let d = if_one.eval(&self.values).add(&z0);
+                z0.add(&s.mul(&d))
+            }
         } else {
             F::zero()
         };
+        let diff = if_one.add(&if_zero);
         let out = self.alloc(out_val);
+        let mut rhs = Lin(Vec::with_capacity(1 + if_zero.0.len()));
+        rhs.0.push((out, F::one()));
+        rhs.0.extend_from_slice(&if_zero.0);
         // sel * (if_one + if_zero) = out + if_zero
-        self.constrain(Lin::var(sel), diff, Lin::var(out).add(&if_zero));
+        self.constrain(Lin::var(sel), diff, rhs);
         out
     }
 
@@ -244,27 +291,45 @@ impl Cs {
             return;
         }
         if bits.len() <= 2 {
-            let sum = bits
-                .iter()
-                .fold(Lin::zero(), |acc, &v| acc.add_var(v));
+            let mut sum = Lin(Vec::with_capacity(bits.len()));
+            for &v in bits {
+                sum.0.push((v, F::one()));
+            }
             self.enforce_eq(sum, Lin::constant(F::one()));
             return;
         }
-        let mut prefix = Lin::var(bits[0]);
+        let mut prefix = Lin(Vec::with_capacity(bits.len() + 1));
+        prefix.0.push((bits[0], F::one()));
         for &b in &bits[1..] {
             self.constrain(prefix.clone(), Lin::var(b), Lin::zero());
-            prefix = prefix.add_var(b);
+            prefix.0.push((b, F::one()));
         }
         self.enforce_eq(prefix, Lin::constant(F::one()));
     }
 
     /// Check that all constraints are satisfied by `self.values`.
     pub fn check_satisfied(&self) -> Result<(), usize> {
+        let z = self.values.as_slice();
         for (i, c) in self.constraints.iter().enumerate() {
-            let av = c.a.eval(&self.values);
-            let bv = c.b.eval(&self.values);
-            let cv = c.c.eval(&self.values);
-            if av.mul(&bv) != cv {
+            let av = c.a.eval(z);
+            let cv = c.c.eval(z);
+            if av == F::zero() {
+                if cv != F::zero() {
+                    return Err(i);
+                }
+                continue;
+            }
+            let bv = c.b.eval(z);
+            let prod = if bv == F::zero() {
+                F::zero()
+            } else if bv == F::one() {
+                av
+            } else if av == F::one() {
+                bv
+            } else {
+                av.mul(&bv)
+            };
+            if prod != cv {
                 return Err(i);
             }
         }

@@ -408,11 +408,67 @@ fn sumcheck_fold_workgroups(half_len: u64) -> u64 {
     half_len.div_ceil(SUMCHECK_WG_SIZE * elems_per_thread).max(1)
 }
 
-/// Growable pool of resident ping-pong vectors, staging buffers, and uniform
-/// parameter slots reused across proofs and sumcheck rounds.
+/// Map a staging buffer slice `0..size` and process the bytes in-place without
+/// allocating an intermediate `Vec<u8>` copy.
 ///
-/// Lock discipline: callers acquire cloned `Arc<Buffer>` handles synchronously
-/// and drop the [`Mutex`] guard immediately—never across `.await` points.
+/// Works on both native (`wgpu::Maintain::Wait`) and `wasm32` (browser microtask).
+async fn read_staging_with<R, F>(
+    device: &wgpu::Device,
+    staging: &Buffer,
+    size: u64,
+    f: F,
+) -> Result<R, GpuError>
+where
+    F: FnOnce(&[u8]) -> R,
+{
+    if size == 0 {
+        return Ok(f(&[]));
+    }
+    let slice = staging.slice(0..size);
+    let (tx, rx) = futures::channel::oneshot::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+
+    #[cfg(not(target_arch = "wasm32"))]
+    device.poll(wgpu::Maintain::Wait);
+    #[cfg(target_arch = "wasm32")]
+    let _ = device;
+
+    match rx.await {
+        Ok(Ok(())) => {
+            let data = slice.get_mapped_range();
+            let out = f(&data);
+            drop(data);
+            staging.unmap();
+            Ok(out)
+        }
+        _ => Err(GpuError::BufferMapFailed),
+    }
+}
+
+/// Reduce workgroup `(s0, s1, s2)` triples directly from mapped staging bytes.
+fn reduce_sumcheck_partials<U: BinaryFieldElement + Pod>(bytes: &[u8]) -> (U, U, U) {
+    let elem_size = core::mem::size_of::<U>();
+    let triple_bytes = elem_size * 3;
+    let (mut s0, mut s1, mut s2) = (U::zero(), U::zero(), U::zero());
+    for chunk in bytes.chunks_exact(triple_bytes) {
+        let t0 = bytemuck::pod_read_unaligned::<U>(&chunk[..elem_size]);
+        let t1 = bytemuck::pod_read_unaligned::<U>(&chunk[elem_size..elem_size * 2]);
+        let t2 = bytemuck::pod_read_unaligned::<U>(&chunk[elem_size * 2..]);
+        s0 = s0.add(&t0);
+        s1 = s1.add(&t1);
+        s2 = s2.add(&t2);
+    }
+    (s0, s1, s2)
+}
+
+/// Growable pool of resident ping-pong vectors, staging buffers, uniform
+/// parameter slots, and cached sumcheck/fold bind groups reused across proofs.
+///
+/// Lock discipline: callers acquire cloned `Arc<Buffer>` / `Arc<BindGroup>`
+/// handles synchronously and drop the [`Mutex`] guard immediately—never across
+/// `.await` points.
 #[derive(Default)]
 struct ProverScratchPool {
     v_a: Option<(Arc<Buffer>, u64)>,
@@ -423,12 +479,24 @@ struct ProverScratchPool {
     partials_staging: Option<(Arc<Buffer>, u64)>,
     yr_staging: Option<(Arc<Buffer>, u64)>,
     hybrid_pair_staging: Option<(Arc<Buffer>, u64)>,
+    eq_buf: Option<(Arc<Buffer>, u64)>,
+    sks_buf: Option<(Arc<Buffer>, u64)>,
+    alpha_buf: Option<(Arc<Buffer>, u64)>,
     uniforms: Vec<(Arc<Buffer>, u64)>,
+    sumcheck_reduce_bgs: [Option<Arc<wgpu::BindGroup>>; 2],
+    fold_bgs: [Option<Arc<wgpu::BindGroup>>; 2],
+    fold_and_reduce_bgs: [Option<Arc<wgpu::BindGroup>>; 2],
 }
 
 impl ProverScratchPool {
     fn storage_buffer_limit(gpu: &GpuDevice) -> u64 {
         (gpu.limits.max_storage_buffer_binding_size() as u64).min(gpu.limits.max_buffer_size())
+    }
+
+    fn invalidate_sumcheck_bgs(&mut self) {
+        self.sumcheck_reduce_bgs = [None, None];
+        self.fold_bgs = [None, None];
+        self.fold_and_reduce_bgs = [None, None];
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -441,11 +509,11 @@ impl ProverScratchPool {
         align_mask: u64,
         usage: BufferUsages,
         label: &'static str,
-    ) -> Arc<Buffer> {
+    ) -> (Arc<Buffer>, bool) {
         let min_bytes = min_bytes.max(min_floor);
         if let Some((buf, cap)) = slot.as_ref() {
             if *cap >= min_bytes {
-                return Arc::clone(buf);
+                return (Arc::clone(buf), false);
             }
         }
         let prev_cap = slot.as_ref().map_or(0, |(_, c)| *c);
@@ -467,7 +535,7 @@ impl ProverScratchPool {
             mapped_at_creation: false,
         }));
         *slot = Some((Arc::clone(&buf), alloc_bytes));
-        buf
+        (buf, true)
     }
 
     fn acquire_vec_buffers(
@@ -478,7 +546,7 @@ impl ProverScratchPool {
         let limit = Self::storage_buffer_limit(gpu);
         let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-        let v_a = Self::acquire_slot(
+        let (v_a, r0) = Self::acquire_slot(
             &gpu.device,
             limit,
             &mut guard.v_a,
@@ -488,7 +556,7 @@ impl ProverScratchPool {
             usage,
             "ligerito_v_a",
         );
-        let v_b = Self::acquire_slot(
+        let (v_b, r1) = Self::acquire_slot(
             &gpu.device,
             limit,
             &mut guard.v_b,
@@ -498,7 +566,7 @@ impl ProverScratchPool {
             usage,
             "ligerito_v_b",
         );
-        let b_a = Self::acquire_slot(
+        let (b_a, r2) = Self::acquire_slot(
             &gpu.device,
             limit,
             &mut guard.b_a,
@@ -508,7 +576,7 @@ impl ProverScratchPool {
             usage,
             "ligerito_b_a",
         );
-        let b_b = Self::acquire_slot(
+        let (b_b, r3) = Self::acquire_slot(
             &gpu.device,
             limit,
             &mut guard.b_b,
@@ -518,6 +586,9 @@ impl ProverScratchPool {
             usage,
             "ligerito_b_b",
         );
+        if r0 || r1 || r2 || r3 {
+            guard.invalidate_sumcheck_bgs();
+        }
         (v_a, v_b, b_a, b_b)
     }
 
@@ -529,7 +600,7 @@ impl ProverScratchPool {
         let storage_limit = Self::storage_buffer_limit(gpu);
         let staging_limit = gpu.limits.max_buffer_size();
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-        let gpu_buf = Self::acquire_slot(
+        let (gpu_buf, reallocated) = Self::acquire_slot(
             &gpu.device,
             storage_limit,
             &mut guard.partials_gpu,
@@ -539,7 +610,10 @@ impl ProverScratchPool {
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
             "ligerito_sumcheck_partials",
         );
-        let staging_buf = Self::acquire_slot(
+        if reallocated {
+            guard.invalidate_sumcheck_bgs();
+        }
+        let (staging_buf, _) = Self::acquire_slot(
             &gpu.device,
             staging_limit,
             &mut guard.partials_staging,
@@ -555,7 +629,7 @@ impl ProverScratchPool {
     fn acquire_yr_staging(pool: &Mutex<Self>, gpu: &GpuDevice, min_bytes: u64) -> Arc<Buffer> {
         let limit = gpu.limits.max_buffer_size();
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-        Self::acquire_slot(
+        let (buf, _) = Self::acquire_slot(
             &gpu.device,
             limit,
             &mut guard.yr_staging,
@@ -564,7 +638,8 @@ impl ProverScratchPool {
             15,
             BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             "ligerito_yr_staging",
-        )
+        );
+        buf
     }
 
     fn acquire_hybrid_pair_staging(
@@ -574,7 +649,7 @@ impl ProverScratchPool {
     ) -> Arc<Buffer> {
         let limit = gpu.limits.max_buffer_size();
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-        Self::acquire_slot(
+        let (buf, _) = Self::acquire_slot(
             &gpu.device,
             limit,
             &mut guard.hybrid_pair_staging,
@@ -583,7 +658,70 @@ impl ProverScratchPool {
             15,
             BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             "ligerito_hybrid_pair_staging",
-        )
+        );
+        buf
+    }
+
+    fn acquire_eq_buf(pool: &Mutex<Self>, gpu: &GpuDevice, bytes: &[u8]) -> Arc<Buffer> {
+        let limit = Self::storage_buffer_limit(gpu);
+        let buf = {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let (b, _) = Self::acquire_slot(
+                &gpu.device,
+                limit,
+                &mut guard.eq_buf,
+                bytes.len() as u64,
+                64,
+                15,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                "ligerito_eq_table",
+            );
+            b
+        };
+        if !bytes.is_empty() {
+            gpu.queue.write_buffer(&buf, 0, bytes);
+        }
+        buf
+    }
+
+    fn acquire_induce_scratch(
+        pool: &Mutex<Self>,
+        gpu: &GpuDevice,
+        sks_bytes: &[u8],
+        alpha_bytes: &[u8],
+    ) -> (Arc<Buffer>, Arc<Buffer>) {
+        let limit = Self::storage_buffer_limit(gpu);
+        let (sks_buf, alpha_buf) = {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let (s, _) = Self::acquire_slot(
+                &gpu.device,
+                limit,
+                &mut guard.sks_buf,
+                sks_bytes.len() as u64,
+                64,
+                15,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                "ligerito_sks_x_lifted",
+            );
+            let (a, _) = Self::acquire_slot(
+                &gpu.device,
+                limit,
+                &mut guard.alpha_buf,
+                alpha_bytes.len() as u64,
+                64,
+                15,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                "ligerito_alpha_pows",
+            );
+            (s, a)
+        };
+        if !sks_bytes.is_empty() {
+            gpu.queue.write_buffer(&sks_buf, 0, sks_bytes);
+        }
+        if !alpha_bytes.is_empty() {
+            gpu.queue.write_buffer(&alpha_buf, 0, alpha_bytes);
+        }
+        (sks_buf, alpha_buf)
     }
 
     fn acquire_uniform(pool: &Mutex<Self>, gpu: &GpuDevice, slot: usize, bytes: &[u8]) -> Arc<Buffer> {
@@ -614,11 +752,57 @@ impl ProverScratchPool {
                     }
                     guard.uniforms.push((Arc::clone(&new_buf), alloc_bytes));
                 }
+                if slot <= 2 {
+                    guard.invalidate_sumcheck_bgs();
+                }
                 new_buf
             }
         };
         gpu.queue.write_buffer(&buf, 0, bytes);
         buf
+    }
+
+    fn ping_pong_orientation(
+        &self,
+        v_src: &Buffer,
+        b_src: &Buffer,
+        v_dst: &Buffer,
+        b_dst: &Buffer,
+    ) -> Option<usize> {
+        let va = self.v_a.as_ref()?.0.as_ref();
+        let vb = self.v_b.as_ref()?.0.as_ref();
+        let ba = self.b_a.as_ref()?.0.as_ref();
+        let bb = self.b_b.as_ref()?.0.as_ref();
+        if core::ptr::eq(v_src, va)
+            && core::ptr::eq(b_src, ba)
+            && core::ptr::eq(v_dst, vb)
+            && core::ptr::eq(b_dst, bb)
+        {
+            Some(0)
+        } else if core::ptr::eq(v_src, vb)
+            && core::ptr::eq(b_src, bb)
+            && core::ptr::eq(v_dst, va)
+            && core::ptr::eq(b_dst, ba)
+        {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    fn reduce_orientation(&self, v_cur: &Buffer, b_cur: &Buffer, b_dst: &Buffer) -> Option<usize> {
+        let va = self.v_a.as_ref()?.0.as_ref();
+        let vb = self.v_b.as_ref()?.0.as_ref();
+        let ba = self.b_a.as_ref()?.0.as_ref();
+        let bb = self.b_b.as_ref()?.0.as_ref();
+        if core::ptr::eq(v_cur, va) && core::ptr::eq(b_cur, ba) && core::ptr::eq(b_dst, bb) {
+            Some(0)
+        } else if core::ptr::eq(v_cur, vb) && core::ptr::eq(b_cur, bb) && core::ptr::eq(b_dst, ba)
+        {
+            Some(1)
+        } else {
+            None
+        }
     }
 }
 
@@ -1281,7 +1465,7 @@ impl WebGpuProver {
                 sumcheck_transcript.push(coeffs);
                 rs.push(r);
 
-                if round_idx + 1 < k_i {
+                if round_idx + 1 < k_i || i == config.recursive_steps - 1 {
                     pending_fold = Some((half_len, r));
                 } else {
                     self.dispatch_fold_lsb_pair(&v_cur, &b_cur, &v_next, &b_next, half_len, r)?;
@@ -1294,22 +1478,34 @@ impl WebGpuProver {
             let rows = wtns_prev.num_rows();
 
             if i == config.recursive_steps - 1 {
-                let yr_bytes = (cur_len as u64) * (GF128_BYTES as u64);
-                let yr_staging =
-                    ProverScratchPool::acquire_yr_staging(&self.scratch, &self.gpu, yr_bytes);
-                let mut encoder =
-                    self.gpu
-                        .device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("ligerito_read_yr_encoder"),
-                        });
-                encoder.copy_buffer_to_buffer(&v_cur, 0, &yr_staging, 0, yr_bytes);
-                self.gpu.queue.submit(Some(encoder.finish()));
+                let yr: Vec<U> = if let Some((fold_half_len, fold_r)) = pending_fold.take() {
+                    self.fold_and_read_yr_async(
+                        &v_cur,
+                        &b_cur,
+                        &v_next,
+                        &b_next,
+                        fold_half_len,
+                        fold_r,
+                    )
+                    .await?
+                } else {
+                    let yr_bytes = (cur_len as u64) * (GF128_BYTES as u64);
+                    let yr_staging =
+                        ProverScratchPool::acquire_yr_staging(&self.scratch, &self.gpu, yr_bytes);
+                    let mut encoder =
+                        self.gpu
+                            .device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("ligerito_read_yr_encoder"),
+                            });
+                    encoder.copy_buffer_to_buffer(&v_cur, 0, &yr_staging, 0, yr_bytes);
+                    self.gpu.queue.submit(Some(encoder.finish()));
 
-                let yr_raw =
-                    super::commit::read_staging_buffer(&self.gpu.device, &yr_staging, yr_bytes)
-                        .await?;
-                let yr: Vec<U> = bytemuck::pod_collect_to_vec(&yr_raw);
+                    read_staging_with(&self.gpu.device, &yr_staging, yr_bytes, |yr_raw| {
+                        bytemuck::pod_collect_to_vec(yr_raw)
+                    })
+                    .await?
+                };
 
                 fs.absorb_elems(&yr);
                 if grind_bits > 0 {
@@ -1737,7 +1933,7 @@ impl WebGpuProver {
                 sumcheck_transcript.push(coeffs);
                 rs.push(r);
 
-                if round_idx + 1 < k_i {
+                if round_idx + 1 < k_i || i == config.recursive_steps - 1 {
                     pending_fold = Some((half_len, r));
                 } else {
                     self.dispatch_fold_lsb_pair(&v_cur, &b_cur, &v_next, &b_next, half_len, r)?;
@@ -1750,23 +1946,35 @@ impl WebGpuProver {
             let rows = wtns_prev.num_rows();
 
             if i == config.recursive_steps - 1 {
-                // Final round: read back ONLY the tiny `yr` vector (`cur_len` elements).
-                let yr_bytes = (cur_len as u64) * (GF128_BYTES as u64);
-                let yr_staging =
-                    ProverScratchPool::acquire_yr_staging(&self.scratch, &self.gpu, yr_bytes);
-                let mut encoder =
-                    self.gpu
-                        .device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("ligerito_read_yr_encoder"),
-                        });
-                encoder.copy_buffer_to_buffer(&v_cur, 0, &yr_staging, 0, yr_bytes);
-                self.gpu.queue.submit(Some(encoder.finish()));
+                // Final round: batch pending fold + `yr` staging copy in a single submit.
+                let yr: Vec<U> = if let Some((fold_half_len, fold_r)) = pending_fold.take() {
+                    self.fold_and_read_yr_async(
+                        &v_cur,
+                        &b_cur,
+                        &v_next,
+                        &b_next,
+                        fold_half_len,
+                        fold_r,
+                    )
+                    .await?
+                } else {
+                    let yr_bytes = (cur_len as u64) * (GF128_BYTES as u64);
+                    let yr_staging =
+                        ProverScratchPool::acquire_yr_staging(&self.scratch, &self.gpu, yr_bytes);
+                    let mut encoder =
+                        self.gpu
+                            .device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("ligerito_read_yr_encoder"),
+                            });
+                    encoder.copy_buffer_to_buffer(&v_cur, 0, &yr_staging, 0, yr_bytes);
+                    self.gpu.queue.submit(Some(encoder.finish()));
 
-                let yr_raw =
-                    super::commit::read_staging_buffer(&self.gpu.device, &yr_staging, yr_bytes)
-                        .await?;
-                let yr: Vec<U> = bytemuck::pod_collect_to_vec(&yr_raw);
+                    read_staging_with(&self.gpu.device, &yr_staging, yr_bytes, |yr_raw| {
+                        bytemuck::pod_collect_to_vec(yr_raw)
+                    })
+                    .await?
+                };
 
                 fs.absorb_elems(&yr);
                 let queries = fs.get_distinct_queries(rows, config.num_queries);
@@ -1848,28 +2056,21 @@ impl WebGpuProver {
         out_v: &Buffer,
     ) -> Result<(), GpuError> {
         let eq = eq_table_lsb(rho);
-        let eq_buf = self
-            .gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ligerito_eq_table"),
-                contents: bytemuck::cast_slice(&eq),
-                usage: BufferUsages::STORAGE,
-            });
+        let eq_buf =
+            ProverScratchPool::acquire_eq_buf(&self.scratch, &self.gpu, bytemuck::cast_slice(&eq));
         let params = LiftParams {
             num_rows: num_rows as u32,
             num_cols: num_cols as u32,
             _pad0: 0,
             _pad1: 0,
         };
-        let params_buf = self
-            .gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ligerito_lift_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: BufferUsages::UNIFORM,
-            });
+        let params_buf = ProverScratchPool::acquire_uniform(
+            &self.scratch,
+            &self.gpu,
+            3,
+            bytemuck::bytes_of(&params),
+        );
+        let param_size = NonZeroU64::new(core::mem::size_of::<LiftParams>() as u64);
 
         let (wx, wy) = self.gpu.limits.dispatch_2d(num_rows as u64)?;
         let mut encoder = self
@@ -1902,7 +2103,11 @@ impl WebGpuProver {
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: params_buf.as_entire_binding(),
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &*params_buf,
+                            offset: 0,
+                            size: param_size,
+                        }),
                     },
                 ],
             });
@@ -1932,7 +2137,11 @@ impl WebGpuProver {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: params_buf.as_entire_binding(),
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &*params_buf,
+                            offset: 0,
+                            size: param_size,
+                        }),
                     },
                 ],
             });
@@ -1961,22 +2170,12 @@ impl WebGpuProver {
         beta: U,
         basis_buf: &Buffer,
     ) -> Result<(), GpuError> {
-        let sks_buf = self
-            .gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ligerito_sks_x_lifted"),
-                contents: bytemuck::cast_slice(sks_x_lifted),
-                usage: BufferUsages::STORAGE,
-            });
-        let alpha_buf = self
-            .gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ligerito_alpha_pows"),
-                contents: bytemuck::cast_slice(alpha_pows),
-                usage: BufferUsages::STORAGE,
-            });
+        let (sks_buf, alpha_buf) = ProverScratchPool::acquire_induce_scratch(
+            &self.scratch,
+            &self.gpu,
+            bytemuck::cast_slice(sks_x_lifted),
+            bytemuck::cast_slice(alpha_pows),
+        );
         let beta_words: [u32; 4] = *bytemuck::from_bytes(bytemuck::bytes_of(&beta));
         let params = InduceParams {
             basis_len: basis_len as u32,
@@ -1985,14 +2184,13 @@ impl WebGpuProver {
             glue_mode: u32::from(glue),
             beta: beta_words,
         };
-        let params_buf = self
-            .gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ligerito_induce_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: BufferUsages::UNIFORM,
-            });
+        let params_buf = ProverScratchPool::acquire_uniform(
+            &self.scratch,
+            &self.gpu,
+            4,
+            bytemuck::bytes_of(&params),
+        );
+        let param_size = NonZeroU64::new(core::mem::size_of::<InduceParams>() as u64);
 
         let bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ligerito_induce_basis_bg"),
@@ -2012,7 +2210,11 @@ impl WebGpuProver {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: params_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &*params_buf,
+                        offset: 0,
+                        size: param_size,
+                    }),
                 },
             ],
         });
@@ -2066,36 +2268,50 @@ impl WebGpuProver {
         );
         let param_size = NonZeroU64::new(core::mem::size_of::<SumcheckParams>() as u64);
 
-        let bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ligerito_sumcheck_reduce_bg"),
-            layout: &self.pipelines.sumcheck_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: v_cur.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: b_cur.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: partials_gpu.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: unused_b_dst.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &*params_buf,
-                        offset: 0,
-                        size: param_size,
-                    }),
-                },
-            ],
-        });
+        let bg = {
+            let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            let orient = guard.reduce_orientation(v_cur, b_cur, unused_b_dst);
+            if let Some(cached) = orient.and_then(|idx| guard.sumcheck_reduce_bgs[idx].as_ref()) {
+                Arc::clone(cached)
+            } else {
+                let created = Arc::new(self.gpu.device.create_bind_group(
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("ligerito_sumcheck_reduce_bg"),
+                        layout: &self.pipelines.sumcheck_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: v_cur.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: b_cur.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: partials_gpu.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: unused_b_dst.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &*params_buf,
+                                    offset: 0,
+                                    size: param_size,
+                                }),
+                            },
+                        ],
+                    },
+                ));
+                if let Some(idx) = orient {
+                    guard.sumcheck_reduce_bgs[idx] = Some(Arc::clone(&created));
+                }
+                created
+            }
+        };
 
         let mut encoder = self
             .gpu
@@ -2109,23 +2325,70 @@ impl WebGpuProver {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipelines.sumcheck_round_reduce);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, bg.as_ref(), &[]);
             pass.dispatch_workgroups(wx, wy, 1);
         }
         encoder.copy_buffer_to_buffer(&partials_gpu, 0, &partials_staging, 0, read_bytes);
         self.gpu.queue.submit(Some(encoder.finish()));
 
-        let raw =
-            super::commit::read_staging_buffer(&self.gpu.device, &partials_staging, read_bytes)
-                .await?;
-        let partials: Vec<U> = bytemuck::pod_collect_to_vec(&raw);
-        let (mut s0, mut s1, mut s2) = (U::zero(), U::zero(), U::zero());
-        for triple in partials.chunks_exact(3) {
-            s0 = s0.add(&triple[0]);
-            s1 = s1.add(&triple[1]);
-            s2 = s2.add(&triple[2]);
+        read_staging_with(&self.gpu.device, &partials_staging, read_bytes, |bytes| {
+            reduce_sumcheck_partials::<U>(bytes)
+        })
+        .await
+    }
+
+    fn get_or_create_fold_bg(
+        &self,
+        v_src: &Buffer,
+        b_src: &Buffer,
+        v_dst: &Buffer,
+        b_dst: &Buffer,
+        params_buf: &Buffer,
+        param_size: Option<NonZeroU64>,
+    ) -> Arc<wgpu::BindGroup> {
+        let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let orient = guard.ping_pong_orientation(v_src, b_src, v_dst, b_dst);
+        if let Some(idx) = orient {
+            if let Some(cached) = guard.fold_bgs[idx].as_ref() {
+                return Arc::clone(cached);
+            }
         }
-        Ok((s0, s1, s2))
+        let created = Arc::new(self.gpu.device.create_bind_group(
+            &wgpu::BindGroupDescriptor {
+                label: Some("ligerito_fold_bg"),
+                layout: &self.pipelines.sumcheck_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: v_src.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: b_src.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: v_dst.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: b_dst.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: params_buf,
+                            offset: 0,
+                            size: param_size,
+                        }),
+                    },
+                ],
+            },
+        ));
+        if let Some(idx) = orient {
+            guard.fold_bgs[idx] = Some(Arc::clone(&created));
+        }
+        created
     }
 
     fn dispatch_fold_lsb_pair<U: BinaryFieldElement + Pod>(
@@ -2154,37 +2417,7 @@ impl WebGpuProver {
             bytemuck::bytes_of(&params),
         );
         let param_size = NonZeroU64::new(core::mem::size_of::<SumcheckParams>() as u64);
-
-        let bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ligerito_fold_bg"),
-            layout: &self.pipelines.sumcheck_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: v_src.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: b_src.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: v_dst.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: b_dst.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &*params_buf,
-                        offset: 0,
-                        size: param_size,
-                    }),
-                },
-            ],
-        });
+        let bg = self.get_or_create_fold_bg(v_src, b_src, v_dst, b_dst, &params_buf, param_size);
 
         let mut encoder = self
             .gpu
@@ -2198,11 +2431,69 @@ impl WebGpuProver {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipelines.fold_lsb_pair);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, bg.as_ref(), &[]);
             pass.dispatch_workgroups(wx, wy, 1);
         }
         self.gpu.queue.submit(Some(encoder.finish()));
         Ok(())
+    }
+
+    /// Batch the final round's `fold_lsb_pair` compute pass and the `yr`
+    /// copy-to-staging readback into a single `CommandEncoder` and `queue.submit`.
+    #[allow(clippy::too_many_arguments)]
+    async fn fold_and_read_yr_async<U: BinaryFieldElement + Pod>(
+        &self,
+        v_src: &Buffer,
+        b_src: &Buffer,
+        v_dst: &Buffer,
+        b_dst: &Buffer,
+        half_len: usize,
+        challenge: U,
+    ) -> Result<Vec<U>, GpuError> {
+        let total_wg = sumcheck_fold_workgroups(half_len as u64);
+        let (wx, wy) = dispatch_2d_workgroups(&self.gpu.limits, total_wg)?;
+        let challenge_words: [u32; 4] = *bytemuck::from_bytes(bytemuck::bytes_of(&challenge));
+        let params = SumcheckParams {
+            half_len: half_len as u32,
+            grid_x: wx,
+            _pad1: 0,
+            _pad2: 0,
+            challenge: challenge_words,
+        };
+        let params_buf = ProverScratchPool::acquire_uniform(
+            &self.scratch,
+            &self.gpu,
+            1,
+            bytemuck::bytes_of(&params),
+        );
+        let param_size = NonZeroU64::new(core::mem::size_of::<SumcheckParams>() as u64);
+        let bg = self.get_or_create_fold_bg(v_src, b_src, v_dst, b_dst, &params_buf, param_size);
+
+        let yr_bytes = (half_len as u64) * (GF128_BYTES as u64);
+        let yr_staging = ProverScratchPool::acquire_yr_staging(&self.scratch, &self.gpu, yr_bytes);
+
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ligerito_fold_and_read_yr_encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fold_lsb_pair"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.fold_lsb_pair);
+            pass.set_bind_group(0, bg.as_ref(), &[]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+        encoder.copy_buffer_to_buffer(v_dst, 0, &yr_staging, 0, yr_bytes);
+        self.gpu.queue.submit(Some(encoder.finish()));
+
+        read_staging_with(&self.gpu.device, &yr_staging, yr_bytes, |raw| {
+            bytemuck::pod_collect_to_vec(raw)
+        })
+        .await
     }
 
     async fn read_pair_from_gpu_async<U: BinaryFieldElement + Pod>(
@@ -2225,12 +2516,13 @@ impl WebGpuProver {
         encoder.copy_buffer_to_buffer(b_cur, 0, &staging, single_bytes, single_bytes);
         self.gpu.queue.submit(Some(encoder.finish()));
 
-        let raw =
-            super::commit::read_staging_buffer(&self.gpu.device, &staging, total_bytes).await?;
         let half = single_bytes as usize;
-        let v_host: Vec<U> = bytemuck::pod_collect_to_vec(&raw[..half]);
-        let b_host: Vec<U> = bytemuck::pod_collect_to_vec(&raw[half..]);
-        Ok((v_host, b_host))
+        read_staging_with(&self.gpu.device, &staging, total_bytes, |raw| {
+            let v_host: Vec<U> = bytemuck::pod_collect_to_vec(&raw[..half]);
+            let b_host: Vec<U> = bytemuck::pod_collect_to_vec(&raw[half..]);
+            (v_host, b_host)
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2269,40 +2561,54 @@ impl WebGpuProver {
         );
         let param_size = NonZeroU64::new(core::mem::size_of::<SumcheckParams>() as u64);
 
-        let bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ligerito_fold_and_reduce_bg"),
-            layout: &self.pipelines.sumcheck_fused_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: v_src.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: b_src.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: v_dst.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: b_dst.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &*params_buf,
-                        offset: 0,
-                        size: param_size,
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: partials_gpu.as_entire_binding(),
-                },
-            ],
-        });
+        let bg = {
+            let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            let orient = guard.ping_pong_orientation(v_src, b_src, v_dst, b_dst);
+            if let Some(cached) = orient.and_then(|idx| guard.fold_and_reduce_bgs[idx].as_ref()) {
+                Arc::clone(cached)
+            } else {
+                let created = Arc::new(self.gpu.device.create_bind_group(
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("ligerito_fold_and_reduce_bg"),
+                        layout: &self.pipelines.sumcheck_fused_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: v_src.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: b_src.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: v_dst.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: b_dst.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &*params_buf,
+                                    offset: 0,
+                                    size: param_size,
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: partials_gpu.as_entire_binding(),
+                            },
+                        ],
+                    },
+                ));
+                if let Some(idx) = orient {
+                    guard.fold_and_reduce_bgs[idx] = Some(Arc::clone(&created));
+                }
+                created
+            }
+        };
 
         let mut encoder = self
             .gpu
@@ -2316,23 +2622,16 @@ impl WebGpuProver {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipelines.fold_and_sumcheck_round_reduce);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, bg.as_ref(), &[]);
             pass.dispatch_workgroups(wx, wy, 1);
         }
         encoder.copy_buffer_to_buffer(&partials_gpu, 0, &partials_staging, 0, read_bytes);
         self.gpu.queue.submit(Some(encoder.finish()));
 
-        let raw =
-            super::commit::read_staging_buffer(&self.gpu.device, &partials_staging, read_bytes)
-                .await?;
-        let partials: Vec<U> = bytemuck::pod_collect_to_vec(&raw);
-        let (mut s0, mut s1, mut s2) = (U::zero(), U::zero(), U::zero());
-        for triple in partials.chunks_exact(3) {
-            s0 = s0.add(&triple[0]);
-            s1 = s1.add(&triple[1]);
-            s2 = s2.add(&triple[2]);
-        }
-        Ok((s0, s1, s2))
+        read_staging_with(&self.gpu.device, &partials_staging, read_bytes, |bytes| {
+            reduce_sumcheck_partials::<U>(bytes)
+        })
+        .await
     }
 }
 

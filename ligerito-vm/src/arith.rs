@@ -105,12 +105,16 @@ fn alloc_bits_n(cs: &mut Cs, value: u32, width: usize) -> Vec<Var> {
     (0..width).map(|i| cs.alloc_bit(bit_of(value, i))).collect()
 }
 
-/// Pack a bit slice shifted left by `offset` bits in the `GF(2^128)` monomial basis.
-fn pack_bits_shifted(bits: &[Var], offset: usize) -> Lin {
-    let mut lin = Lin::zero();
-    for (i, &b) in bits.iter().enumerate() {
+/// Pack two equal-length bit slices shifted left by `offset` bits into a single `Lin`.
+fn pack_pair_shifted(a: &[Var], b: &[Var], offset: usize) -> Lin {
+    let mut lin = Lin(Vec::with_capacity(a.len() + b.len()));
+    for (i, &v) in a.iter().enumerate() {
         debug_assert!(offset + i < 128);
-        lin.0.push((b, F::from(1u128 << (offset + i))));
+        lin.0.push((v, F::from(1u128 << (offset + i))));
+    }
+    for (i, &v) in b.iter().enumerate() {
+        debug_assert!(offset + i < 128);
+        lin.0.push((v, F::from(1u128 << (offset + i))));
     }
     lin
 }
@@ -248,17 +252,28 @@ fn ripple_add_sub(
         let next_c = (av && bv) || (c_val && (av ^ bv));
 
         let s_var = cs.alloc(if sv { F::one() } else { F::zero() });
-        let b_eff = Lin::var(b_bits[i]).add(sub_lin);
+        let mut b_eff = Lin(Vec::with_capacity(1 + sub_lin.0.len()));
+        b_eff.0.push((b_bits[i], F::one()));
+        b_eff.0.extend_from_slice(&sub_lin.0);
         // s = a + b_eff + c
-        cs.enforce_eq(Lin::var(s_var), Lin::var(a_bits[i]).add(&b_eff).add(&c_lin));
+        let mut s_rhs = Lin(Vec::with_capacity(1 + b_eff.0.len() + c_lin.0.len()));
+        s_rhs.0.push((a_bits[i], F::one()));
+        s_rhs.0.extend_from_slice(&b_eff.0);
+        s_rhs.0.extend_from_slice(&c_lin.0);
+        cs.enforce_eq(Lin::var(s_var), s_rhs);
 
         let nc_var = cs.alloc(if next_c { F::one() } else { F::zero() });
         // MAJ(a, b_eff, c) = (a + c) * (b_eff + c) + c
-        cs.constrain(
-            Lin::var(a_bits[i]).add(&c_lin),
-            b_eff.add(&c_lin),
-            Lin::var(nc_var).add(&c_lin),
-        );
+        let mut ac = Lin(Vec::with_capacity(1 + c_lin.0.len()));
+        ac.0.push((a_bits[i], F::one()));
+        ac.0.extend_from_slice(&c_lin.0);
+        let mut bc = Lin(Vec::with_capacity(b_eff.0.len() + c_lin.0.len()));
+        bc.0.extend_from_slice(&b_eff.0);
+        bc.0.extend_from_slice(&c_lin.0);
+        let mut ncc = Lin(Vec::with_capacity(1 + c_lin.0.len()));
+        ncc.0.push((nc_var, F::one()));
+        ncc.0.extend_from_slice(&c_lin.0);
+        cs.constrain(ac, bc, ncc);
 
         sum_bits[i] = s_var;
         c_val = next_c;
@@ -282,16 +297,22 @@ fn ripple_add_32(cs: &mut Cs, a_bits: &[Var; 32], a_val: u32, b_bits: &[Var; 32]
         let sv = av ^ bv ^ c_val;
         let next_c = (av && bv) || (c_val && (av ^ bv));
         let s_var = cs.alloc(if sv { F::one() } else { F::zero() });
-        cs.enforce_eq(
-            Lin::var(s_var),
-            Lin::var(a_bits[i]).add_var(b_bits[i]).add(&c_lin),
-        );
+        let mut s_rhs = Lin(Vec::with_capacity(2 + c_lin.0.len()));
+        s_rhs.0.push((a_bits[i], F::one()));
+        s_rhs.0.push((b_bits[i], F::one()));
+        s_rhs.0.extend_from_slice(&c_lin.0);
+        cs.enforce_eq(Lin::var(s_var), s_rhs);
         let nc_var = cs.alloc(if next_c { F::one() } else { F::zero() });
-        cs.constrain(
-            Lin::var(a_bits[i]).add(&c_lin),
-            Lin::var(b_bits[i]).add(&c_lin),
-            Lin::var(nc_var).add(&c_lin),
-        );
+        let mut ac = Lin(Vec::with_capacity(1 + c_lin.0.len()));
+        ac.0.push((a_bits[i], F::one()));
+        ac.0.extend_from_slice(&c_lin.0);
+        let mut bc = Lin(Vec::with_capacity(1 + c_lin.0.len()));
+        bc.0.push((b_bits[i], F::one()));
+        bc.0.extend_from_slice(&c_lin.0);
+        let mut ncc = Lin(Vec::with_capacity(1 + c_lin.0.len()));
+        ncc.0.push((nc_var, F::one()));
+        ncc.0.extend_from_slice(&c_lin.0);
+        cs.constrain(ac, bc, ncc);
         sum_bits[i] = s_var;
         c_val = next_c;
         c_lin = Lin::var(nc_var);
@@ -349,9 +370,9 @@ fn alloc_is_zero(cs: &mut Cs, x: Var) -> Var {
 /// Sum of one-hot opcode selectors (linear combination with coefficient 1 each).
 #[inline]
 fn op_sum(sel_op: &[Var; NUM_RV32I_OPCODES], ops: &[usize]) -> Lin {
-    let mut l = Lin::zero();
+    let mut l = Lin(Vec::with_capacity(ops.len()));
     for &op in ops {
-        l = l.add_var(sel_op[op]);
+        l.0.push((sel_op[op], F::one()));
     }
     l
 }
@@ -413,14 +434,20 @@ pub fn synthesize_phase1(
         // Exact one-hot ROM selector tied to `pc_bits`.
         let pc_idx = (pc_val.wrapping_sub(program.base_pc) / 4) as usize;
         let mut sel_pc = Vec::with_capacity(num_prog);
-        let mut rom_pc_lin = Lin::zero();
-        let mut rom_word_lin = Lin::zero();
+        let mut rom_pc_lin = Lin(Vec::with_capacity(num_prog));
+        let mut rom_word_lin = Lin(Vec::with_capacity(num_prog));
         for i in 0..num_prog {
             let active = rec.is_some() && pc_idx == i;
             let s = cs.alloc_bit(active);
             sel_pc.push(s);
-            rom_pc_lin = rom_pc_lin.add_scaled(s, rom_pcs[i]);
-            rom_word_lin = rom_word_lin.add_scaled(s, rom_words[i]);
+            let rpc = rom_pcs[i];
+            if rpc != F::zero() {
+                rom_pc_lin.0.push((s, rpc));
+            }
+            let rwd = rom_words[i];
+            if rwd != F::zero() {
+                rom_word_lin.0.push((s, rwd));
+            }
         }
         cs.enforce_one_hot(&sel_pc);
         cs.enforce_eq(Lin::var(pc_var), rom_pc_lin);
@@ -436,11 +463,14 @@ pub fn synthesize_phase1(
         let imm_u32 = decoded.map_or(0, |d| d.imm);
 
         let mut sel_op = [0usize; NUM_RV32I_OPCODES];
-        let mut op_enc_lin = Lin::zero();
+        let mut op_enc_lin = Lin(Vec::with_capacity(NUM_RV32I_OPCODES + 5 + 5 + 5 + 32));
         for k in 0..NUM_RV32I_OPCODES {
             let s = cs.alloc_bit(rec.is_some() && op_idx == k);
             sel_op[k] = s;
-            op_enc_lin = op_enc_lin.add_scaled(s, fe(k as u128));
+            let kc = fe(k as u128);
+            if kc != F::zero() {
+                op_enc_lin.0.push((s, kc));
+            }
         }
         cs.enforce_one_hot(&sel_op);
 
@@ -449,12 +479,19 @@ pub fn synthesize_phase1(
         let rs2_bits_v = alloc_bits_n(cs, rs2_u8 as u32, 5);
         let imm_bits_v = cs.alloc_u32_bits(imm_u32);
 
-        let decoded_enc = op_enc_lin
-            .add(&pack_bits_shifted(&rd_bits_v, 6))
-            .add(&pack_bits_shifted(&rs1_bits_v, 11))
-            .add(&pack_bits_shifted(&rs2_bits_v, 16))
-            .add(&pack_bits_shifted(&imm_bits_v, 21));
-        cs.enforce_eq(Lin::var(instr_word), decoded_enc);
+        for (i, &b) in rd_bits_v.iter().enumerate() {
+            op_enc_lin.0.push((b, F::from(1u128 << (6 + i))));
+        }
+        for (i, &b) in rs1_bits_v.iter().enumerate() {
+            op_enc_lin.0.push((b, F::from(1u128 << (11 + i))));
+        }
+        for (i, &b) in rs2_bits_v.iter().enumerate() {
+            op_enc_lin.0.push((b, F::from(1u128 << (16 + i))));
+        }
+        for (i, &b) in imm_bits_v.iter().enumerate() {
+            op_enc_lin.0.push((b, F::from(1u128 << (21 + i))));
+        }
+        cs.enforce_eq(Lin::var(instr_word), op_enc_lin);
 
         // Native weighted gas metering (allocated AFTER sel_pc / sel_op to preserve cycle-0 slot indices).
         let (gas_bits, gas_before_u32) = match prev_gas_bits {
@@ -537,15 +574,17 @@ pub fn synthesize_phase1(
             );
         }
         let halt_now = cs.mul(live_lin, Lin::var(sel_op[OP_HALT]).add_var(oog_now));
-        let next_halted = cs.alloc(
-            Lin::var(halted_var)
-                .add_var(halt_now)
-                .eval(&cs.values),
-        );
+        let next_halted = cs.alloc(if cs.witness_present {
+            cs.values[halted_var].add(&cs.values[halt_now])
+        } else {
+            F::zero()
+        });
         cs.enforce_eq(Lin::var(next_halted), Lin::var(halted_var).add_var(halt_now));
-        let next_oog = cs.alloc(
-            Lin::var(oog_var).add_var(oog_now).eval(&cs.values),
-        );
+        let next_oog = cs.alloc(if cs.witness_present {
+            cs.values[oog_var].add(&cs.values[oog_now])
+        } else {
+            F::zero()
+        });
         cs.enforce_eq(Lin::var(next_oog), Lin::var(oog_var).add_var(oog_now));
 
         prev_gas_bits = Some(next_gas_bits);
@@ -620,7 +659,11 @@ pub fn synthesize_phase1(
                 OP_JALR, OP_LW, OP_LB, OP_LH, OP_LBU, OP_LHU, OP_SW, OP_SB, OP_SH,
             ],
         );
-        let use_imm_var = cs.alloc(use_imm_lin.eval(&cs.values));
+        let use_imm_var = cs.alloc(if cs.witness_present {
+            use_imm_lin.eval(&cs.values)
+        } else {
+            F::zero()
+        });
         cs.enforce_eq(Lin::var(use_imm_var), use_imm_lin);
         let use_imm_b = rec.is_some()
             && matches!(
@@ -716,7 +759,11 @@ pub fn synthesize_phase1(
 
         // 7. Unified 5-stage barrel shifter (SLL, SRL, SRA, SLLI, SRLI, SRAI).
         let is_left_lin = op_sum(&sel_op, &[OP_SLL, OP_SLLI]);
-        let is_left = cs.alloc(is_left_lin.eval(&cs.values));
+        let is_left = cs.alloc(if cs.witness_present {
+            is_left_lin.eval(&cs.values)
+        } else {
+            F::zero()
+        });
         cs.enforce_eq(Lin::var(is_left), is_left_lin);
         let is_sra_lin = op_sum(&sel_op, &[OP_SRA, OP_SRAI]);
         let fill_bit = cs.mul(is_sra_lin, Lin::var(rs1_bits[31]));
@@ -767,14 +814,23 @@ pub fn synthesize_phase1(
             Lin::var(sel_op[OP_BGEU]),
             lt_unsigned_lin.clone().add_const(F::one()),
         );
-        let take_rel = Lin::var(sel_op[OP_JAL])
-            .add_var(t_beq)
-            .add_var(t_bne)
-            .add_var(t_blt)
-            .add_var(t_bge)
-            .add_var(t_bltu)
-            .add_var(t_bgeu);
-        let take_rel_var = cs.alloc(take_rel.eval(&cs.values));
+        let mut take_rel = Lin(Vec::with_capacity(7));
+        for v in [
+            sel_op[OP_JAL],
+            t_beq,
+            t_bne,
+            t_blt,
+            t_bge,
+            t_bltu,
+            t_bgeu,
+        ] {
+            take_rel.0.push((v, F::one()));
+        }
+        let take_rel_var = cs.alloc(if cs.witness_present {
+            take_rel.eval(&cs.values)
+        } else {
+            F::zero()
+        });
         cs.enforce_eq(Lin::var(take_rel_var), take_rel);
 
         let npc_1 = cs.select(take_rel_var, Lin::var(pc_pimm_val), Lin::var(pc_p4_val));
@@ -876,36 +932,41 @@ pub fn synthesize_phase1(
         );
         let d_sb0 = cs.mul(
             Lin::var(sb_l0),
-            pack_bits_shifted(&rs2_bits[0..8], 0).add(&pack_bits_shifted(&mem_old_bits[0..8], 0)),
+            pack_pair_shifted(&rs2_bits[0..8], &mem_old_bits[0..8], 0),
         );
         let d_sb1 = cs.mul(
             Lin::var(sb_l1),
-            pack_bits_shifted(&rs2_bits[0..8], 8).add(&pack_bits_shifted(&mem_old_bits[8..16], 8)),
+            pack_pair_shifted(&rs2_bits[0..8], &mem_old_bits[8..16], 8),
         );
         let d_sb2 = cs.mul(
             Lin::var(sb_l2),
-            pack_bits_shifted(&rs2_bits[0..8], 16).add(&pack_bits_shifted(&mem_old_bits[16..24], 16)),
+            pack_pair_shifted(&rs2_bits[0..8], &mem_old_bits[16..24], 16),
         );
         let d_sb3 = cs.mul(
             Lin::var(sb_l3),
-            pack_bits_shifted(&rs2_bits[0..8], 24).add(&pack_bits_shifted(&mem_old_bits[24..32], 24)),
+            pack_pair_shifted(&rs2_bits[0..8], &mem_old_bits[24..32], 24),
         );
         let d_sh0 = cs.mul(
             Lin::var(sh_lo),
-            pack_bits_shifted(&rs2_bits[0..16], 0).add(&pack_bits_shifted(&mem_old_bits[0..16], 0)),
+            pack_pair_shifted(&rs2_bits[0..16], &mem_old_bits[0..16], 0),
         );
         let d_sh1 = cs.mul(
             Lin::var(sh_hi),
-            pack_bits_shifted(&rs2_bits[0..16], 16).add(&pack_bits_shifted(&mem_old_bits[16..32], 16)),
+            pack_pair_shifted(&rs2_bits[0..16], &mem_old_bits[16..32], 16),
         );
-        let mem_new_lin = Lin::var(mem_old_val)
-            .add_var(d_sw)
-            .add_var(d_sb0)
-            .add_var(d_sb1)
-            .add_var(d_sb2)
-            .add_var(d_sb3)
-            .add_var(d_sh0)
-            .add_var(d_sh1);
+        let mut mem_new_lin = Lin(Vec::with_capacity(8));
+        for v in [
+            mem_old_val,
+            d_sw,
+            d_sb0,
+            d_sb1,
+            d_sb2,
+            d_sb3,
+            d_sh0,
+            d_sh1,
+        ] {
+            mem_new_lin.0.push((v, F::one()));
+        }
         let mem_new_val = cs.mul(Lin::var(mem_active), mem_new_lin);
 
         // 10. Dispatch rd_write_val across the mutually exclusive result classes.
@@ -930,20 +991,13 @@ pub fn synthesize_phase1(
         let s_lh = cs.mul(Lin::var(sel_op[OP_LH]), lh_lin);
         let s_lhu = cs.mul(Lin::var(sel_op[OP_LHU]), lhu_lin);
 
-        let rd_write_lin = Lin::var(s_add)
-            .add_var(s_xor)
-            .add_var(s_or)
-            .add_var(s_and)
-            .add_var(s_sh)
-            .add_var(s_slt)
-            .add_var(s_sltu)
-            .add_var(s_lui)
-            .add_var(s_jmp)
-            .add_var(s_lw)
-            .add_var(s_lb)
-            .add_var(s_lbu)
-            .add_var(s_lh)
-            .add_var(s_lhu);
+        let mut rd_write_lin = Lin(Vec::with_capacity(14));
+        for v in [
+            s_add, s_xor, s_or, s_and, s_sh, s_slt, s_sltu, s_lui, s_jmp, s_lw, s_lb, s_lbu,
+            s_lh, s_lhu,
+        ] {
+            rd_write_lin.0.push((v, F::one()));
+        }
 
         let writes_rd_lin = op_sum(
             &sel_op,
@@ -1038,19 +1092,38 @@ fn fingerprint_lin(
     beta: F,
     gamma: F,
 ) -> Lin {
-    addr.add(&val.scale(alpha))
-        .add(&ts.scale(beta))
-        .add_const(gamma)
+    let mut out = Lin(Vec::with_capacity(addr.0.len() + val.0.len() + ts.0.len() + 1));
+    out.0.extend_from_slice(&addr.0);
+    if alpha != F::zero() {
+        for &(v, c) in &val.0 {
+            out.0.push((v, if c == F::one() { alpha } else { c.mul(&alpha) }));
+        }
+    }
+    if beta != F::zero() {
+        for &(v, c) in &ts.0 {
+            out.0.push((v, if c == F::one() { beta } else { c.mul(&beta) }));
+        }
+    }
+    if gamma != F::zero() {
+        out.0.push((ONE, gamma));
+    }
+    out
 }
 
 fn grand_product(cs: &mut Cs, factors: Vec<Lin>) -> Var {
-    let Some((first, rest)) = factors.split_first() else {
+    let mut it = factors.into_iter();
+    let Some(first) = it.next() else {
         return ONE;
     };
-    let mut acc = cs.alloc(first.eval(&cs.values));
-    cs.enforce_eq(Lin::var(acc), first.clone());
-    for f in rest {
-        acc = cs.mul(Lin::var(acc), f.clone());
+    let acc_val = if cs.witness_present {
+        first.eval(&cs.values)
+    } else {
+        F::zero()
+    };
+    let mut acc = cs.alloc(acc_val);
+    cs.enforce_eq(Lin::var(acc), first);
+    for f in it {
+        acc = cs.mul(Lin::var(acc), f);
     }
     acc
 }

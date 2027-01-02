@@ -10,11 +10,12 @@
 //! - n=20: 2.4 KB instead of 2.4 GB
 //! - n=24: 2.4 KB instead of 38 GB
 
+use super::buffers::ScratchBuffer;
 use super::device::GpuDevice;
 use super::shaders;
 use binary_fields::BinaryFieldElement;
 use bytemuck::{Pod, Zeroable};
-use wgpu::{BindGroup, BindGroupLayout, Buffer, BufferUsages, ComputePipeline};
+use wgpu::{BindGroup, BindGroupLayout, BufferUsages, ComputePipeline};
 
 /// Sumcheck parameters
 #[repr(C)]
@@ -34,14 +35,42 @@ pub struct GpuSumcheck {
     device: GpuDevice,
     contribution_pipeline: Option<ComputePipeline>,
     bind_group_layout: Option<BindGroupLayout>,
+    cached_bind_group: Option<BindGroup>,
+    opened_rows_buf: ScratchBuffer,
+    v_challenges_buf: ScratchBuffer,
+    alpha_pows_buf: ScratchBuffer,
+    sorted_queries_buf: ScratchBuffer,
+    contributions_buf: ScratchBuffer,
+    params_buf: ScratchBuffer,
+    staging_buf: ScratchBuffer,
+    flattened_rows_bytes: Vec<u8>,
 }
 
 impl GpuSumcheck {
     pub fn new(device: GpuDevice) -> Self {
+        let ro_storage = BufferUsages::STORAGE | BufferUsages::COPY_DST;
         Self {
             device,
             contribution_pipeline: None,
             bind_group_layout: None,
+            cached_bind_group: None,
+            opened_rows_buf: ScratchBuffer::new(ro_storage, "Opened Rows"),
+            v_challenges_buf: ScratchBuffer::new(ro_storage, "V Challenges"),
+            alpha_pows_buf: ScratchBuffer::new(ro_storage, "Alpha Powers"),
+            sorted_queries_buf: ScratchBuffer::new(ro_storage, "Sorted Queries"),
+            contributions_buf: ScratchBuffer::new(
+                BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+                "Contributions",
+            ),
+            params_buf: ScratchBuffer::new(
+                BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                "Sumcheck Params",
+            ),
+            staging_buf: ScratchBuffer::new(
+                BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                "Sumcheck Staging Buffer",
+            ),
+            flattened_rows_bytes: Vec::new(),
         }
     }
 
@@ -226,7 +255,7 @@ impl GpuSumcheck {
 
     /// GPU: Compute 148 contributions in parallel
     async fn compute_contributions_gpu<T, U>(
-        &self,
+        &mut self,
         n: usize,
         opened_rows: &[Vec<T>],
         v_challenges: &[U],
@@ -240,65 +269,26 @@ impl GpuSumcheck {
         let num_queries = opened_rows.len();
         let k = v_challenges.len();
         let row_size = 1 << k;
+        let elem_bytes = std::mem::size_of::<U>();
 
-        // Flatten opened_rows for GPU
-        let mut flattened_rows: Vec<U> = Vec::with_capacity(num_queries * row_size);
+        // Flatten opened_rows into reusable host byte buffer for GPU upload
+        let flat_bytes_len = num_queries * row_size * elem_bytes;
+        self.flattened_rows_bytes.clear();
+        self.flattened_rows_bytes.reserve(flat_bytes_len);
         for row in opened_rows {
             for &elem in row {
-                flattened_rows.push(U::from(elem));
+                let lifted = U::from(elem);
+                self.flattened_rows_bytes
+                    .extend_from_slice(bytemuck::bytes_of(&lifted));
             }
         }
 
         // Precompute alpha powers
         let alpha_pows = crate::sumcheck_polys::precompute_alpha_powers(alpha, num_queries);
-
-        // Create GPU buffers
-        use wgpu::util::{BufferInitDescriptor, DeviceExt};
-
-        let opened_rows_buffer = self
-            .device
-            .device
-            .create_buffer_init(&BufferInitDescriptor {
-                label: Some("Opened Rows"),
-                contents: bytemuck::cast_slice(&flattened_rows),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            });
-
-        let v_challenges_buffer = self
-            .device
-            .device
-            .create_buffer_init(&BufferInitDescriptor {
-                label: Some("V Challenges"),
-                contents: bytemuck::cast_slice(v_challenges),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            });
-
-        let alpha_pows_buffer = self
-            .device
-            .device
-            .create_buffer_init(&BufferInitDescriptor {
-                label: Some("Alpha Powers"),
-                contents: bytemuck::cast_slice(&alpha_pows),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            });
-
-        let sorted_queries_u32: Vec<u32> = sorted_queries.iter().map(|&q| q as u32).collect();
-        let sorted_queries_buffer = self
-            .device
-            .device
-            .create_buffer_init(&BufferInitDescriptor {
-                label: Some("Sorted Queries"),
-                contents: bytemuck::cast_slice(&sorted_queries_u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            });
-
-        // Output buffer: SMALL! Only num_queries contributions
-        let contributions_buffer = self.device.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Contributions"),
-            size: (num_queries * std::mem::size_of::<U>()) as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let read_bytes = (num_queries * elem_bytes) as u64;
+        let v_challenges_bytes: &[u8] = bytemuck::cast_slice(v_challenges);
+        let alpha_pows_bytes: &[u8] = bytemuck::cast_slice(&alpha_pows);
+        let sorted_queries_bytes = (sorted_queries.len() * std::mem::size_of::<u32>()) as u64;
 
         let params = SumcheckParams {
             n: n as u32,
@@ -306,21 +296,47 @@ impl GpuSumcheck {
             k: k as u32,
             row_size: row_size as u32,
         };
+        let params_bytes = bytemuck::bytes_of(&params);
 
-        let params_buffer = self
-            .device
-            .device
-            .create_buffer_init(&BufferInitDescriptor {
-                label: Some("Params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            });
+        let device = &self.device.device;
+        let queue = &self.device.queue;
 
-        // Create bind group
-        let bind_group = self
-            .device
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
+        // Ensure persistent GPU buffers have sufficient capacity
+        let (opened_rows_buffer, r0) = self
+            .opened_rows_buf
+            .ensure(device, self.flattened_rows_bytes.len() as u64);
+        let (v_challenges_buffer, r1) = self
+            .v_challenges_buf
+            .ensure(device, v_challenges_bytes.len() as u64);
+        let (alpha_pows_buffer, r2) = self
+            .alpha_pows_buf
+            .ensure(device, alpha_pows_bytes.len() as u64);
+        let (sorted_queries_buffer, r3) = self
+            .sorted_queries_buf
+            .ensure(device, sorted_queries_bytes);
+        let (contributions_buffer, r4) = self.contributions_buf.ensure(device, read_bytes);
+        let (params_buffer, r5) = self.params_buf.ensure(device, params_bytes.len() as u64);
+        let (staging_buffer, _) = self.staging_buf.ensure(device, read_bytes);
+
+        // Upload inputs via queue.write_buffer (guaranteed ordered before submit).
+        // `sorted_queries` is unused by sumcheck.wgsl so we keep binding 3 valid
+        // without allocating or uploading a temporary Vec<u32>.
+        if !self.flattened_rows_bytes.is_empty() {
+            queue.write_buffer(opened_rows_buffer, 0, &self.flattened_rows_bytes);
+        }
+        if !v_challenges_bytes.is_empty() {
+            queue.write_buffer(v_challenges_buffer, 0, v_challenges_bytes);
+        }
+        if !alpha_pows_bytes.is_empty() {
+            queue.write_buffer(alpha_pows_buffer, 0, alpha_pows_bytes);
+        }
+        queue.write_buffer(params_buffer, 0, params_bytes);
+
+        // Rebuild cached bind group only when a bound buffer was reallocated
+        let needs_bind_group =
+            r0 || r1 || r2 || r3 || r4 || r5 || self.cached_bind_group.is_none();
+        if needs_bind_group {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Sumcheck V2 Bind Group"),
                 layout: self.bind_group_layout.as_ref().unwrap(),
                 entries: &[
@@ -346,18 +362,23 @@ impl GpuSumcheck {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: params_buffer.as_entire_binding(),
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: params_buffer,
+                            offset: 0,
+                            size: core::num::NonZeroU64::new(
+                                std::mem::size_of::<SumcheckParams>() as u64,
+                            ),
+                        }),
                     },
                 ],
             });
+            self.cached_bind_group = Some(bind_group);
+        }
 
-        // Dispatch compute shader
-        let mut encoder =
-            self.device
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Sumcheck V2 Encoder"),
-                });
+        // Dispatch compute shader and copy output to reusable staging buffer in one encoder
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Sumcheck V2 Encoder"),
+        });
 
         {
             let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -366,38 +387,25 @@ impl GpuSumcheck {
             });
 
             compute_pass.set_pipeline(self.contribution_pipeline.as_ref().unwrap());
-            compute_pass.set_bind_group(0, &bind_group, &[]);
+            compute_pass.set_bind_group(0, self.cached_bind_group.as_ref().unwrap(), &[]);
             compute_pass.dispatch_workgroups(num_queries as u32, 1, 1);
         }
 
-        // Read back contributions
-        let staging_buffer = self.device.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Staging Buffer"),
-            size: (num_queries * std::mem::size_of::<U>()) as u64,
-            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        encoder.copy_buffer_to_buffer(contributions_buffer, 0, staging_buffer, 0, read_bytes);
 
-        encoder.copy_buffer_to_buffer(
-            &contributions_buffer,
-            0,
-            &staging_buffer,
-            0,
-            (num_queries * std::mem::size_of::<U>()) as u64,
-        );
+        queue.submit([encoder.finish()]);
 
-        self.device.queue.submit([encoder.finish()]);
-
-        let buffer_slice = staging_buffer.slice(..);
+        // Slice strictly to `read_bytes` because `staging_buffer` may be oversized from reuse
+        let buffer_slice = staging_buffer.slice(0..read_bytes);
         let (sender, receiver) = futures::channel::oneshot::channel();
         buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
             sender.send(result).ok();
         });
 
         #[cfg(not(target_arch = "wasm32"))]
-        self.device.device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::Maintain::Wait);
         #[cfg(target_arch = "wasm32")]
-        let _ = &self.device.device;
+        let _ = device;
         receiver
             .await
             .map_err(|_| "Failed to receive mapping".to_string())?
