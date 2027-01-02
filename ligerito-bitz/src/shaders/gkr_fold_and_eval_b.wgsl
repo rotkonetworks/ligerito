@@ -9,7 +9,7 @@
 // inline by writing `ONE` to `(p0_out, p1_out)` and evaluating against `ONE` in registers.
 // Concatenated after `ligerito/src/gpu/shaders/binary_field.wgsl`.
 //
-// Workgroup shared memory: 2 * 128 * 16 = 4096 bytes.
+// Workgroup shared memory: (128 + 128 + 32 + 512) * 16 = 12800 bytes (<= 16384 B WebGPU floor).
 
 struct FoldAndEvalBParams {
     l2: u32,
@@ -34,6 +34,39 @@ struct FoldAndEvalBParams {
 
 var<workgroup> sh_s0: array<vec4<u32>, 128>;
 var<workgroup> sh_s2: array<vec4<u32>, 128>;
+var<workgroup> sh_r_base: array<vec4<u32>, 32>;
+var<workgroup> sh_r_lut: array<vec4<u32>, 512>;
+
+// Exact GF(2^128) multiply by x modulo x^128 + x^7 + x^2 + x + 1 (0x87).
+fn gf128_mul_x_mod(v: vec4<u32>) -> vec4<u32> {
+    let mask = 0u - (v.w >> 31u);
+    return vec4<u32>(
+        (v.x << 1u) ^ (0x87u & mask),
+        (v.y << 1u) | (v.x >> 31u),
+        (v.z << 1u) | (v.y >> 31u),
+        (v.w << 1u) | (v.z >> 31u),
+    );
+}
+
+// Branchless 4-bit nibble LUT multiply by uniform params.r_fold (zero multiplies).
+fn mul_r_lut(d: vec4<u32>) -> vec4<u32> {
+    var acc = ZERO;
+    var w0 = d.x;
+    var w1 = d.y;
+    var w2 = d.z;
+    var w3 = d.w;
+    for (var k: u32 = 0u; k < 8u; k += 1u) {
+        acc ^= sh_r_lut[(k << 4u) | (w0 & 15u)];
+        acc ^= sh_r_lut[((k + 8u) << 4u) | (w1 & 15u)];
+        acc ^= sh_r_lut[((k + 16u) << 4u) | (w2 & 15u)];
+        acc ^= sh_r_lut[((k + 24u) << 4u) | (w3 & 15u)];
+        w0 = w0 >> 4u;
+        w1 = w1 >> 4u;
+        w2 = w2 >> 4u;
+        w3 = w3 >> 4u;
+    }
+    return acc;
+}
 
 @compute @workgroup_size(128)
 fn gkr_fold_and_eval_b(
@@ -45,10 +78,35 @@ fn gkr_fold_and_eval_b(
         return;
     }
     let lid = local_id.x;
+
+    // Build shared-memory 4-bit nibble LUT for params.r_fold (uniform control flow).
+    if (lid == 0u) {
+        var cur = params.r_fold;
+        for (var k: u32 = 0u; k < 32u; k += 1u) {
+            sh_r_base[k] = cur;
+            cur = gf128_mul_x_mod(gf128_mul_x_mod(gf128_mul_x_mod(gf128_mul_x_mod(cur))));
+        }
+    }
+    workgroupBarrier();
+
+    for (var i: u32 = 0u; i < 4u; i += 1u) {
+        let lut_idx = lid + i * 128u;
+        let k = lut_idx >> 4u;
+        let nib = lut_idx & 15u;
+        let x0 = sh_r_base[k];
+        let x1 = gf128_mul_x_mod(x0);
+        let x2 = gf128_mul_x_mod(x1);
+        let x3 = gf128_mul_x_mod(x2);
+        sh_r_lut[lut_idx] = select(ZERO, x0, (nib & 1u) != 0u)
+                          ^ select(ZERO, x1, (nib & 2u) != 0u)
+                          ^ select(ZERO, x2, (nib & 4u) != 0u)
+                          ^ select(ZERO, x3, (nib & 8u) != 0u);
+    }
+    workgroupBarrier();
+
     let l2 = params.l2;
     let s = params.stride;
     let off1 = s - 1u;
-    let r_fold = params.r_fold;
 
     let row0 = 2u * br;
     let row1 = 2u * br + 1u;
@@ -75,8 +133,8 @@ fn gkr_fold_and_eval_b(
         let in_a01 = p0_in[ra01 + c];
         let in_b00 = p1_in[rb00 + c];
         let in_b01 = p1_in[rb01 + c];
-        let a0 = in_a00 ^ gf128_mul(in_a00 ^ in_a01, r_fold);
-        let b0 = in_b00 ^ gf128_mul(in_b00 ^ in_b01, r_fold);
+        let a0 = in_a00 ^ mul_r_lut(in_a00 ^ in_a01);
+        let b0 = in_b00 ^ mul_r_lut(in_b00 ^ in_b01);
         p0_out[out0 + c] = a0;
         p1_out[out0 + c] = b0;
 
@@ -87,8 +145,8 @@ fn gkr_fold_and_eval_b(
             let in_a11 = p0_in[ra11 + c];
             let in_b10 = p1_in[rb10 + c];
             let in_b11 = p1_in[rb11 + c];
-            a1 = in_a10 ^ gf128_mul(in_a10 ^ in_a11, r_fold);
-            b1 = in_b10 ^ gf128_mul(in_b10 ^ in_b11, r_fold);
+            a1 = in_a10 ^ mul_r_lut(in_a10 ^ in_a11);
+            b1 = in_b10 ^ mul_r_lut(in_b10 ^ in_b11);
             p0_out[out1 + c] = a1;
             p1_out[out1 + c] = b1;
         } else if (pad_row1) {
