@@ -28,7 +28,10 @@ use crate::{
     data_structures::finalize,
     eval_proof::{absorb_claims, absorb_linear_claims, EvalClaim, EvalSumcheckRound, LinearClaim},
     ligero::ligero_commit,
-    sumcheck_polys::{fold_lsb_in_place, precompute_alpha_powers, product_round_coeffs, tensorized_dot_product},
+    sumcheck_polys::{
+        fold_lsb_in_place, fold_lsb_into_fast, precompute_alpha_powers, product_round_coeffs_fast,
+        tensorized_dot_product,
+    },
     transcript::{FiatShamir, Transcript, QUERY_GRIND_DOMAIN},
     utils::{eq_table_lsb, eval_sk_at_vks, partial_eval_lift},
     FinalLigeroProof, FinalizedLigeritoProof, GrindedLigeritoProof, LigeritoError, LigeritoProof,
@@ -814,13 +817,10 @@ impl WebGpuProver {
             });
             let basis = match eval_residual {
                 None => b_0,
-                Some(q_res) => {
+                Some(mut q_res) => {
                     let beta = fs.get_challenge::<U>();
+                    axpy_in_place(&mut q_res, &b_0, beta);
                     q_res
-                        .iter()
-                        .zip(&b_0)
-                        .map(|(qi, bi)| qi.add(&beta.mul(bi)))
-                        .collect()
                 }
             };
             let finalized = finish_recursive_on_cpu_grinded_async(
@@ -1233,7 +1233,7 @@ impl WebGpuProver {
                 let (s0, s1, s2) = if active_rows.len() >= 16 {
                     active_rows
                         .par_iter()
-                        .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                        .map(|(_, v_row, q_row)| product_round_coeffs_fast(v_row, q_row))
                         .reduce(
                             || (U::zero(), U::zero(), U::zero()),
                             |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
@@ -1241,7 +1241,7 @@ impl WebGpuProver {
                 } else {
                     active_rows
                         .iter()
-                        .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                        .map(|(_, v_row, q_row)| product_round_coeffs_fast(v_row, q_row))
                         .fold((U::zero(), U::zero(), U::zero()), |a, b| {
                             (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
                         })
@@ -1249,7 +1249,7 @@ impl WebGpuProver {
                 #[cfg(not(feature = "parallel"))]
                 let (s0, s1, s2) = active_rows
                     .iter()
-                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                    .map(|(_, v_row, q_row)| product_round_coeffs_fast(v_row, q_row))
                     .fold((U::zero(), U::zero(), U::zero()), |a, b| {
                         (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
                     });
@@ -1321,13 +1321,10 @@ impl WebGpuProver {
             });
             let basis = match eval_residual {
                 None => b_0,
-                Some(q_res) => {
+                Some(mut q_res) => {
                     let beta = fs.get_challenge::<U>();
+                    axpy_in_place(&mut q_res, &b_0, beta);
                     q_res
-                        .iter()
-                        .zip(&b_0)
-                        .map(|(qi, bi)| qi.add(&beta.mul(bi)))
-                        .collect()
                 }
             };
             let finalized = finish_recursive_on_cpu_async(
@@ -2149,6 +2146,58 @@ impl WebGpuProver {
     }
 }
 
+/// In-place `dst[i] += scalar * src[i]` using SIMD `axpy_gf128` for GF(2^128)
+/// and rayon parallelism for vectors of length >= 4096.
+fn axpy_in_place<U>(dst: &mut [U], src: &[U], scalar: U)
+where
+    U: BinaryFieldElement + Send + Sync + Pod + 'static,
+{
+    debug_assert_eq!(dst.len(), src.len());
+    if scalar == U::zero() {
+        return;
+    }
+
+    if TypeId::of::<U>() == TypeId::of::<BinaryElem128>() {
+        let dst128: &mut [BinaryElem128] = bytemuck::cast_slice_mut(dst);
+        let src128: &[BinaryElem128] = bytemuck::cast_slice(src);
+        let scalar128 = *bytemuck::from_bytes::<BinaryElem128>(bytemuck::bytes_of(&scalar));
+
+        #[cfg(feature = "parallel")]
+        if dst128.len() >= 4096 {
+            const CHUNK: usize = 2048;
+            dst128
+                .par_chunks_mut(CHUNK)
+                .zip(src128.par_chunks(CHUNK))
+                .for_each(|(dc, sc)| binary_fields::axpy_gf128(dc, sc, scalar128));
+            return;
+        }
+
+        binary_fields::axpy_gf128(dst128, src128, scalar128);
+        return;
+    }
+
+    #[cfg(feature = "parallel")]
+    if dst.len() >= 4096 {
+        const CHUNK: usize = 2048;
+        dst.par_chunks_mut(CHUNK)
+            .zip(src.par_chunks(CHUNK))
+            .for_each(|(dc, sc)| {
+                for (x, y) in dc.iter_mut().zip(sc) {
+                    if *y != U::zero() {
+                        *x = x.add(&scalar.mul(y));
+                    }
+                }
+            });
+        return;
+    }
+
+    for (x, y) in dst.iter_mut().zip(src) {
+        if *y != U::zero() {
+            *x = x.add(&scalar.mul(y));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finish_recursive_on_cpu_grinded_async<T, U>(
     config: &ProverConfig<T, U>,
@@ -2168,16 +2217,25 @@ where
     T: BinaryFieldElement + Send + Sync + Pod + 'static,
     U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
 {
+    let mut v_next = Vec::new();
+    let mut b_next = Vec::new();
     for i in start_step..config.recursive_steps {
         let mut rs = Vec::with_capacity(config.ks[i]);
         for _ in 0..config.ks[i] {
-            let coeffs = product_round_coeffs(&v, &basis);
+            let coeffs = product_round_coeffs_fast(&v, &basis);
             fs.absorb_elem(coeffs.0);
             fs.absorb_elem(coeffs.1);
             fs.absorb_elem(coeffs.2);
             let r = fs.get_challenge::<U>();
-            fold_lsb_in_place(&mut v, r);
-            fold_lsb_in_place(&mut basis, r);
+            if v.len() / 2 >= 4096 {
+                fold_lsb_into_fast(&v, &mut v_next, r);
+                fold_lsb_into_fast(&basis, &mut b_next, r);
+                core::mem::swap(&mut v, &mut v_next);
+                core::mem::swap(&mut basis, &mut b_next);
+            } else {
+                fold_lsb_in_place(&mut v, r);
+                fold_lsb_in_place(&mut basis, r);
+            }
             sumcheck_transcript.push(coeffs);
             rs.push(r);
         }
@@ -2240,11 +2298,7 @@ where
         });
 
         let beta = fs.get_challenge::<U>();
-        basis = basis
-            .iter()
-            .zip(&b)
-            .map(|(x, y)| x.add(&beta.mul(y)))
-            .collect();
+        axpy_in_place(&mut basis, &b, beta);
         wtns_prev = WitnessPrev::Cpu(wtns_next);
     }
 
@@ -2269,16 +2323,25 @@ where
     U: BinaryFieldElement + Send + Sync + From<T> + Pod + 'static,
     F: Transcript,
 {
+    let mut v_next = Vec::new();
+    let mut b_next = Vec::new();
     for i in start_step..config.recursive_steps {
         let mut rs = Vec::with_capacity(config.ks[i]);
         for _ in 0..config.ks[i] {
-            let coeffs = product_round_coeffs(&v, &basis);
+            let coeffs = product_round_coeffs_fast(&v, &basis);
             fs.absorb_elem(coeffs.0);
             fs.absorb_elem(coeffs.1);
             fs.absorb_elem(coeffs.2);
             let r = fs.get_challenge::<U>();
-            fold_lsb_in_place(&mut v, r);
-            fold_lsb_in_place(&mut basis, r);
+            if v.len() / 2 >= 4096 {
+                fold_lsb_into_fast(&v, &mut v_next, r);
+                fold_lsb_into_fast(&basis, &mut b_next, r);
+                core::mem::swap(&mut v, &mut v_next);
+                core::mem::swap(&mut basis, &mut b_next);
+            } else {
+                fold_lsb_in_place(&mut v, r);
+                fold_lsb_in_place(&mut basis, r);
+            }
             sumcheck_transcript.push(coeffs);
             rs.push(r);
         }
@@ -2335,11 +2398,7 @@ where
         });
 
         let beta = fs.get_challenge::<U>();
-        basis = basis
-            .iter()
-            .zip(&b)
-            .map(|(x, y)| x.add(&beta.mul(y)))
-            .collect();
+        axpy_in_place(&mut basis, &b, beta);
         wtns_prev = WitnessPrev::Cpu(wtns_next);
     }
 

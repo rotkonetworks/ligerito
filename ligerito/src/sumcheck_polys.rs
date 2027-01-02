@@ -1,8 +1,12 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+use core::any::TypeId;
 
 use crate::utils::evaluate_scaled_basis_inplace;
-use binary_fields::BinaryFieldElement;
+use binary_fields::{
+    simd::{carryless_mul_128_full, reduce_gf128},
+    BinaryElem128, BinaryFieldElement, BinaryPoly128, BinaryPoly256,
+};
 
 /// `⟨row, eq(challenges, ·)⟩`, binding the lsb of the column index first.
 ///
@@ -40,6 +44,158 @@ pub fn product_round_coeffs<F: BinaryFieldElement>(f: &[F], g: &[F]) -> (F, F, F
     (s0, s1, s2)
 }
 
+#[derive(Copy, Clone, Default)]
+struct ProductAcc256 {
+    s0_hi: u128,
+    s0_lo: u128,
+    s1_hi: u128,
+    s1_lo: u128,
+    s2_hi: u128,
+    s2_lo: u128,
+}
+
+impl ProductAcc256 {
+    #[cfg(feature = "parallel")]
+    #[inline(always)]
+    fn merge(self, other: Self) -> Self {
+        Self {
+            s0_hi: self.s0_hi ^ other.s0_hi,
+            s0_lo: self.s0_lo ^ other.s0_lo,
+            s1_hi: self.s1_hi ^ other.s1_hi,
+            s1_lo: self.s1_lo ^ other.s1_lo,
+            s2_hi: self.s2_hi ^ other.s2_hi,
+            s2_lo: self.s2_lo ^ other.s2_lo,
+        }
+    }
+
+    #[inline(always)]
+    fn reduce<F: bytemuck::Pod>(self) -> (F, F, F) {
+        let s0 = BinaryElem128::from_poly(reduce_gf128(BinaryPoly256::from_parts(
+            self.s0_hi, self.s0_lo,
+        )));
+        let s1 = BinaryElem128::from_poly(reduce_gf128(BinaryPoly256::from_parts(
+            self.s1_hi, self.s1_lo,
+        )));
+        let s2 = BinaryElem128::from_poly(reduce_gf128(BinaryPoly256::from_parts(
+            self.s2_hi, self.s2_lo,
+        )));
+        (
+            *bytemuck::from_bytes::<F>(bytemuck::bytes_of(&s0)),
+            *bytemuck::from_bytes::<F>(bytemuck::bytes_of(&s1)),
+            *bytemuck::from_bytes::<F>(bytemuck::bytes_of(&s2)),
+        )
+    }
+}
+
+#[inline]
+fn product_round_coeffs_gf128_chunk(f: &[BinaryElem128], g: &[BinaryElem128]) -> ProductAcc256 {
+    let mut acc = ProductAcc256::default();
+    for (fp, gp) in f.chunks_exact(2).zip(g.chunks_exact(2)) {
+        let g0 = gp[0].poly().value();
+        let g1 = gp[1].poly().value();
+        if g0 == 0 && g1 == 0 {
+            continue;
+        }
+        let f0 = fp[0].poly().value();
+        let f1 = fp[1].poly().value();
+        if f0 != 0 && g0 != 0 {
+            let (hi, lo) =
+                carryless_mul_128_full(BinaryPoly128::new(f0), BinaryPoly128::new(g0)).split();
+            acc.s0_hi ^= hi.value();
+            acc.s0_lo ^= lo.value();
+        }
+        if f1 != 0 && g1 != 0 {
+            let (hi, lo) =
+                carryless_mul_128_full(BinaryPoly128::new(f1), BinaryPoly128::new(g1)).split();
+            acc.s1_hi ^= hi.value();
+            acc.s1_lo ^= lo.value();
+        }
+        let df = f0 ^ f1;
+        let dg = g0 ^ g1;
+        if df != 0 && dg != 0 {
+            let (hi, lo) =
+                carryless_mul_128_full(BinaryPoly128::new(df), BinaryPoly128::new(dg)).split();
+            acc.s2_hi ^= hi.value();
+            acc.s2_lo ^= lo.value();
+        }
+    }
+    acc
+}
+
+#[inline]
+fn product_round_coeffs_generic_chunk<F: BinaryFieldElement>(f: &[F], g: &[F]) -> (F, F, F) {
+    let zero = F::zero();
+    let (mut s0, mut s1, mut s2) = (zero, zero, zero);
+    for (fp, gp) in f.chunks_exact(2).zip(g.chunks_exact(2)) {
+        let g0 = gp[0];
+        let g1 = gp[1];
+        if g0 == zero && g1 == zero {
+            continue;
+        }
+        let f0 = fp[0];
+        let f1 = fp[1];
+        if f0 != zero && g0 != zero {
+            s0 = s0.add(&f0.mul(&g0));
+        }
+        if f1 != zero && g1 != zero {
+            s1 = s1.add(&f1.mul(&g1));
+        }
+        if f0 != f1 && g0 != g1 {
+            s2 = s2.add(&f1.add(&f0).mul(&g1.add(&g0)));
+        }
+    }
+    (s0, s1, s2)
+}
+
+/// Fast product sumcheck round message with deferred GF(2^128) reduction,
+/// zero/equal pair skipping, and rayon parallelism for vectors of length >= 4096.
+#[allow(dead_code)]
+pub(crate) fn product_round_coeffs_fast<F>(f: &[F], g: &[F]) -> (F, F, F)
+where
+    F: BinaryFieldElement + Send + Sync + bytemuck::Pod + 'static,
+{
+    debug_assert_eq!(f.len(), g.len());
+    let n = f.len() & !1;
+
+    if TypeId::of::<F>() == TypeId::of::<BinaryElem128>() {
+        let f128: &[BinaryElem128] = bytemuck::cast_slice(&f[..n]);
+        let g128: &[BinaryElem128] = bytemuck::cast_slice(&g[..n]);
+
+        #[cfg(feature = "parallel")]
+        let acc = if f.len() >= 4096 {
+            use rayon::prelude::*;
+            const CHUNK_ELEMS: usize = 2048;
+            f128.par_chunks(CHUNK_ELEMS)
+                .zip(g128.par_chunks(CHUNK_ELEMS))
+                .map(|(fc, gc)| product_round_coeffs_gf128_chunk(fc, gc))
+                .reduce(ProductAcc256::default, ProductAcc256::merge)
+        } else {
+            product_round_coeffs_gf128_chunk(f128, g128)
+        };
+
+        #[cfg(not(feature = "parallel"))]
+        let acc = product_round_coeffs_gf128_chunk(f128, g128);
+
+        return acc.reduce();
+    }
+
+    #[cfg(feature = "parallel")]
+    if f.len() >= 4096 {
+        use rayon::prelude::*;
+        const CHUNK_ELEMS: usize = 2048;
+        return f[..n]
+            .par_chunks(CHUNK_ELEMS)
+            .zip(g[..n].par_chunks(CHUNK_ELEMS))
+            .map(|(fc, gc)| product_round_coeffs_generic_chunk(fc, gc))
+            .reduce(
+                || (F::zero(), F::zero(), F::zero()),
+                |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
+            );
+    }
+
+    product_round_coeffs_generic_chunk(&f[..n], &g[..n])
+}
+
 /// Evaluate a round polynomial given as `(g(0), g(1), X² coefficient)` at `r`.
 pub fn eval_round_poly<F: BinaryFieldElement>(coeffs: (F, F, F), r: F) -> F {
     let (s0, s1, s2) = coeffs;
@@ -64,6 +220,52 @@ pub fn fold_lsb_in_place<F: BinaryFieldElement>(poly: &mut Vec<F>, r: F) {
         poly[i] = p0.add(&r.mul(&p1.add(&p0)));
     }
     poly.truncate(half);
+}
+
+/// Bind the lsb variable of a multilinear table to `r`, writing into `dst`
+/// (reusing its capacity), skipping equal pairs, and parallelizing when `half >= 4096`.
+#[allow(dead_code)]
+pub(crate) fn fold_lsb_into_fast<F: BinaryFieldElement + Send + Sync>(
+    src: &[F],
+    dst: &mut Vec<F>,
+    r: F,
+) {
+    let half = src.len() / 2;
+    if dst.len() < half {
+        dst.resize(half, F::zero());
+    } else {
+        dst.truncate(half);
+    }
+
+    #[cfg(feature = "parallel")]
+    if half >= 4096 {
+        use rayon::prelude::*;
+        const CHUNK: usize = 2048;
+        dst.par_chunks_mut(CHUNK)
+            .zip(src[..half * 2].par_chunks(CHUNK * 2))
+            .for_each(|(out_chunk, src_chunk)| {
+                for (out, p) in out_chunk.iter_mut().zip(src_chunk.chunks_exact(2)) {
+                    let p0 = p[0];
+                    let p1 = p[1];
+                    *out = if p0 == p1 {
+                        p0
+                    } else {
+                        p0.add(&r.mul(&p1.add(&p0)))
+                    };
+                }
+            });
+        return;
+    }
+
+    for (out, p) in dst.iter_mut().zip(src.chunks_exact(2)) {
+        let p0 = p[0];
+        let p1 = p[1];
+        *out = if p0 == p1 {
+            p0
+        } else {
+            p0.add(&r.mul(&p1.add(&p0)))
+        };
+    }
 }
 
 /// `Σ_i a[i]·b[i]`
@@ -549,5 +751,83 @@ mod tests {
         let seq = induce_sumcheck_poly(n, &sks_vks, &rows, &v_challenges, &queries, alpha);
         let par = induce_sumcheck_poly_parallel(n, &sks_vks, &rows, &v_challenges, &queries, alpha);
         assert_eq!(seq, par);
+    }
+
+    #[test]
+    fn test_product_round_coeffs_fast_matches_reference() {
+        for &len in &[0usize, 2, 64, 4096, 16384] {
+            let f128: Vec<BinaryElem128> = (0..len)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        BinaryElem128::zero()
+                    } else if i % 11 == 1 && i > 0 {
+                        BinaryElem128::from_bits(((i - 1) as u64).wrapping_mul(0x9E37_79B9))
+                    } else {
+                        BinaryElem128::from_bits((i as u64).wrapping_mul(0x9E37_79B9) ^ 0xA5A5)
+                    }
+                })
+                .collect();
+            let g128: Vec<BinaryElem128> = (0..len)
+                .map(|i| {
+                    if i % 6 < 2 {
+                        BinaryElem128::zero()
+                    } else if i % 13 == 1 && i > 0 {
+                        BinaryElem128::from_bits(((i - 1) as u64).wrapping_mul(0xBF58_476D))
+                    } else {
+                        BinaryElem128::from_bits((i as u64).wrapping_mul(0xBF58_476D) ^ 0x5A5A)
+                    }
+                })
+                .collect();
+            assert_eq!(
+                product_round_coeffs_fast(&f128, &g128),
+                product_round_coeffs(&f128, &g128),
+                "gf128 mismatch at len={len}"
+            );
+
+            let f32: Vec<BinaryElem32> = (0..len)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        BinaryElem32::zero()
+                    } else {
+                        BinaryElem32::from((i as u32).wrapping_mul(2654435761))
+                    }
+                })
+                .collect();
+            let g32: Vec<BinaryElem32> = (0..len)
+                .map(|i| {
+                    if i % 4 < 2 {
+                        BinaryElem32::zero()
+                    } else {
+                        BinaryElem32::from((i as u32).wrapping_mul(2246822519))
+                    }
+                })
+                .collect();
+            assert_eq!(
+                product_round_coeffs_fast(&f32, &g32),
+                product_round_coeffs(&f32, &g32),
+                "gf32 mismatch at len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fold_lsb_into_fast_matches_in_place() {
+        let r = BinaryElem128::from_bits(0xDEAD_BEEF_CAFE_BABE);
+        let mut dst = Vec::new();
+        for &len in &[16384usize, 8192, 4096, 64, 2] {
+            let src: Vec<BinaryElem128> = (0..len)
+                .map(|i| {
+                    if i % 8 < 2 {
+                        BinaryElem128::from_bits(0x1234)
+                    } else {
+                        BinaryElem128::from_bits((i as u64).wrapping_mul(0x9E37_79B9) ^ 0x3333)
+                    }
+                })
+                .collect();
+            let mut expected = src.clone();
+            fold_lsb_in_place(&mut expected, r);
+            fold_lsb_into_fast(&src, &mut dst, r);
+            assert_eq!(dst, expected, "fold mismatch at len={len}");
+        }
     }
 }
