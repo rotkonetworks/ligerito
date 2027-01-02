@@ -53,6 +53,13 @@ impl BinarySimd for Portable {
         if scalar.poly().value() == 0 {
             return;
         }
+        if dst.len() >= 32 {
+            let lut = Gf128NibbleLut::new(scalar);
+            for i in 0..dst.len() {
+                dst[i] = dst[i].add(&lut.mul(src[i]));
+            }
+            return;
+        }
         for i in 0..dst.len() {
             dst[i] = dst[i].add(&mul_gf128_portable(src[i], scalar));
         }
@@ -76,6 +83,16 @@ impl BinarySimd for Portable {
         debug_assert_eq!(u.len(), w.len());
         if lambda.poly().value() == 0 {
             self.fft_butterfly_gf128_zero(u, w);
+            return;
+        }
+        if u.len() >= 32 {
+            let lut = Gf128NibbleLut::new(lambda);
+            for i in 0..u.len() {
+                let prod = lut.mul(w[i]);
+                let nu = u[i].add(&prod);
+                u[i] = nu;
+                w[i] = w[i].add(&nu);
+            }
             return;
         }
         for i in 0..u.len() {
@@ -128,6 +145,115 @@ impl BinarySimd for Portable {
         }
         #[allow(unreachable_code)]
         fft_butterfly_gf32_scalar(u, w, lambda);
+    }
+}
+
+/// Branchless 32×32 -> 64 carry-less multiply via 16 native `u64` multiplies
+/// (mod-4 bit-grouping: max column sum 8 < 16 = 2^4, max product `0x8888_8888^2 < 2^64`).
+#[inline(always)]
+pub(crate) fn clmul_32x32_u64(a: u32, b: u32) -> u64 {
+    let a = a as u64;
+    let b = b as u64;
+
+    let a0 = a & 0x1111_1111u64;
+    let a1 = a & 0x2222_2222u64;
+    let a2 = a & 0x4444_4444u64;
+    let a3 = a & 0x8888_8888u64;
+
+    let b0 = b & 0x1111_1111u64;
+    let b1 = b & 0x2222_2222u64;
+    let b2 = b & 0x4444_4444u64;
+    let b3 = b & 0x8888_8888u64;
+
+    let s0 = (a0.wrapping_mul(b0)
+        ^ a1.wrapping_mul(b3)
+        ^ a2.wrapping_mul(b2)
+        ^ a3.wrapping_mul(b1))
+        & 0x1111_1111_1111_1111u64;
+    let s1 = (a0.wrapping_mul(b1)
+        ^ a1.wrapping_mul(b0)
+        ^ a2.wrapping_mul(b3)
+        ^ a3.wrapping_mul(b2))
+        & 0x2222_2222_2222_2222u64;
+    let s2 = (a0.wrapping_mul(b2)
+        ^ a1.wrapping_mul(b1)
+        ^ a2.wrapping_mul(b0)
+        ^ a3.wrapping_mul(b3))
+        & 0x4444_4444_4444_4444u64;
+    let s3 = (a0.wrapping_mul(b3)
+        ^ a1.wrapping_mul(b2)
+        ^ a2.wrapping_mul(b1)
+        ^ a3.wrapping_mul(b0))
+        & 0x8888_8888_8888_8888u64;
+
+    s0 | s1 | s2 | s3
+}
+
+/// Multiply a GF(2^128) polynomial by `x` modulo `x^128 + x^7 + x^2 + x + 1` (`0x87`).
+#[inline(always)]
+fn mul_x_gf128(v: u128) -> u128 {
+    let mask = 0u128.wrapping_sub(v >> 127);
+    (v << 1) ^ (mask & 0x87)
+}
+
+/// Constant-multiplier 4-bit nibble lookup table for GF(2^128) (`[[u128; 16]; 32]`, 8 KiB on stack).
+pub(crate) struct Gf128NibbleLut {
+    table: [[u128; 16]; 32],
+}
+
+impl Gf128NibbleLut {
+    /// Precompute the 32×16 nibble lookup table for multiplying by `scalar` using only `mul_x` and XOR.
+    #[inline]
+    pub(crate) fn new(scalar: BinaryElem128) -> Self {
+        let mut table = [[0u128; 16]; 32];
+        let mut v = scalar.poly().value();
+        let mut k = 0usize;
+        while k < 32 {
+            let x0 = v;
+            let x1 = mul_x_gf128(x0);
+            let x2 = mul_x_gf128(x1);
+            let x3 = mul_x_gf128(x2);
+
+            let t1 = x0;
+            let t2 = x1;
+            let t3 = t2 ^ t1;
+            let t4 = x2;
+            let t5 = t4 ^ t1;
+            let t6 = t4 ^ t2;
+            let t7 = t4 ^ t3;
+            let t8 = x3;
+            let t9 = t8 ^ t1;
+            let t10 = t8 ^ t2;
+            let t11 = t8 ^ t3;
+            let t12 = t8 ^ t4;
+            let t13 = t8 ^ t5;
+            let t14 = t8 ^ t6;
+            let t15 = t8 ^ t7;
+
+            table[k] = [
+                0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15,
+            ];
+            v = mul_x_gf128(x3);
+            k += 1;
+        }
+        Self { table }
+    }
+
+    /// Multiply `a` by the precomputed scalar using 32 nibble table lookups + XORs.
+    #[inline(always)]
+    pub(crate) fn mul(&self, a: BinaryElem128) -> BinaryElem128 {
+        let av = a.poly().value();
+        let lo = av as u64;
+        let hi = (av >> 64) as u64;
+        let mut acc = 0u128;
+        let mut k = 0usize;
+        while k < 16 {
+            let shift = k * 4;
+            acc ^= self.table[k][((lo >> shift) & 0xF) as usize];
+            acc ^= self.table[k + 16][((hi >> shift) & 0xF) as usize];
+            k += 1;
+        }
+        BinaryElem128::from_value(acc)
     }
 }
 
@@ -268,10 +394,20 @@ pub fn fft_butterfly_gf32_scalar(
     }
 }
 
-/// Software 64×64 -> 128 carry-less multiply using windowed clmul.
+/// Software 64×64 -> 128 carry-less multiply using 3-way Karatsuba over `clmul_32x32_u64`.
 #[inline]
 pub(crate) fn carryless_mul_64_soft(a: BinaryPoly64, b: BinaryPoly64) -> BinaryPoly128 {
-    let (lo, hi) = clmul64_windowed(a.value(), b.value());
+    let a_val = a.value();
+    let b_val = b.value();
+    let a_lo = a_val as u32;
+    let a_hi = (a_val >> 32) as u32;
+    let b_lo = b_val as u32;
+    let b_hi = (b_val >> 32) as u32;
+    let z0 = clmul_32x32_u64(a_lo, b_lo);
+    let z2 = clmul_32x32_u64(a_hi, b_hi);
+    let z1 = clmul_32x32_u64(a_lo ^ a_hi, b_lo ^ b_hi) ^ z0 ^ z2;
+    let lo = z0 ^ (z1 << 32);
+    let hi = (z1 >> 32) ^ z2;
     BinaryPoly128::new((lo as u128) | ((hi as u128) << 64))
 }
 
@@ -315,101 +451,9 @@ pub(crate) fn carryless_mul_128_full_soft(a: BinaryPoly128, b: BinaryPoly128) ->
     target_arch = "wasm32",
     target_feature = "simd128"
 ))]
-static CLMUL_4X4: [[u8; 16]; 16] = {
-    let mut table = [[0u8; 16]; 16];
-    let mut a = 0usize;
-    while a < 16 {
-        let mut b = 0usize;
-        while b < 16 {
-            let mut result = 0u8;
-            let mut i = 0;
-            while i < 4 {
-                let mask = ((b >> i) & 1) as u8;
-                result ^= ((a as u8) << i) * mask;
-                i += 1;
-            }
-            table[a][b] = result;
-            b += 1;
-        }
-        a += 1;
-    }
-    table
-};
-
-#[cfg(all(
-    feature = "hardware-accel",
-    target_arch = "wasm32",
-    target_feature = "simd128"
-))]
-#[inline(always)]
-unsafe fn mul_32x32_to_64_wasm_simd(a: u32, b: u32) -> u64 {
-    use core::arch::wasm32::*;
-    let a_nibbles: [usize; 8] = [
-        (a & 0xF) as usize,
-        ((a >> 4) & 0xF) as usize,
-        ((a >> 8) & 0xF) as usize,
-        ((a >> 12) & 0xF) as usize,
-        ((a >> 16) & 0xF) as usize,
-        ((a >> 20) & 0xF) as usize,
-        ((a >> 24) & 0xF) as usize,
-        ((a >> 28) & 0xF) as usize,
-    ];
-    let b_indices = u8x16(
-        (b & 0xF) as u8,
-        ((b >> 4) & 0xF) as u8,
-        ((b >> 8) & 0xF) as u8,
-        ((b >> 12) & 0xF) as u8,
-        ((b >> 16) & 0xF) as u8,
-        ((b >> 20) & 0xF) as u8,
-        ((b >> 24) & 0xF) as u8,
-        ((b >> 28) & 0xF) as u8,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    );
-    let mut result = 0u64;
-    for i in 0..8 {
-        let table_row = v128_load(CLMUL_4X4[a_nibbles[i]].as_ptr() as *const v128);
-        let products = i8x16_swizzle(table_row, b_indices);
-        let base_shift = i * 4;
-        result ^= (u8x16_extract_lane::<0>(products) as u64) << base_shift;
-        result ^= (u8x16_extract_lane::<1>(products) as u64) << (base_shift + 4);
-        result ^= (u8x16_extract_lane::<2>(products) as u64) << (base_shift + 8);
-        result ^= (u8x16_extract_lane::<3>(products) as u64) << (base_shift + 12);
-        result ^= (u8x16_extract_lane::<4>(products) as u64) << (base_shift + 16);
-        result ^= (u8x16_extract_lane::<5>(products) as u64) << (base_shift + 20);
-        result ^= (u8x16_extract_lane::<6>(products) as u64) << (base_shift + 24);
-        result ^= (u8x16_extract_lane::<7>(products) as u64) << (base_shift + 28);
-    }
-    result
-}
-
-#[cfg(all(
-    feature = "hardware-accel",
-    target_arch = "wasm32",
-    target_feature = "simd128"
-))]
+#[inline]
 pub(crate) fn carryless_mul_64_wasm_simd(a: BinaryPoly64, b: BinaryPoly64) -> BinaryPoly128 {
-    unsafe {
-        let a_val = a.value();
-        let b_val = b.value();
-        let a_lo = a_val as u32;
-        let a_hi = (a_val >> 32) as u32;
-        let b_lo = b_val as u32;
-        let b_hi = (b_val >> 32) as u32;
-        let z0 = mul_32x32_to_64_wasm_simd(a_lo, b_lo);
-        let z2 = mul_32x32_to_64_wasm_simd(a_hi, b_hi);
-        let z1 = mul_32x32_to_64_wasm_simd(a_lo ^ a_hi, b_lo ^ b_hi);
-        let middle = z1 ^ z0 ^ z2;
-        let result_lo = z0 ^ (middle << 32);
-        let result_hi = (middle >> 32) ^ z2;
-        BinaryPoly128::new(((result_hi as u128) << 64) | (result_lo as u128))
-    }
+    carryless_mul_64_soft(a, b)
 }
 
 #[cfg(all(
@@ -428,13 +472,13 @@ pub fn fft_butterfly_gf32_wasm_simd(
     let lambda_val = lambda.poly().value();
     let mut i = 0;
     while i + 4 <= len {
+        let r0 = reduce_gf32_inline(clmul_32x32_u64(lambda_val, w[i].poly().value())) as u32;
+        let r1 = reduce_gf32_inline(clmul_32x32_u64(lambda_val, w[i + 1].poly().value())) as u32;
+        let r2 = reduce_gf32_inline(clmul_32x32_u64(lambda_val, w[i + 2].poly().value())) as u32;
+        let r3 = reduce_gf32_inline(clmul_32x32_u64(lambda_val, w[i + 3].poly().value())) as u32;
         unsafe {
             let u_vec = v128_load(u.as_ptr().add(i) as *const v128);
             let w_vec = v128_load(w.as_ptr().add(i) as *const v128);
-            let r0 = reduce_gf32_inline(mul_32x32_to_64_wasm_simd(lambda_val, w[i].poly().value())) as u32;
-            let r1 = reduce_gf32_inline(mul_32x32_to_64_wasm_simd(lambda_val, w[i + 1].poly().value())) as u32;
-            let r2 = reduce_gf32_inline(mul_32x32_to_64_wasm_simd(lambda_val, w[i + 2].poly().value())) as u32;
-            let r3 = reduce_gf32_inline(mul_32x32_to_64_wasm_simd(lambda_val, w[i + 3].poly().value())) as u32;
             let lambda_w = u32x4(r0, r1, r2, r3);
             let new_u = v128_xor(u_vec, lambda_w);
             let new_w = v128_xor(w_vec, new_u);
@@ -448,5 +492,187 @@ pub fn fft_butterfly_gf32_wasm_simd(
         u[i] = u[i].add(&lambda_w);
         w[i] = w[i].add(&u[i]);
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn xorshift128(state: &mut u64) -> u128 {
+        let hi = xorshift64(state) as u128;
+        let lo = xorshift64(state) as u128;
+        (hi << 64) | lo
+    }
+
+    fn clmul_32x32_ref(a: u32, b: u32) -> u64 {
+        let mut res = 0u64;
+        let a64 = a as u64;
+        for i in 0..32 {
+            if (b >> i) & 1 != 0 {
+                res ^= a64 << i;
+            }
+        }
+        res
+    }
+
+    fn clmul_64x64_ref(a: u64, b: u64) -> u128 {
+        let mut res = 0u128;
+        let a128 = a as u128;
+        for i in 0..64 {
+            if (b >> i) & 1 != 0 {
+                res ^= a128 << i;
+            }
+        }
+        res
+    }
+
+    #[test]
+    fn test_clmul_32x32_u64() {
+        let edges: [u32; 10] = [
+            0,
+            1,
+            2,
+            u32::MAX,
+            0xAAAA_AAAA,
+            0x5555_5555,
+            0x9249_2492,
+            0x8000_0000,
+            0x8888_8888,
+            0x1111_1111,
+        ];
+        for &a in &edges {
+            for &b in &edges {
+                assert_eq!(clmul_32x32_u64(a, b), clmul_32x32_ref(a, b));
+            }
+        }
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..1024 {
+            let a = xorshift64(&mut seed) as u32;
+            let b = xorshift64(&mut seed) as u32;
+            assert_eq!(clmul_32x32_u64(a, b), clmul_32x32_ref(a, b));
+        }
+    }
+
+    #[test]
+    fn test_carryless_mul_64_soft() {
+        let edges: [u64; 10] = [
+            0,
+            1,
+            2,
+            u32::MAX as u64,
+            1u64 << 32,
+            1u64 << 63,
+            u64::MAX,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x5555_5555_5555_5555,
+            0x9249_2492_4924_9249,
+        ];
+        for &a in &edges {
+            for &b in &edges {
+                assert_eq!(
+                    carryless_mul_64_soft(BinaryPoly64::new(a), BinaryPoly64::new(b)).value(),
+                    clmul_64x64_ref(a, b)
+                );
+            }
+        }
+
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        for _ in 0..512 {
+            let a = xorshift64(&mut seed);
+            let b = xorshift64(&mut seed);
+            assert_eq!(
+                carryless_mul_64_soft(BinaryPoly64::new(a), BinaryPoly64::new(b)).value(),
+                clmul_64x64_ref(a, b)
+            );
+        }
+    }
+
+    #[test]
+    fn test_gf128_nibble_lut() {
+        let edges: [u128; 14] = [
+            0,
+            1,
+            2,
+            0x87,
+            1u128 << 31,
+            1u128 << 63,
+            1u128 << 64,
+            1u128 << 124,
+            1u128 << 125,
+            1u128 << 126,
+            1u128 << 127,
+            0xF000_0000_0000_0000_0000_0000_0000_0000,
+            0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA,
+            u128::MAX,
+        ];
+        for &s in &edges {
+            let scalar = BinaryElem128::from_value(s);
+            let lut = Gf128NibbleLut::new(scalar);
+            for &a in &edges {
+                let elem = BinaryElem128::from_value(a);
+                assert_eq!(lut.mul(elem), mul_gf128_portable(elem, scalar));
+            }
+        }
+
+        let mut seed = 0xA5A5_5A5A_1234_5678u64;
+        for _ in 0..32 {
+            let scalar = BinaryElem128::from_value(xorshift128(&mut seed));
+            let lut = Gf128NibbleLut::new(scalar);
+            for _ in 0..32 {
+                let elem = BinaryElem128::from_value(xorshift128(&mut seed));
+                assert_eq!(lut.mul(elem), mul_gf128_portable(elem, scalar));
+            }
+        }
+    }
+
+    #[test]
+    fn test_portable_axpy_and_butterfly_gf128_lut_path() {
+        const N: usize = 64;
+        let mut seed = 0xCAFE_BABE_DEAD_BEEFu64;
+
+        let mut dst = [BinaryElem128::zero(); N];
+        let mut src = [BinaryElem128::zero(); N];
+        let mut u = [BinaryElem128::zero(); N];
+        let mut w = [BinaryElem128::zero(); N];
+        for i in 0..N {
+            dst[i] = BinaryElem128::from_value(xorshift128(&mut seed));
+            src[i] = BinaryElem128::from_value(xorshift128(&mut seed));
+            u[i] = BinaryElem128::from_value(xorshift128(&mut seed));
+            w[i] = BinaryElem128::from_value(xorshift128(&mut seed));
+        }
+        let scalar = BinaryElem128::from_value(xorshift128(&mut seed));
+        let lambda = BinaryElem128::from_value(xorshift128(&mut seed));
+
+        // axpy_gf128 (len = 64 exercises Gf128NibbleLut)
+        let mut dst_ref = dst;
+        for i in 0..N {
+            dst_ref[i] = dst_ref[i].add(&mul_gf128_portable(src[i], scalar));
+        }
+        Portable.axpy_gf128(&mut dst, &src, scalar);
+        assert_eq!(dst, dst_ref);
+
+        // fft_butterfly_gf128 (len = 64 exercises Gf128NibbleLut)
+        let mut u_ref = u;
+        let mut w_ref = w;
+        for i in 0..N {
+            let prod = mul_gf128_portable(w_ref[i], lambda);
+            let nu = u_ref[i].add(&prod);
+            u_ref[i] = nu;
+            w_ref[i] = w_ref[i].add(&nu);
+        }
+        Portable.fft_butterfly_gf128(&mut u, &mut w, lambda);
+        assert_eq!(u, u_ref);
+        assert_eq!(w, w_ref);
     }
 }
