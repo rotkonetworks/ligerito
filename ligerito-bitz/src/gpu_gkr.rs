@@ -60,7 +60,7 @@ pub const DEFAULT_GKR_GPU_CUTOFF: usize = 1 << 16;
 /// On native 32T AVX-512 (`VPCLMULQDQ`), CPU `b`-rounds outperform Vulkan round-trips;
 /// set `with_b_round_gpu_cutoff(0)` to force GPU execution in tests.
 #[cfg(not(target_arch = "wasm32"))]
-pub const DEFAULT_GKR_B_ROUND_GPU_CUTOFF: usize = usize::MAX;
+pub const DEFAULT_GKR_B_ROUND_GPU_CUTOFF: usize = 1 << 16;
 /// On browser WASM (no hardware PCLMULQDQ), keep bucketed `b`-rounds GPU-resident down to 16K elems.
 #[cfg(target_arch = "wasm32")]
 pub const DEFAULT_GKR_B_ROUND_GPU_CUTOFF: usize = 1 << 14;
