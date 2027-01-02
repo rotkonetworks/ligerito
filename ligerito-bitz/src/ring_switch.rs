@@ -191,23 +191,35 @@ fn build_row_w_table(g_pows: &[F; 128]) -> [[F; 256]; 16] {
     row_w_tbl
 }
 
-/// Evaluate `sum_{m=0..128} gamma^m * bit_m(x)` via 16 byte lookups and a 4-deep XOR tree.
+/// Evaluate `sum_{m=0..128} gamma^m * bit_m(x)` via byte lookups and a balanced XOR tree.
+/// Skips zero upper bytes (`row_w_tbl[i][0] == 0`) so 32-bit/64-bit values stay inside L1D.
 #[inline(always)]
 fn eval_row_w(row_w_tbl: &[[F; 256]; 16], x: F) -> F {
     let v = val(x);
     if v == 0 {
         return F::zero();
     }
-    let b = v.to_le_bytes();
+    let lo = v as u64;
+    let hi = (v >> 64) as u64;
+    let b = lo.to_le_bytes();
     let t0 = row_w_tbl[0][b[0] as usize].add(&row_w_tbl[1][b[1] as usize]);
     let t1 = row_w_tbl[2][b[2] as usize].add(&row_w_tbl[3][b[3] as usize]);
+    let low32 = t0.add(&t1);
+    if hi == 0 && (lo >> 32) == 0 {
+        return low32;
+    }
     let t2 = row_w_tbl[4][b[4] as usize].add(&row_w_tbl[5][b[5] as usize]);
     let t3 = row_w_tbl[6][b[6] as usize].add(&row_w_tbl[7][b[7] as usize]);
-    let t4 = row_w_tbl[8][b[8] as usize].add(&row_w_tbl[9][b[9] as usize]);
-    let t5 = row_w_tbl[10][b[10] as usize].add(&row_w_tbl[11][b[11] as usize]);
-    let t6 = row_w_tbl[12][b[12] as usize].add(&row_w_tbl[13][b[13] as usize]);
-    let t7 = row_w_tbl[14][b[14] as usize].add(&row_w_tbl[15][b[15] as usize]);
-    t0.add(&t1).add(&t2.add(&t3)).add(&t4.add(&t5).add(&t6.add(&t7)))
+    let low64 = low32.add(&t2.add(&t3));
+    if hi == 0 {
+        return low64;
+    }
+    let bh = hi.to_le_bytes();
+    let t4 = row_w_tbl[8][bh[0] as usize].add(&row_w_tbl[9][bh[1] as usize]);
+    let t5 = row_w_tbl[10][bh[2] as usize].add(&row_w_tbl[11][bh[3] as usize]);
+    let t6 = row_w_tbl[12][bh[4] as usize].add(&row_w_tbl[13][bh[5] as usize]);
+    let t7 = row_w_tbl[14][bh[6] as usize].add(&row_w_tbl[15][bh[7] as usize]);
+    low64.add(&t4.add(&t5).add(&t6.add(&t7)))
 }
 
 /// Build the single ring-switched `ligerito::LinearClaim<BinaryElem128>` proving all `l2` column
@@ -247,36 +259,6 @@ pub fn ring_switch_claim(
 
     let row_w_tbl = build_row_w_table(&g_pows);
 
-    // Row weights from bit-decomposed `z` written directly into the preallocated output Vec.
-    #[cfg(feature = "parallel")]
-    let row_w: Vec<F> = if l1 >= 1024 {
-        const CHUNK_ROWS: usize = 1024;
-        let mut out = vec![F::zero(); l1];
-        out.par_chunks_mut(CHUNK_ROWS)
-            .zip(z.par_chunks(CHUNK_ROWS))
-            .for_each(|(dst, src)| {
-                for (slot, &zi) in dst.iter_mut().zip(src.iter()) {
-                    *slot = eval_row_w(&row_w_tbl, zi);
-                }
-            });
-        out
-    } else {
-        let mut out = Vec::with_capacity(l1);
-        out.extend(z.iter().map(|&zi| eval_row_w(&row_w_tbl, zi)));
-        out
-    };
-    #[cfg(not(feature = "parallel"))]
-    let row_w: Vec<F> = {
-        let mut out = Vec::with_capacity(l1);
-        out.extend(z.iter().map(|&zi| eval_row_w(&row_w_tbl, zi)));
-        out
-    };
-
-    // By GF(2)-linearity of `lift` and distributivity:
-    //   sum_{m=0..128} gamma^m * lift(S_{k, m})
-    //     = sum_{b=0..32} lift(e_b) * (sum_{m=0..128} gamma^m * bit_m(c_{32*k + b}))
-    //     = sum_{b=0..32} lift(e_b) * eval_row_w(&row_w_tbl, c[32*k + b])
-    // Reusing `row_w_tbl` reduces per-column GF(2^128) muls from 129 to <= 32 (31 for k == 0).
     let lb = lifted_basis();
     let compute_col_val = |k: usize, ak: F, col_c: &[F]| -> F {
         let mut inner = eval_row_w(&row_w_tbl, col_c[0]);
@@ -297,31 +279,65 @@ pub fn ring_switch_claim(
         }
     };
 
+    // Row weights from bit-decomposed `z` and column claim `value` are completely independent
+    // once `row_w_tbl` and `a_pows` are built; overlap them with `rayon::join` when parallel.
     #[cfg(feature = "parallel")]
-    let value: F = if cols_packed >= 32 {
-        a_pows
-            .par_iter()
-            .zip(c.par_chunks_exact(32))
-            .enumerate()
-            .map(|(k, (&ak, col_c))| compute_col_val(k, ak, col_c))
-            .reduce(F::zero, |acc, x| acc.add(&x))
-    } else {
-        a_pows
+    let (row_w, value): (Vec<F>, F) = {
+        let compute_row_w = || -> Vec<F> {
+            if l1 >= 1024 {
+                const CHUNK_ROWS: usize = 1024;
+                let mut out = vec![F::zero(); l1];
+                out.par_chunks_mut(CHUNK_ROWS)
+                    .zip(z.par_chunks(CHUNK_ROWS))
+                    .for_each(|(dst, src)| {
+                        for (slot, &zi) in dst.iter_mut().zip(src.iter()) {
+                            *slot = eval_row_w(&row_w_tbl, zi);
+                        }
+                    });
+                out
+            } else {
+                let mut out = Vec::with_capacity(l1);
+                out.extend(z.iter().map(|&zi| eval_row_w(&row_w_tbl, zi)));
+                out
+            }
+        };
+        let compute_value = || -> F {
+            if cols_packed >= 32 {
+                a_pows
+                    .par_iter()
+                    .zip(c.par_chunks_exact(32))
+                    .enumerate()
+                    .map(|(k, (&ak, col_c))| compute_col_val(k, ak, col_c))
+                    .reduce(F::zero, |acc, x| acc.add(&x))
+            } else {
+                a_pows
+                    .iter()
+                    .zip(c.chunks_exact(32))
+                    .enumerate()
+                    .fold(F::zero(), |acc, (k, (&ak, col_c))| {
+                        acc.add(&compute_col_val(k, ak, col_c))
+                    })
+            }
+        };
+        if l1 >= 1024 && cols_packed >= 32 {
+            rayon::join(compute_row_w, compute_value)
+        } else {
+            (compute_row_w(), compute_value())
+        }
+    };
+    #[cfg(not(feature = "parallel"))]
+    let (row_w, value): (Vec<F>, F) = {
+        let mut out = Vec::with_capacity(l1);
+        out.extend(z.iter().map(|&zi| eval_row_w(&row_w_tbl, zi)));
+        let val_acc = a_pows
             .iter()
             .zip(c.chunks_exact(32))
             .enumerate()
             .fold(F::zero(), |acc, (k, (&ak, col_c))| {
                 acc.add(&compute_col_val(k, ak, col_c))
-            })
+            });
+        (out, val_acc)
     };
-    #[cfg(not(feature = "parallel"))]
-    let value: F = a_pows
-        .iter()
-        .zip(c.chunks_exact(32))
-        .enumerate()
-        .fold(F::zero(), |acc, (k, (&ak, col_c))| {
-            acc.add(&compute_col_val(k, ak, col_c))
-        });
 
     LinearClaim::outer_product(row_w, a_pows, value)
 }

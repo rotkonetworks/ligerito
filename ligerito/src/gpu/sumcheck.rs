@@ -220,12 +220,18 @@ impl GpuSumcheck {
         let row_size = 1 << k;
 
         // Row size check (shader supports up to 256 elements with 4KB buffer)
-        if row_size > 256 {
+        // and small-instance cutoff: avoid host flatten + upload + map_async stall
+        // when CPU computes the dot products in microseconds.
+        const GPU_CONTRIBUTION_MIN_ELEMS: usize = 32_768;
+        let total_elems = num_queries.saturating_mul(row_size);
+        if row_size > 256 || total_elems < GPU_CONTRIBUTION_MIN_ELEMS {
             #[cfg(not(target_arch = "wasm32"))]
-            println!(
-                "Row size {} exceeds GPU shader limit (256), falling back to CPU",
-                row_size
-            );
+            if row_size > 256 {
+                println!(
+                    "Row size {} exceeds GPU shader limit (256), falling back to CPU",
+                    row_size
+                );
+            }
 
             use crate::sumcheck_polys::induce_sumcheck_poly as cpu_induce;
             return Ok(cpu_induce(

@@ -17,24 +17,45 @@ fn partial_eval_multilinear_into<F: BinaryFieldElement>(
         return;
     }
 
+    let zero = F::zero();
     let e0 = evals[0];
     let mut n = poly.len() / 2;
     out.clear();
     if out.capacity() < n {
         out.reserve(n);
     }
-    for i in 0..n {
-        let p0 = poly[2 * i];
-        let p1 = poly[2 * i + 1];
-        out.push(p0.add(&e0.mul(&p1.add(&p0))));
+    if e0 == zero {
+        for i in 0..n {
+            out.push(poly[2 * i]);
+        }
+    } else {
+        for i in 0..n {
+            let p0 = poly[2 * i];
+            let p1 = poly[2 * i + 1];
+            out.push(if p0 == p1 {
+                p0
+            } else {
+                p0.add(&e0.mul(&p1.add(&p0)))
+            });
+        }
     }
 
     for &e in &evals[1..] {
         n /= 2;
-        for i in 0..n {
-            let p0 = out[2 * i];
-            let p1 = out[2 * i + 1];
-            out[i] = p0.add(&e.mul(&p1.add(&p0)));
+        if e == zero {
+            for i in 0..n {
+                out[i] = out[2 * i];
+            }
+        } else {
+            for i in 0..n {
+                let p0 = out[2 * i];
+                let p1 = out[2 * i + 1];
+                out[i] = if p0 == p1 {
+                    p0
+                } else {
+                    p0.add(&e.mul(&p1.add(&p0)))
+                };
+            }
         }
     }
 
@@ -291,8 +312,13 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
         let mut b_eval = scratch[0];
 
         // evaluate other basis polynomials reusing `scratch`
+        let zero = F::zero();
         let num_rs = self.ris.len();
         for i in 1..self.basis_polys.len() {
+            let alpha = self.separation_challenges[i];
+            if alpha == zero {
+                continue;
+            }
             let bi = &self.basis_polys[i];
             let n = bi.len().ilog2() as usize;
 
@@ -314,7 +340,7 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
             };
 
             // add scaled contribution
-            b_eval = b_eval.add(&self.separation_challenges[i].mul(&bi_eval));
+            b_eval = b_eval.add(&alpha.mul(&bi_eval));
         }
 
         Ok(b_eval)
@@ -339,9 +365,15 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
         self.ris.push(r);
 
         // evaluate first basis polynomial directly into `acc` without cloning b0
-        let mut acc = Vec::new();
+        let b0_cap = if self.ris.is_empty() {
+            self.basis_polys[0].len()
+        } else {
+            self.basis_polys[0].len() / 2
+        };
+        let mut acc = Vec::with_capacity(b0_cap);
         partial_eval_multilinear_into(&self.basis_polys[0], &self.ris, &mut acc);
 
+        let zero = F::zero();
         let num_rs = self.ris.len();
         let max_other_len = self.basis_polys[1..]
             .iter()
@@ -359,6 +391,13 @@ impl<F: BinaryFieldElement> SumcheckVerifierInstance<F> {
             // this leaves k variables unevaluated
             let eval_len = n.saturating_sub(k).min(num_rs);
             let alpha = self.separation_challenges[i];
+
+            if alpha == zero {
+                if acc.len() != (bi.len() >> eval_len) {
+                    return Err(SumcheckError::LengthMismatch);
+                }
+                continue;
+            }
 
             if eval_len == 0 {
                 if acc.len() != bi.len() {

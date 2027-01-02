@@ -25,11 +25,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::gkr::{
-    absorb_f, build_nibbles_16, challenge, pow_g, prove_batched_grand_product_with_nibbles,
+    build_nibbles_16, challenge, pow_g, prove_batched_grand_product_with_nibbles,
     verify_batched_grand_product, GkrGrandProductProof,
 };
 use crate::prime::{is_prime_u64, FastMod64};
-use crate::ring_switch::{pack_bits_matrix, ring_switch_claim};
+use crate::ring_switch::{pack_bits_matrix, ring_switch_claim, val};
 
 pub const DEFAULT_GRIND_BITS: u32 = 12;
 const MIN_LIGERITO_LOG: u32 = 16;
@@ -344,6 +344,10 @@ fn fill_y_from_v1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64, y: &mut V
 
     let fill_row = |(&vr, dst): (&u64, &mut [F])| {
         let mut u = if vr < q { vr } else { vr % q };
+        if u == 0 {
+            dst.fill(F::one());
+            return;
+        }
         let mut cur_y = pow_g(u as u128);
         dst[0] = cur_y;
         for slot in &mut dst[1..bits_per_elem] {
@@ -426,6 +430,11 @@ fn fill_u1_and_y_from_v1(
 
     let fill_row = |(&vr, (dst_u, dst_y)): (&u64, (&mut [u64], &mut [F]))| {
         let mut u = if vr < q { vr } else { vr % q };
+        if u == 0 {
+            dst_u.fill(0);
+            dst_y.fill(F::one());
+            return;
+        }
         let mut cur_y = pow_g(u as u128);
         dst_u[0] = u;
         dst_y[0] = cur_y;
@@ -556,6 +565,7 @@ fn absorb_claim_params_with_buf(
     fs.absorb_bytes(b"bitz-claim-params", buf);
 }
 
+#[cfg(feature = "webgpu")]
 pub(crate) fn absorb_claim_params(fs: &mut FiatShamir, q: u64, mu: u64, v1: &[u64], v2: &[u64]) {
     let mut buf = Vec::with_capacity(16 + (v1.len() + v2.len()) * 8);
     absorb_claim_params_with_buf(fs, q, mu, v1, v2, &mut buf);
@@ -880,7 +890,7 @@ impl BitzPcs {
                     let gamma = challenge(fs);
                     let lin = ring_switch_claim(&red.z, &red.col_claims, l1, l2, alpha, gamma);
                     drop(p);
-                    absorb_f(fs, b"bitz-rs-val", &[lin.value]);
+                    fs.absorb_bytes(b"bitz-rs-val", &val(lin.value).to_le_bytes());
                     lin_claims.push(lin);
                     openings.push(BitzClaimOpening {
                         col_mu,
@@ -1181,7 +1191,7 @@ impl BitzPcs {
                     let alpha = challenge(fs);
                     let gamma = challenge(fs);
                     let lin = ring_switch_claim(&red.z, &red.col_claims, l1, proof.l2, alpha, gamma);
-                    absorb_f(fs, b"bitz-rs-val", &[lin.value]);
+                    fs.absorb_bytes(b"bitz-rs-val", &val(lin.value).to_le_bytes());
                     lin_claims.push(lin);
                 }
                 lin_claims.extend(extra_claims);

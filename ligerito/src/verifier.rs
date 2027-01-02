@@ -115,6 +115,10 @@ where
 #[inline]
 fn scale_into<U: BinaryFieldElement + 'static>(src: &Vec<U>, scalar: U, dst: &mut Vec<U>) {
     dst.clear();
+    if scalar == U::one() {
+        dst.extend_from_slice(src);
+        return;
+    }
     dst.resize(src.len(), U::zero());
     if scalar == U::zero() {
         return;
@@ -466,19 +470,52 @@ fn subspace_evals_into<F: BinaryFieldElement>(x: F, k: usize, sks_vks: &[F], out
 
 /// Fill `out` with `eq(rho, c)` for all `c in [0, 2^|rho|)` (lsb order), reusing `out`.
 #[inline]
-fn fill_eq_table_lsb<U: BinaryFieldElement>(rho: &[U], out: &mut Vec<U>) {
+fn fill_eq_table_lsb<U: BinaryFieldElement + 'static>(rho: &[U], out: &mut Vec<U>) {
     let n = 1usize << rho.len();
     out.clear();
     out.resize(n, U::zero());
-    let one = U::one();
-    out[0] = one;
+    let zero = U::zero();
+    if let Some(out128) = as_gf128_mut_slice(out) {
+        let zero128 = BinaryElem128::zero();
+        out128[0] = BinaryElem128::one();
+        for (j, &r_u) in rho.iter().enumerate() {
+            let r = u_to_gf128(r_u);
+            if r == zero128 {
+                continue;
+            }
+            let half = 1usize << j;
+            let (lo, hi) = out128[..2 * half].split_at_mut(half);
+            if half >= 4 {
+                // `hi` is zero-initialized from `resize`, so `axpy` computes `hi[i] = r * lo[i]`.
+                binary_fields::axpy_gf128(hi, lo, r);
+                binary_fields::fft_butterfly_gf128_zero(hi, lo);
+            } else {
+                for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+                    let base = *l;
+                    if base != zero128 {
+                        let prod = base.mul(&r);
+                        *h = prod;
+                        *l = base.add(&prod);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    out[0] = U::one();
     for (j, &r) in rho.iter().enumerate() {
-        let half = 1 << j;
-        let one_r = one.add(&r);
-        for i in 0..half {
-            let base = out[i];
-            out[half + i] = base.mul(&r);
-            out[i] = base.mul(&one_r);
+        if r == zero {
+            continue;
+        }
+        let half = 1usize << j;
+        let (lo, hi) = out[..2 * half].split_at_mut(half);
+        for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+            let base = *l;
+            if base != zero {
+                let prod = base.mul(&r);
+                *h = prod;
+                *l = base.add(&prod);
+            }
         }
     }
 }
@@ -519,13 +556,82 @@ where
 }
 
 /// `⟨y, ⊗_j (1, a_j)⟩` with `a_0` on the lsb of the index.
+/// Folds MSB-to-LSB with contiguous SIMD `axpy_gf128` when `U == BinaryElem128`,
+/// reusing `scratch` to avoid per-call heap allocations.
+fn tensor_inner_gf128_with_scratch(
+    y: &[BinaryElem128],
+    a: &[BinaryElem128],
+    scratch: &mut Vec<BinaryElem128>,
+) -> BinaryElem128 {
+    debug_assert_eq!(y.len(), 1 << a.len());
+    let Some((&a_last, a_rest)) = a.split_last() else {
+        return y[0];
+    };
+    let zero = BinaryElem128::zero();
+    let half = y.len() / 2;
+    if half == 1 {
+        return if a_last == zero || y[1] == zero {
+            y[0]
+        } else {
+            y[0].add(&a_last.mul(&y[1]))
+        };
+    }
+    scratch.clear();
+    scratch.extend_from_slice(&y[..half]);
+    if a_last != zero {
+        if half >= 4 {
+            binary_fields::axpy_gf128(&mut scratch[..half], &y[half..], a_last);
+        } else {
+            for (l, &h) in scratch[..half].iter_mut().zip(&y[half..]) {
+                if h != zero {
+                    *l = l.add(&a_last.mul(&h));
+                }
+            }
+        }
+    }
+    let mut len = half;
+    for &aj in a_rest.iter().rev() {
+        let next = len / 2;
+        if aj != zero {
+            let (lo, hi) = scratch[..len].split_at_mut(next);
+            if next >= 4 {
+                binary_fields::axpy_gf128(lo, &hi[..next], aj);
+            } else {
+                for (l, &h) in lo.iter_mut().zip(&hi[..next]) {
+                    if h != zero {
+                        *l = l.add(&aj.mul(&h));
+                    }
+                }
+            }
+        }
+        len = next;
+    }
+    scratch[0]
+}
+
+#[inline(always)]
+fn slice_as_gf128<U: 'static>(s: &[U]) -> Option<&[BinaryElem128]> {
+    if core::any::TypeId::of::<U>() == core::any::TypeId::of::<BinaryElem128>() {
+        // SAFETY: `TypeId` check guarantees `U` is `BinaryElem128` with identical layout and lifetime.
+        Some(unsafe { core::slice::from_raw_parts(s.as_ptr() as *const BinaryElem128, s.len()) })
+    } else {
+        None
+    }
+}
+
+/// `⟨y, ⊗_j (1, a_j)⟩` with `a_0` on the lsb of the index.
 /// Reuses `scratch` to avoid per-call heap allocations.
-fn tensor_inner_with_scratch<U: BinaryFieldElement>(
+fn tensor_inner_with_scratch<U: BinaryFieldElement + 'static>(
     y: &[U],
     a: &[U],
     scratch: &mut Vec<U>,
 ) -> U {
     debug_assert_eq!(y.len(), 1 << a.len());
+    if let (Some(y128), Some(a128)) = (slice_as_gf128(y), slice_as_gf128(a)) {
+        if let Some(scratch_vec) = (scratch as &mut dyn Any).downcast_mut::<Vec<BinaryElem128>>() {
+            return gf128_to_u(tensor_inner_gf128_with_scratch(y128, a128, scratch_vec));
+        }
+    }
     if a.is_empty() {
         return y[0];
     }
@@ -725,14 +831,17 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
                     .map(|(row, &ak)| ak.mul(&dot_row_with_eq(row, eq_rs, eq128)))
                     .reduce(U::zero, |a, b| a.add(&b))
             };
+            let scale_is_one = scale == U::one();
             for (k, &ak) in alpha_pows.iter().enumerate() {
                 let start = base + k * log_m;
-                self.rows.push((scale.mul(&ak), start, start + log_m));
+                let coeff = if scale_is_one { ak } else { scale.mul(&ak) };
+                self.rows.push((coeff, start, start + log_m));
             }
             return sum;
         }
 
         self.a_slab.resize(base + n * log_m, U::zero());
+        let scale_is_one = scale == U::one();
         let mut sum = U::zero();
         let mut off = base;
         for ((row, &q), &ak) in rows.iter().zip(queries).zip(alpha_pows.iter()) {
@@ -745,7 +854,8 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
                 &mut self.a_slab[off..end],
             );
             sum = sum.add(&dot);
-            self.rows.push((scale.mul(&ak), off, end));
+            let coeff = if scale_is_one { ak } else { scale.mul(&ak) };
+            self.rows.push((coeff, off, end));
             off = end;
         }
         sum
@@ -753,11 +863,14 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
 
     #[inline]
     fn fold(&mut self, r: U) {
-        let one = U::one();
-        let one_r = one.add(&r);
+        let zero = U::zero();
+        let one_r = U::one().add(&r);
         let a_slab = &self.a_slab;
         for (c, start, _end) in &mut self.rows {
-            *c = c.mul(&one.add(&r.mul(&a_slab[*start].add(&one))));
+            if *c != zero {
+                // `1 + r * (a + 1) == (1 + r) + r * a` in characteristic 2.
+                *c = c.mul(&one_r.add(&r.mul(&a_slab[*start])));
+            }
             *start += 1;
         }
         // `sparse` is maintained in non-decreasing index order, so after `i >>= 1`
@@ -765,6 +878,9 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
         let mut out_len = 0usize;
         for idx in 0..self.sparse.len() {
             let (i, w) = self.sparse[idx];
+            if w == zero {
+                continue;
+            }
             let next_i = i >> 1;
             let next_w = w.mul(&if i & 1 == 1 { r } else { one_r });
             if out_len > 0 && self.sparse[out_len - 1].0 == next_i {
@@ -790,7 +906,7 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
 
     fn inner(&self, y: &[U]) -> U
     where
-        U: Send + Sync,
+        U: Send + Sync + 'static,
     {
         let scratch_cap = y.len() / 2;
         let a_slab = &self.a_slab;
@@ -845,6 +961,31 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
                 }
             })
         };
+        if let (Some(y128), Some(sparse128)) = (
+            slice_as_gf128(y),
+            (&self.sparse as &dyn Any).downcast_ref::<Vec<(usize, BinaryElem128)>>(),
+        ) {
+            let mut acc_hi = 0u128;
+            let mut acc_lo = 0u128;
+            for &(i, w) in sparse128 {
+                let wv = w.poly().value();
+                if wv == 0 {
+                    continue;
+                }
+                let yv = y128[i].poly().value();
+                if yv == 0 {
+                    continue;
+                }
+                let (hi, lo) =
+                    carryless_mul_128_full(BinaryPoly128::new(wv), BinaryPoly128::new(yv)).split();
+                acc_hi ^= hi.value();
+                acc_lo ^= lo.value();
+            }
+            let sparse_sum: U = gf128_to_u(BinaryElem128::from_poly(reduce_gf128(
+                BinaryPoly256::from_parts(acc_hi, acc_lo),
+            )));
+            return rows.add(&sparse_sum);
+        }
         self.sparse
             .iter()
             .fold(rows, |acc, &(i, w)| acc.add(&w.mul(&y[i])))

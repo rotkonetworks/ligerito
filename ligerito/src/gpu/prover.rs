@@ -56,15 +56,15 @@ const SUMCHECK_WG_SIZE: u64 = 128;
 /// recursive sumcheck + small recursive commitments hand off to host CPU to
 /// avoid per-round WebGPU fence/readback latency dominating tiny vectors.
 #[cfg(not(target_arch = "wasm32"))]
-pub const DEFAULT_GPU_SUMCHECK_CPU_CUTOFF: usize = 131_072;
+pub const DEFAULT_GPU_SUMCHECK_CPU_CUTOFF: usize = 524_288;
 /// On multi-threaded browser WASM, avoid ~15–20 tiny Dawn `mapAsync` fences
 /// while keeping initial RS+Merkle commit on GPU.
 #[cfg(all(target_arch = "wasm32", feature = "parallel"))]
-pub const DEFAULT_GPU_SUMCHECK_CPU_CUTOFF: usize = 16_384;
+pub const DEFAULT_GPU_SUMCHECK_CPU_CUTOFF: usize = 65_536;
 /// On single-threaded browser WASM, keep smaller vectors on GPU longer, handing
 /// off only once per-round Dawn IPC `mapAsync` overhead dominates compute.
 #[cfg(all(target_arch = "wasm32", not(feature = "parallel")))]
-pub const DEFAULT_GPU_SUMCHECK_CPU_CUTOFF: usize = 2_048;
+pub const DEFAULT_GPU_SUMCHECK_CPU_CUTOFF: usize = 8_192;
 
 enum WitnessPrev<U: BinaryFieldElement + Send + Sync + Pod + 'static> {
     Gpu(GpuCommitment<U>),
@@ -876,6 +876,27 @@ impl PendingInducePass {
     }
 }
 
+/// Prepared `fold_lsb_pair` compute pass ready to be recorded into the
+/// subsequent recursive `commit_resident_buffer_with_prologue_async` or
+/// `fold_and_read_yr_async` `CommandEncoder` (eliminating a separate submit).
+struct PendingFoldPass {
+    bg: Arc<wgpu::BindGroup>,
+    wx: u32,
+    wy: u32,
+}
+
+impl PendingFoldPass {
+    fn record_on(&self, pipelines: &ProverPipelines, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("fold_lsb_pair"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipelines.fold_lsb_pair);
+        pass.set_bind_group(0, self.bg.as_ref(), &[]);
+        pass.dispatch_workgroups(self.wx, self.wy, 1);
+    }
+}
+
 /// Build the 4 × 256 byte-lookup table for `BinaryElem128::from(BinaryElem32)`
 /// directly from `ligerito-binary-fields` so GPU lifting is guaranteed bit-exact.
 fn build_embed_gf32_to_gf128_lut() -> Vec<BinaryElem128> {
@@ -1529,7 +1550,7 @@ impl WebGpuProver {
             let k_i = config.ks[i];
             let mut rs = Vec::with_capacity(k_i);
             let mut pending_fold: Option<(usize, U)> = None;
-            for round_idx in 0..k_i {
+            for _round_idx in 0..k_i {
                 let half_len = cur_len / 2;
                 let coeffs = if let Some((fold_half_len, fold_r)) = pending_fold.take() {
                     // Fuse previous round's fold + this round's reduction into ONE compute pass.
@@ -1565,13 +1586,7 @@ impl WebGpuProver {
                 sumcheck_transcript.push(coeffs);
                 rs.push(r);
 
-                if round_idx + 1 < k_i || i == config.recursive_steps - 1 {
-                    pending_fold = Some((half_len, r));
-                } else {
-                    self.dispatch_fold_lsb_pair(&v_cur, &b_cur, &v_next, &b_next, half_len, r)?;
-                    core::mem::swap(&mut v_cur, &mut v_next);
-                    core::mem::swap(&mut b_cur, &mut b_next);
-                }
+                pending_fold = Some((half_len, r));
                 cur_len = half_len;
             }
 
@@ -1626,15 +1641,38 @@ impl WebGpuProver {
                 return Ok((finalized, grind_nonces, aux));
             }
 
-            let wtns_next = self
-                .commit_backend
-                .commit_resident_buffer_async(
+            let wtns_next = if let Some((fold_half_len, fold_r)) = pending_fold.take() {
+                let fold_pass = self.prepare_fold_lsb_pair(
                     &v_cur,
-                    config.dims[i + 1].0,
-                    config.dims[i + 1].1,
-                    &config.reed_solomon_codes[i + 1],
-                )
-                .await?;
+                    &b_cur,
+                    &v_next,
+                    &b_next,
+                    fold_half_len,
+                    fold_r,
+                )?;
+                let wtns = self
+                    .commit_backend
+                    .commit_resident_buffer_with_prologue_async(
+                        &v_next,
+                        config.dims[i + 1].0,
+                        config.dims[i + 1].1,
+                        &config.reed_solomon_codes[i + 1],
+                        |encoder| fold_pass.record_on(&self.pipelines, encoder),
+                    )
+                    .await?;
+                core::mem::swap(&mut v_cur, &mut v_next);
+                core::mem::swap(&mut b_cur, &mut b_next);
+                wtns
+            } else {
+                self.commit_backend
+                    .commit_resident_buffer_async(
+                        &v_cur,
+                        config.dims[i + 1].0,
+                        config.dims[i + 1].1,
+                        &config.reed_solomon_codes[i + 1],
+                    )
+                    .await?
+            };
             let cm_next = RecursiveLigeroCommitment {
                 root: wtns_next.root(),
             };
@@ -2013,7 +2051,7 @@ impl WebGpuProver {
             let k_i = config.ks[i];
             let mut rs = Vec::with_capacity(k_i);
             let mut pending_fold: Option<(usize, U)> = None;
-            for round_idx in 0..k_i {
+            for _round_idx in 0..k_i {
                 let half_len = cur_len / 2;
                 let coeffs = if let Some((fold_half_len, fold_r)) = pending_fold.take() {
                     let c = self
@@ -2048,13 +2086,7 @@ impl WebGpuProver {
                 sumcheck_transcript.push(coeffs);
                 rs.push(r);
 
-                if round_idx + 1 < k_i || i == config.recursive_steps - 1 {
-                    pending_fold = Some((half_len, r));
-                } else {
-                    self.dispatch_fold_lsb_pair(&v_cur, &b_cur, &v_next, &b_next, half_len, r)?;
-                    core::mem::swap(&mut v_cur, &mut v_next);
-                    core::mem::swap(&mut b_cur, &mut b_next);
-                }
+                pending_fold = Some((half_len, r));
                 cur_len = half_len;
             }
 
@@ -2107,16 +2139,40 @@ impl WebGpuProver {
                 return Ok((finalized, claims));
             }
 
-            // Next recursive commitment directly from resident GPU `v_cur`.
-            let wtns_next = self
-                .commit_backend
-                .commit_resident_buffer_async(
+            // Next recursive commitment directly from resident GPU `v_next` with
+            // the pending final-round fold fused as its prologue pass.
+            let wtns_next = if let Some((fold_half_len, fold_r)) = pending_fold.take() {
+                let fold_pass = self.prepare_fold_lsb_pair(
                     &v_cur,
-                    config.dims[i + 1].0,
-                    config.dims[i + 1].1,
-                    &config.reed_solomon_codes[i + 1],
-                )
-                .await?;
+                    &b_cur,
+                    &v_next,
+                    &b_next,
+                    fold_half_len,
+                    fold_r,
+                )?;
+                let wtns = self
+                    .commit_backend
+                    .commit_resident_buffer_with_prologue_async(
+                        &v_next,
+                        config.dims[i + 1].0,
+                        config.dims[i + 1].1,
+                        &config.reed_solomon_codes[i + 1],
+                        |encoder| fold_pass.record_on(&self.pipelines, encoder),
+                    )
+                    .await?;
+                core::mem::swap(&mut v_cur, &mut v_next);
+                core::mem::swap(&mut b_cur, &mut b_next);
+                wtns
+            } else {
+                self.commit_backend
+                    .commit_resident_buffer_async(
+                        &v_cur,
+                        config.dims[i + 1].0,
+                        config.dims[i + 1].1,
+                        &config.reed_solomon_codes[i + 1],
+                    )
+                    .await?
+            };
             let cm_next = RecursiveLigeroCommitment {
                 root: wtns_next.root(),
             };
@@ -2491,7 +2547,7 @@ impl WebGpuProver {
         created
     }
 
-    fn dispatch_fold_lsb_pair<U: BinaryFieldElement + Pod>(
+    fn prepare_fold_lsb_pair<U: BinaryFieldElement + Pod>(
         &self,
         v_src: &Buffer,
         b_src: &Buffer,
@@ -2499,7 +2555,7 @@ impl WebGpuProver {
         b_dst: &Buffer,
         half_len: usize,
         challenge: U,
-    ) -> Result<(), GpuError> {
+    ) -> Result<PendingFoldPass, GpuError> {
         let total_wg = sumcheck_fold_workgroups(half_len as u64);
         let (wx, wy) = dispatch_2d_workgroups(&self.gpu.limits, total_wg)?;
         let challenge_words: [u32; 4] = *bytemuck::from_bytes(bytemuck::bytes_of(&challenge));
@@ -2519,23 +2575,7 @@ impl WebGpuProver {
         let param_size = NonZeroU64::new(core::mem::size_of::<SumcheckParams>() as u64);
         let bg = self.get_or_create_fold_bg(v_src, b_src, v_dst, b_dst, &params_buf, param_size);
 
-        let mut encoder = self
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ligerito_fold_encoder"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("fold_lsb_pair"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.fold_lsb_pair);
-            pass.set_bind_group(0, bg.as_ref(), &[]);
-            pass.dispatch_workgroups(wx, wy, 1);
-        }
-        self.gpu.queue.submit(Some(encoder.finish()));
-        Ok(())
+        Ok(PendingFoldPass { bg, wx, wy })
     }
 
     /// Batch the final round's `fold_lsb_pair` compute pass and the `yr`
@@ -2550,24 +2590,8 @@ impl WebGpuProver {
         half_len: usize,
         challenge: U,
     ) -> Result<Vec<U>, GpuError> {
-        let total_wg = sumcheck_fold_workgroups(half_len as u64);
-        let (wx, wy) = dispatch_2d_workgroups(&self.gpu.limits, total_wg)?;
-        let challenge_words: [u32; 4] = *bytemuck::from_bytes(bytemuck::bytes_of(&challenge));
-        let params = SumcheckParams {
-            half_len: half_len as u32,
-            grid_x: wx,
-            _pad1: 0,
-            _pad2: 0,
-            challenge: challenge_words,
-        };
-        let params_buf = ProverScratchPool::acquire_uniform(
-            &self.scratch,
-            &self.gpu,
-            1,
-            bytemuck::bytes_of(&params),
-        );
-        let param_size = NonZeroU64::new(core::mem::size_of::<SumcheckParams>() as u64);
-        let bg = self.get_or_create_fold_bg(v_src, b_src, v_dst, b_dst, &params_buf, param_size);
+        let fold_pass =
+            self.prepare_fold_lsb_pair(v_src, b_src, v_dst, b_dst, half_len, challenge)?;
 
         let yr_bytes = (half_len as u64) * (GF128_BYTES as u64);
         let yr_staging = ProverScratchPool::acquire_yr_staging(&self.scratch, &self.gpu, yr_bytes);
@@ -2578,15 +2602,7 @@ impl WebGpuProver {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ligerito_fold_and_read_yr_encoder"),
             });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("fold_lsb_pair"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.fold_lsb_pair);
-            pass.set_bind_group(0, bg.as_ref(), &[]);
-            pass.dispatch_workgroups(wx, wy, 1);
-        }
+        fold_pass.record_on(&self.pipelines, &mut encoder);
         encoder.copy_buffer_to_buffer(v_dst, 0, &yr_staging, 0, yr_bytes);
         self.gpu.queue.submit(Some(encoder.finish()));
 

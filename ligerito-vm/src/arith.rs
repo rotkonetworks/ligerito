@@ -132,14 +132,14 @@ fn enforce_lt_const(cs: &mut Cs, bits: &[Var], value: u32, bound: u32) {
             // (a + 1) * borrow = next_var
             cs.constrain(
                 Lin::var(a).add_const(F::one()),
-                borrow_lin.clone(),
+                borrow_lin,
                 Lin::var(next_var),
             );
         } else {
             // a * borrow = next_var + a + 1
             cs.constrain(
                 Lin::var(a),
-                borrow_lin.clone(),
+                borrow_lin,
                 Lin::var(next_var).add_var(a).add_const(F::one()),
             );
         }
@@ -163,13 +163,13 @@ fn alloc_le_const(cs: &mut Cs, bits: &[Var], value: u32, bound: u32) -> Var {
         if !b {
             cs.constrain(
                 Lin::var(a).add_const(F::one()),
-                borrow_lin.clone(),
+                borrow_lin,
                 Lin::var(next_var),
             );
         } else {
             cs.constrain(
                 Lin::var(a),
-                borrow_lin.clone(),
+                borrow_lin,
                 Lin::var(next_var).add_var(a).add_const(F::one()),
             );
         }
@@ -267,12 +267,10 @@ fn ripple_add_sub(
         let mut ac = Lin(Vec::with_capacity(1 + c_lin.0.len()));
         ac.0.push((a_bits[i], F::one()));
         ac.0.extend_from_slice(&c_lin.0);
-        let mut bc = Lin(Vec::with_capacity(b_eff.0.len() + c_lin.0.len()));
-        bc.0.extend_from_slice(&b_eff.0);
-        bc.0.extend_from_slice(&c_lin.0);
-        let mut ncc = Lin(Vec::with_capacity(1 + c_lin.0.len()));
-        ncc.0.push((nc_var, F::one()));
-        ncc.0.extend_from_slice(&c_lin.0);
+        b_eff.0.extend_from_slice(&c_lin.0);
+        let bc = b_eff;
+        let mut ncc = c_lin;
+        ncc.0.insert(0, (nc_var, F::one()));
         cs.constrain(ac, bc, ncc);
 
         sum_bits[i] = s_var;
@@ -309,9 +307,8 @@ fn ripple_add_32(cs: &mut Cs, a_bits: &[Var; 32], a_val: u32, b_bits: &[Var; 32]
         let mut bc = Lin(Vec::with_capacity(1 + c_lin.0.len()));
         bc.0.push((b_bits[i], F::one()));
         bc.0.extend_from_slice(&c_lin.0);
-        let mut ncc = Lin(Vec::with_capacity(1 + c_lin.0.len()));
-        ncc.0.push((nc_var, F::one()));
-        ncc.0.extend_from_slice(&c_lin.0);
+        let mut ncc = c_lin;
+        ncc.0.insert(0, (nc_var, F::one()));
         cs.constrain(ac, bc, ncc);
         sum_bits[i] = s_var;
         c_val = next_c;
@@ -1092,8 +1089,8 @@ fn fingerprint_lin(
     beta: F,
     gamma: F,
 ) -> Lin {
-    let mut out = Lin(Vec::with_capacity(addr.0.len() + val.0.len() + ts.0.len() + 1));
-    out.0.extend_from_slice(&addr.0);
+    let mut out = addr;
+    out.0.reserve(val.0.len() + ts.0.len() + 1);
     if alpha != F::zero() {
         for &(v, c) in &val.0 {
             out.0.push((v, if c == F::one() { alpha } else { c.mul(&alpha) }));

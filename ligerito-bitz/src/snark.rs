@@ -266,6 +266,23 @@ struct CompiledLc {
     kind: LcKind,
 }
 
+#[inline(always)]
+fn i128_to_mod_fast(v: i128, q: u64) -> u64 {
+    if v == 0 {
+        0
+    } else if v == 1 {
+        1
+    } else if v == -1 {
+        q - 1
+    } else if v > 0 && v < q as i128 {
+        v as u64
+    } else if v < 0 && v > -(q as i128) {
+        q - ((-v) as u64)
+    } else {
+        i128_to_mod(v, q)
+    }
+}
+
 impl CompiledLc {
     fn new() -> Self {
         Self {
@@ -278,13 +295,13 @@ impl CompiledLc {
     }
 
     fn compile(&mut self, const_raw: i128, terms: &[(usize, i128)], l2: usize, q: u64) {
-        self.const_mod = i128_to_mod(const_raw, q);
+        self.const_mod = i128_to_mod_fast(const_raw, q);
         self.pos_unit.clear();
         self.neg_unit.clear();
         self.general.clear();
         let neg_one = q - 1;
         for &(v, k) in terms {
-            let km = i128_to_mod(k, q);
+            let km = i128_to_mod_fast(k, q);
             if km == 0 {
                 continue;
             }
@@ -554,6 +571,13 @@ fn mle_slice_q_fast(vals: &[u64], eq_lane: &[u64], fm: &FastMod64) -> u64 {
     fm.reduce_u128(acc)
 }
 
+#[inline]
+fn ensure_len_no_zero(v: &mut Vec<u64>, len: usize) {
+    if v.len() < len {
+        v.resize(len, 0);
+    }
+}
+
 /// Reusable scratch buffers shared across the two independent fingerprinting primes in dual-prime proving.
 #[derive(Default)]
 struct ZerocheckScratch {
@@ -665,8 +689,17 @@ impl IntegerR1cs {
         let fm = FastMod64::new(q);
         let eta_r = fm.reduce_u64(eta);
         let eta2 = fm.mul(eta_r, eta_r);
-        let eq_row = eq_table_q_fast(r_row, &fm);
-        let eq_lane = eq_table_q_fast(r_lane, &fm);
+        #[cfg(feature = "parallel")]
+        let (eq_row, eq_lane) = if r_row.len() + r_lane.len() >= 12 {
+            rayon::join(
+                || eq_table_q_fast(r_row, &fm),
+                || eq_table_q_fast(r_lane, &fm),
+            )
+        } else {
+            (eq_table_q_fast(r_row, &fm), eq_table_q_fast(r_lane, &fm))
+        };
+        #[cfg(not(feature = "parallel"))]
+        let (eq_row, eq_lane) = (eq_table_q_fast(r_row, &fm), eq_table_q_fast(r_lane, &fm));
 
         let mut v1 = vec![0u64; self.rows_f];
         let mut const_a_eval = 0u64;
@@ -678,27 +711,27 @@ impl IntegerR1cs {
                 continue;
             }
             if row.const_a != 0 {
-                const_a_eval = fm.add(const_a_eval, fm.mul(i128_to_mod(row.const_a, q), er));
+                const_a_eval = fm.add(const_a_eval, fm.mul(i128_to_mod_fast(row.const_a, q), er));
             }
             if row.const_b != 0 {
-                const_b_eval = fm.add(const_b_eval, fm.mul(i128_to_mod(row.const_b, q), er));
+                const_b_eval = fm.add(const_b_eval, fm.mul(i128_to_mod_fast(row.const_b, q), er));
             }
             if row.const_c != 0 {
-                const_c_eval = fm.add(const_c_eval, fm.mul(i128_to_mod(row.const_c, q), er));
+                const_c_eval = fm.add(const_c_eval, fm.mul(i128_to_mod_fast(row.const_c, q), er));
             }
             for &(var, coeff) in &row.a {
-                v1[var] = fm.add(v1[var], fm.mul(i128_to_mod(coeff, q), er));
+                v1[var] = fm.add(v1[var], fm.mul(i128_to_mod_fast(coeff, q), er));
             }
             if !row.b.is_empty() {
                 let er_eta = fm.mul(er, eta_r);
                 for &(var, coeff) in &row.b {
-                    v1[var] = fm.add(v1[var], fm.mul(i128_to_mod(coeff, q), er_eta));
+                    v1[var] = fm.add(v1[var], fm.mul(i128_to_mod_fast(coeff, q), er_eta));
                 }
             }
             if !row.c.is_empty() {
                 let er_eta2 = fm.mul(er, eta2);
                 for &(var, coeff) in &row.c {
-                    v1[var] = fm.add(v1[var], fm.mul(i128_to_mod(coeff, q), er_eta2));
+                    v1[var] = fm.add(v1[var], fm.mul(i128_to_mod_fast(coeff, q), er_eta2));
                 }
             }
         }
@@ -765,27 +798,43 @@ impl IntegerR1cs {
         let mut az = std::mem::take(&mut scratch.az);
         let mut bz = std::mem::take(&mut scratch.bz);
         let mut cz = std::mem::take(&mut scratch.cz);
-        az.clear();
-        az.resize(init_len, 0);
-        bz.clear();
-        bz.resize(init_len, 0);
-        cz.clear();
-        cz.resize(init_len, 0);
+        ensure_len_no_zero(&mut az, init_len);
+        ensure_len_no_zero(&mut bz, init_len);
+        ensure_len_no_zero(&mut cz, init_len);
+        let active_total = active_c * l2;
+        if init_len > active_total {
+            az[active_total] = 0;
+            bz[active_total] = 0;
+            cz[active_total] = 0;
+        }
 
         // Sample `tau` from a local transcript copy so `fs` stays unmodified if witness checks fail.
         // Factored eq table: `eq(r, c) = eq_row[r] * eq_lane[c]` (LSBs = lane `c`, MSBs = row `r`).
         let mut fs_local = PrimeFs { state: fs.state };
         fs_local.absorb(b"prime-q", &q.to_le_bytes());
         let tau: Vec<u64> = (0..n_vars).map(|_| fs_local.challenge_u64(q)).collect();
-        let mut eq_lane = eq_table_q_fast(&tau[..log_l], &fm);
-        let mut eq_row = eq_table_q_fast(&tau[log_l..], &fm);
+        #[cfg(feature = "parallel")]
+        let (mut eq_lane, mut eq_row) = if n_vars >= 12 {
+            rayon::join(
+                || eq_table_q_fast(&tau[..log_l], &fm),
+                || eq_table_q_fast(&tau[log_l..], &fm),
+            )
+        } else {
+            (
+                eq_table_q_fast(&tau[..log_l], &fm),
+                eq_table_q_fast(&tau[log_l..], &fm),
+            )
+        };
+        #[cfg(not(feature = "parallel"))]
+        let (mut eq_lane, mut eq_row) = (
+            eq_table_q_fast(&tau[..log_l], &fm),
+            eq_table_q_fast(&tau[log_l..], &fm),
+        );
 
         let mut e2_lane = std::mem::take(&mut scratch.e2_lane);
         let mut e3_lane = std::mem::take(&mut scratch.e3_lane);
-        e2_lane.clear();
-        e2_lane.resize(l2 / 2, 0);
-        e3_lane.clear();
-        e3_lane.resize(l2 / 2, 0);
+        ensure_len_no_zero(&mut e2_lane, l2 / 2);
+        ensure_len_no_zero(&mut e3_lane, l2 / 2);
         if log_l > 0 {
             for (ep, (e2_out, e3_out)) in eq_lane
                 .chunks_exact(2)
@@ -826,7 +875,13 @@ impl IntegerR1cs {
                 let mut s2 = 0u128;
                 let mut s3 = 0u128;
                 let half_l = l2 / 2;
-                for p in 0..half_l {
+                for (p, (((az_p, bz_p), cz_p), (&e2, &e3))) in az_r
+                    .chunks_exact_mut(2)
+                    .zip(bz_r.chunks_exact_mut(2))
+                    .zip(cz_r.chunks_exact_mut(2))
+                    .zip(e2_lane[..half_l].iter().zip(&e3_lane[..half_l]))
+                    .enumerate()
+                {
                     let c0 = 2 * p;
                     let c1 = c0 + 1;
                     let a0 = la.eval(f, c0, &fm);
@@ -837,9 +892,9 @@ impl IntegerR1cs {
                             "constraint {r} unsatisfied in lane {c0} (mod {q})"
                         )));
                     }
-                    az_r[c0] = a0;
-                    bz_r[c0] = b0;
-                    cz_r[c0] = cv0;
+                    az_p[0] = a0;
+                    bz_p[0] = b0;
+                    cz_p[0] = cv0;
 
                     let a1 = la.eval(f, c1, &fm);
                     let b1 = lb.eval(f, c1, &fm);
@@ -849,17 +904,17 @@ impl IntegerR1cs {
                             "constraint {r} unsatisfied in lane {c1} (mod {q})"
                         )));
                     }
-                    az_r[c1] = a1;
-                    bz_r[c1] = b1;
-                    cz_r[c1] = cv1;
+                    az_p[1] = a1;
+                    bz_p[1] = b1;
+                    cz_p[1] = cv1;
 
                     let da = fm.sub(a1, a0);
                     if da != 0 {
                         let db = fm.sub(b1, b0);
                         if db != 0 {
                             let d = fm.mul(da, db);
-                            acc_mul_u128(&mut s2, e2_lane[p], d, &fm);
-                            acc_mul_u128(&mut s3, e3_lane[p], d, &fm);
+                            acc_mul_u128(&mut s2, e2, d, &fm);
+                            acc_mul_u128(&mut s3, e3, d, &fm);
                         }
                     }
                 }
@@ -991,16 +1046,11 @@ impl IntegerR1cs {
         let mut cz_next = std::mem::take(&mut scratch.cz_next);
         let mut eq_lane_next = std::mem::take(&mut scratch.eq_lane_next);
         let mut eq_row_next = std::mem::take(&mut scratch.eq_row_next);
-        az_next.clear();
-        az_next.resize(next_len, 0);
-        bz_next.clear();
-        bz_next.resize(next_len, 0);
-        cz_next.clear();
-        cz_next.resize(next_len, 0);
-        eq_lane_next.clear();
-        eq_lane_next.resize(l2 / 2, 0);
-        eq_row_next.clear();
-        eq_row_next.resize(m_c / 2, 0);
+        ensure_len_no_zero(&mut az_next, next_len);
+        ensure_len_no_zero(&mut bz_next, next_len);
+        ensure_len_no_zero(&mut cz_next, next_len);
+        ensure_len_no_zero(&mut eq_lane_next, l2 / 2);
+        ensure_len_no_zero(&mut eq_row_next, m_c / 2);
         let mut cur_len = total_len;
         let mut prev_r = 0u64;
 

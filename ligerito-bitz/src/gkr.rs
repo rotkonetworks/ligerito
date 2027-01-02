@@ -214,6 +214,7 @@ pub struct GkrReduction {
 const COL_TILE: usize = 256;
 
 /// Fold LSB `c` variable of a flat array of length `l2`.
+#[cfg_attr(not(feature = "webgpu"), allow(dead_code))]
 #[inline]
 pub(crate) fn fold_half_c_lsb(arr: &[F], r: F) -> Vec<F> {
     let half = arr.len() / 2;
@@ -375,6 +376,7 @@ pub(crate) fn fold_b_rows_lsb(mat: &[F], rows: usize, cols: usize, r: F) -> Vec<
 }
 
 /// Like [`fold_b_rows_lsb`], but virtual row `i` of the input is `mat` row `i * stride + off`.
+#[cfg_attr(not(feature = "webgpu"), allow(dead_code))]
 #[inline]
 pub(crate) fn fold_b_rows_strided(
     mat: &[F],
@@ -832,6 +834,7 @@ pub(crate) fn build_bucketed_layers(
 }
 
 /// Materialize folded `(p0, p1)` matrices directly from 16-entry lookup tables and `nib16`.
+#[cfg_attr(not(feature = "webgpu"), allow(dead_code))]
 pub(crate) fn materialize_from_t16<T, S>(
     nib16: &[u16],
     l2: usize,
