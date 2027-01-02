@@ -117,18 +117,9 @@ pub fn prehash_message(domain: &Domain, msg: &[u8]) -> [u32; 8] {
         return absorb_cv(DOMAIN_MSG, &buf[..24 + msg.len()]);
     }
 
-    // For longer messages, compress header + msg into a single Vec-free streaming pass.
-    let mut cv = crate::simd_blake3::BLAKE3_IV;
-    let total = 24 + msg.len();
-    let mut offset = 0usize;
-    let mut block_idx = 0u64;
-    while offset < total {
-        let take = (total - offset).min(64);
-        let mut buf = [0u8; 64];
-        for j in 0..take {
-            let pos = offset + j;
-            buf[j] = if pos < 24 { header[pos] } else { msg[pos - 24] };
-        }
+    // For longer messages, compress header + msg[..40] first, then stream msg[40..] branchlessly.
+    #[inline(always)]
+    fn block_to_words(buf: &[u8; 64]) -> [u32; 16] {
         let mut words = [0u32; 16];
         for i in 0..16 {
             words[i] = u32::from_le_bytes([
@@ -138,16 +129,48 @@ pub fn prehash_message(domain: &Domain, msg: &[u8]) -> [u32; 8] {
                 buf[i * 4 + 3],
             ]);
         }
-        let mut flags = 0u32;
-        if offset == 0 {
-            flags |= FLAG_CHUNK_START;
-        }
-        if offset + take == total {
-            flags |= FLAG_CHUNK_END;
-        }
-        cv = compress_cv_scalar(&cv, &words, DOMAIN_MSG ^ block_idx, take as u32, flags);
+        words
+    }
+
+    let mut cv = crate::simd_blake3::BLAKE3_IV;
+    let mut buf = [0u8; 64];
+    buf[..24].copy_from_slice(&header);
+    buf[24..64].copy_from_slice(&msg[..40]);
+    cv = compress_cv_scalar(&cv, &block_to_words(&buf), DOMAIN_MSG, 64, FLAG_CHUNK_START);
+
+    let rest = &msg[40..];
+    let mut chunks = rest.chunks_exact(64);
+    let rem = chunks.remainder();
+    let num_chunks = chunks.len();
+    let mut block_idx = 1u64;
+
+    for (ci, chunk) in chunks.by_ref().enumerate() {
+        let chunk_arr: &[u8; 64] = chunk.try_into().unwrap();
+        let flags = if rem.is_empty() && ci + 1 == num_chunks {
+            FLAG_CHUNK_END
+        } else {
+            0
+        };
+        cv = compress_cv_scalar(
+            &cv,
+            &block_to_words(chunk_arr),
+            DOMAIN_MSG ^ block_idx,
+            64,
+            flags,
+        );
         block_idx += 1;
-        offset += take;
+    }
+
+    if !rem.is_empty() {
+        let mut tail = [0u8; 64];
+        tail[..rem.len()].copy_from_slice(rem);
+        cv = compress_cv_scalar(
+            &cv,
+            &block_to_words(&tail),
+            DOMAIN_MSG ^ block_idx,
+            rem.len() as u32,
+            FLAG_CHUNK_END,
+        );
     }
     cv
 }
@@ -185,12 +208,24 @@ pub fn hash_chain_ends(domain: &Domain, ends: &[[u32; 4]; CHAINS]) -> WotsPublic
 /// Extract 16 byte digits `d_0..d_15` from the 4-word 16-byte message digest.
 #[inline(always)]
 pub fn digest_to_digits(digest: &[u32; 4]) -> [u32; CHAINS] {
-    let b = words4_to_bytes16(digest);
-    let mut d = [0u32; CHAINS];
-    for i in 0..CHAINS {
-        d[i] = b[i] as u32;
-    }
-    d
+    [
+        digest[0] & 0xff,
+        (digest[0] >> 8) & 0xff,
+        (digest[0] >> 16) & 0xff,
+        digest[0] >> 24,
+        digest[1] & 0xff,
+        (digest[1] >> 8) & 0xff,
+        (digest[1] >> 16) & 0xff,
+        digest[1] >> 24,
+        digest[2] & 0xff,
+        (digest[2] >> 8) & 0xff,
+        (digest[2] >> 16) & 0xff,
+        digest[2] >> 24,
+        digest[3] & 0xff,
+        (digest[3] >> 8) & 0xff,
+        (digest[3] >> 16) & 0xff,
+        digest[3] >> 24,
+    ]
 }
 
 impl WotsKeyPair {
@@ -465,6 +500,53 @@ pub fn recover_pk(domain: &Domain, msg: &[u8], sig: &WotsSignature) -> Option<Wo
     Some(hash_chain_ends(domain, &vals))
 }
 
+/// Maximum number of signatures verified on a stack-allocated `ChainJob` buffer
+/// (`4 * 16 = 64` jobs ≈ 3.3 KiB, safe even on constrained WASM stacks).
+const BATCH_STACK_SIGS: usize = 4;
+
+const ZERO_JOB: ChainJob = ChainJob {
+    entity: [0; 4],
+    slot_lo: 0,
+    slot_hi: 0,
+    chain: 0,
+    start_step: 0,
+    steps: 0,
+    val: [0; 4],
+};
+
+#[inline]
+fn fill_chain_jobs(domain: &Domain, msg: &[u8], sig: &WotsSignature, dst: &mut [ChainJob]) -> bool {
+    let msg_cv = prehash_message(domain, msg);
+    let salt_words = bytes16_to_words4(&sig.salt);
+    let digest = msg_salt_hash_scalar(&msg_cv, &salt_words);
+    if byte_sum_words4(&digest) != TARGET_SUM {
+        return false;
+    }
+    let digits = digest_to_digits(&digest);
+    let (ent, slot_lo, slot_hi) = domain.words();
+    for c in 0..CHAINS {
+        dst[c] = ChainJob {
+            entity: ent,
+            slot_lo,
+            slot_hi,
+            chain: c as u32,
+            start_step: digits[c],
+            steps: MAX_STEP - digits[c],
+            val: bytes16_to_words4(&sig.chains[c]),
+        };
+    }
+    true
+}
+
+#[inline]
+fn ends_from_jobs(jobs: &[ChainJob]) -> [[u32; 4]; CHAINS] {
+    let mut ends = [[0u32; 4]; CHAINS];
+    for c in 0..CHAINS {
+        ends[c] = jobs[c].val;
+    }
+    ends
+}
+
 /// Batch-verify `N` independent WOTS+C signatures using dynamic lane-refilling 16-way AVX-512F /
 /// 8-way AVX2 / 4-way NEON (`100%` SIMD lane utilization across all `16 * N` chains!).
 ///
@@ -473,36 +555,40 @@ pub fn verify_batch(items: &[(&WotsPublicKey, Domain, &[u8], &WotsSignature)]) -
     if items.is_empty() {
         return true;
     }
-    let mut jobs = Vec::with_capacity(items.len() * CHAINS);
-    for &(_pk, domain, msg, sig) in items {
-        let msg_cv = prehash_message(&domain, msg);
-        let salt_words = bytes16_to_words4(&sig.salt);
-        let digest = msg_salt_hash_scalar(&msg_cv, &salt_words);
-        if byte_sum_words4(&digest) != TARGET_SUM {
-            return false;
+    if items.len() == 1 {
+        let (pk, domain, msg, sig) = items[0];
+        return verify_one(pk, &domain, msg, sig);
+    }
+
+    let total_jobs = items.len() * CHAINS;
+    if items.len() <= BATCH_STACK_SIGS {
+        let mut jobs = [ZERO_JOB; BATCH_STACK_SIGS * CHAINS];
+        for (idx, &(_pk, domain, msg, sig)) in items.iter().enumerate() {
+            if !fill_chain_jobs(&domain, msg, sig, &mut jobs[idx * CHAINS..(idx + 1) * CHAINS]) {
+                return false;
+            }
         }
-        let digits = digest_to_digits(&digest);
-        let (ent, slot_lo, slot_hi) = domain.words();
-        for c in 0..CHAINS {
-            jobs.push(ChainJob {
-                entity: ent,
-                slot_lo,
-                slot_hi,
-                chain: c as u32,
-                start_step: digits[c],
-                steps: MAX_STEP - digits[c],
-                val: bytes16_to_words4(&sig.chains[c]),
-            });
+        walk_chains_pool(&mut jobs[..total_jobs]);
+        for (idx, &(pk, domain, _msg, _sig)) in items.iter().enumerate() {
+            let ends = ends_from_jobs(&jobs[idx * CHAINS..(idx + 1) * CHAINS]);
+            if hash_chain_ends(&domain, &ends) != *pk {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    let mut jobs = alloc::vec![ZERO_JOB; total_jobs];
+    for (idx, &(_pk, domain, msg, sig)) in items.iter().enumerate() {
+        if !fill_chain_jobs(&domain, msg, sig, &mut jobs[idx * CHAINS..(idx + 1) * CHAINS]) {
+            return false;
         }
     }
 
     walk_chains_pool(&mut jobs);
 
     for (idx, &(pk, domain, _msg, _sig)) in items.iter().enumerate() {
-        let mut ends = [[0u32; 4]; CHAINS];
-        for c in 0..CHAINS {
-            ends[c] = jobs[idx * CHAINS + c].val;
-        }
+        let ends = ends_from_jobs(&jobs[idx * CHAINS..(idx + 1) * CHAINS]);
         if hash_chain_ends(&domain, &ends) != *pk {
             return false;
         }
@@ -513,37 +599,38 @@ pub fn verify_batch(items: &[(&WotsPublicKey, Domain, &[u8], &WotsSignature)]) -
 /// Batch-recover public keys for `N` signatures (for consensus Merkle certificate batch verification).
 /// Returns `None` if any signature fails the fixed-sum check `sum(d) == TARGET_SUM`.
 pub fn recover_pks_batch(items: &[(Domain, &[u8], &WotsSignature)]) -> Option<Vec<WotsPublicKey>> {
-    let mut jobs = Vec::with_capacity(items.len() * CHAINS);
-    for &(domain, msg, sig) in items {
-        let msg_cv = prehash_message(&domain, msg);
-        let salt_words = bytes16_to_words4(&sig.salt);
-        let digest = msg_salt_hash_scalar(&msg_cv, &salt_words);
-        if byte_sum_words4(&digest) != TARGET_SUM {
-            return None;
+    if items.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let total_jobs = items.len() * CHAINS;
+    let mut out = Vec::with_capacity(items.len());
+    if items.len() <= BATCH_STACK_SIGS {
+        let mut jobs = [ZERO_JOB; BATCH_STACK_SIGS * CHAINS];
+        for (idx, &(domain, msg, sig)) in items.iter().enumerate() {
+            if !fill_chain_jobs(&domain, msg, sig, &mut jobs[idx * CHAINS..(idx + 1) * CHAINS]) {
+                return None;
+            }
         }
-        let digits = digest_to_digits(&digest);
-        let (ent, slot_lo, slot_hi) = domain.words();
-        for c in 0..CHAINS {
-            jobs.push(ChainJob {
-                entity: ent,
-                slot_lo,
-                slot_hi,
-                chain: c as u32,
-                start_step: digits[c],
-                steps: MAX_STEP - digits[c],
-                val: bytes16_to_words4(&sig.chains[c]),
-            });
+        walk_chains_pool(&mut jobs[..total_jobs]);
+        for (idx, &(domain, _msg, _sig)) in items.iter().enumerate() {
+            let ends = ends_from_jobs(&jobs[idx * CHAINS..(idx + 1) * CHAINS]);
+            out.push(hash_chain_ends(&domain, &ends));
+        }
+        return Some(out);
+    }
+
+    let mut jobs = alloc::vec![ZERO_JOB; total_jobs];
+    for (idx, &(domain, msg, sig)) in items.iter().enumerate() {
+        if !fill_chain_jobs(&domain, msg, sig, &mut jobs[idx * CHAINS..(idx + 1) * CHAINS]) {
+            return None;
         }
     }
 
     walk_chains_pool(&mut jobs);
 
-    let mut out = Vec::with_capacity(items.len());
     for (idx, &(domain, _msg, _sig)) in items.iter().enumerate() {
-        let mut ends = [[0u32; 4]; CHAINS];
-        for c in 0..CHAINS {
-            ends[c] = jobs[idx * CHAINS + c].val;
-        }
+        let ends = ends_from_jobs(&jobs[idx * CHAINS..(idx + 1) * CHAINS]);
         out.push(hash_chain_ends(&domain, &ends));
     }
     Some(out)

@@ -31,7 +31,10 @@ use crate::reed_solomon::ReedSolomon;
 use binary_fields::BinaryFieldElement;
 
 #[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 #[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
 use crate::gpu::{fft::GpuFft, GpuDevice};
@@ -117,7 +120,7 @@ pub struct GpuBackend {
     /// Fallback to CPU if GPU operations fail
     cpu_fallback: CpuBackend,
     /// Track if GPU is currently working (disable after failures)
-    enabled: Arc<Mutex<bool>>,
+    enabled: Arc<AtomicBool>,
 }
 
 #[cfg(all(feature = "webgpu", not(target_arch = "wasm32")))]
@@ -133,16 +136,18 @@ impl GpuBackend {
         Ok(Self {
             fft: Arc::new(Mutex::new(fft)),
             cpu_fallback: CpuBackend,
-            enabled: Arc::new(Mutex::new(true)),
+            enabled: Arc::new(AtomicBool::new(true)),
         })
     }
 
+    #[inline]
     fn is_enabled(&self) -> bool {
-        *self.enabled.lock().unwrap()
+        self.enabled.load(Ordering::Acquire)
     }
 
+    #[inline]
     fn disable(&self) {
-        *self.enabled.lock().unwrap() = false;
+        self.enabled.store(false, Ordering::Release);
     }
 }
 

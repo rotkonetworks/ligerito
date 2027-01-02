@@ -61,7 +61,15 @@ fn hash_leaves_into<T: Pod + Send + Sync>(leaves: &[T], dst: &mut [Hash]) {
             return;
         }
     }
-    for (out, leaf) in dst[..n].iter_mut().zip(leaves.iter()) {
+    let mut out_chunks = dst[..n].chunks_exact_mut(4);
+    let mut leaf_chunks = leaves.chunks_exact(4);
+    for (out_chunk, leaf_chunk) in out_chunks.by_ref().zip(leaf_chunks.by_ref()) {
+        out_chunk[0] = hash_leaf(&leaf_chunk[0]);
+        out_chunk[1] = hash_leaf(&leaf_chunk[1]);
+        out_chunk[2] = hash_leaf(&leaf_chunk[2]);
+        out_chunk[3] = hash_leaf(&leaf_chunk[3]);
+    }
+    for (out, leaf) in out_chunks.into_remainder().iter_mut().zip(leaf_chunks.remainder().iter()) {
         *out = hash_leaf(leaf);
     }
 }
@@ -242,7 +250,10 @@ fn verify_ith_layer(
         queries[next_cnt] = query >> 1;
 
         if (query & 1) == 0 && i + 1 < curr_cnt && queries[i + 1] == sibling {
-            layer[next_cnt] = hash_siblings(&layer[i], &layer[i + 1]);
+            #[cfg(feature = "op-count")]
+            crate::op_count::NODE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let h = hash_pair_contiguous(&layer[i..i + 2]);
+            layer[next_cnt] = h;
             i += 2;
         } else {
             let pp = *proof.get(proof_cnt)?;
@@ -339,6 +350,70 @@ pub fn prove_batch_with_cap(
     }
 }
 
+/// Fold a power-of-two `buf` layer upward in-place to its single root hash.
+/// Unrolls 4 independent sibling pairs per step to break store-to-load alias hazards.
+#[inline]
+fn fold_hash_buffer_in_place(buf: &mut [Hash]) -> Hash {
+    let mut len = buf.len();
+    debug_assert!(len >= 1 && len.is_power_of_two());
+    while len > 1 {
+        let next_len = len >> 1;
+        let mut j = 0;
+        while j + 4 <= next_len {
+            let h0 = hash_pair_contiguous(&buf[2 * j..2 * j + 2]);
+            let h1 = hash_pair_contiguous(&buf[2 * j + 2..2 * j + 4]);
+            let h2 = hash_pair_contiguous(&buf[2 * j + 4..2 * j + 6]);
+            let h3 = hash_pair_contiguous(&buf[2 * j + 6..2 * j + 8]);
+            buf[j] = h0;
+            buf[j + 1] = h1;
+            buf[j + 2] = h2;
+            buf[j + 3] = h3;
+            j += 4;
+        }
+        while j < next_len {
+            let h = hash_pair_contiguous(&buf[2 * j..2 * j + 2]);
+            buf[j] = h;
+            j += 1;
+        }
+        len = next_len;
+    }
+    buf[0]
+}
+
+/// Hash contiguous sibling pairs from `src` directly into `dst[..src.len() / 2]`.
+#[inline]
+fn hash_pairs_into(src: &[Hash], dst: &mut [Hash]) {
+    let half = src.len() >> 1;
+    debug_assert_eq!(dst.len(), half);
+    #[cfg(feature = "parallel")]
+    {
+        if half >= 64 {
+            dst[..half]
+                .par_iter_mut()
+                .zip(src.par_chunks_exact(2))
+                .for_each(|(out, pair)| {
+                    *out = hash_pair_contiguous(pair);
+                });
+            return;
+        }
+    }
+    let mut dst_chunks = dst[..half].chunks_exact_mut(4);
+    let mut src_chunks = src.chunks_exact(8);
+    for (d, s) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+        d[0] = hash_pair_contiguous(&s[0..2]);
+        d[1] = hash_pair_contiguous(&s[2..4]);
+        d[2] = hash_pair_contiguous(&s[4..6]);
+        d[3] = hash_pair_contiguous(&s[6..8]);
+    }
+    for (out, pair) in dst_chunks
+        .into_remainder()
+        .iter_mut()
+        .zip(src_chunks.remainder().chunks_exact(2))
+    {
+        *out = hash_pair_contiguous(pair);
+    }
+}
+
 /// Fold a power-of-two `cap_nodes` layer upward in-place to its single root hash.
 #[inline]
 fn fold_cap_to_root(cap_nodes: &[Hash]) -> Hash {
@@ -353,35 +428,19 @@ fn fold_cap_to_root(cap_nodes: &[Hash]) -> Hash {
         core::sync::atomic::Ordering::Relaxed,
     );
 
+    if cap_nodes.len() == 2 {
+        return hash_pair_contiguous(cap_nodes);
+    }
+
     let half = cap_nodes.len() >> 1;
     if half <= STACK_SCRATCH_CAP {
         let mut buf = [[0u8; 32]; STACK_SCRATCH_CAP];
-        for (dst, pair) in buf[..half].iter_mut().zip(cap_nodes.chunks_exact(2)) {
-            *dst = hash_pair_contiguous(pair);
-        }
-        let mut len = half;
-        while len > 1 {
-            let next_len = len >> 1;
-            for j in 0..next_len {
-                buf[j] = hash_pair_contiguous(&buf[2 * j..2 * j + 2]);
-            }
-            len = next_len;
-        }
-        buf[0]
+        hash_pairs_into(cap_nodes, &mut buf[..half]);
+        fold_hash_buffer_in_place(&mut buf[..half])
     } else {
-        let mut buf = Vec::with_capacity(half);
-        for pair in cap_nodes.chunks_exact(2) {
-            buf.push(hash_pair_contiguous(pair));
-        }
-        let mut len = half;
-        while len > 1 {
-            let next_len = len >> 1;
-            for j in 0..next_len {
-                buf[j] = hash_pair_contiguous(&buf[2 * j..2 * j + 2]);
-            }
-            len = next_len;
-        }
-        buf[0]
+        let mut buf = vec![[0u8; 32]; half];
+        hash_pairs_into(cap_nodes, &mut buf);
+        fold_hash_buffer_in_place(&mut buf)
     }
 }
 

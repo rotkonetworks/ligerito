@@ -201,40 +201,6 @@ pub(crate) fn collect_batch_sibling_flat_indices(
     Ok(siblings)
 }
 
-/// Read back a `MAP_READ | COPY_DST` staging buffer asynchronously.
-///
-/// Works on both native (`wgpu::Maintain::Wait`) and `wasm32` (browser microtask).
-pub(crate) async fn read_staging_buffer(
-    device: &wgpu::Device,
-    staging: &Buffer,
-    size: u64,
-) -> Result<Vec<u8>, GpuError> {
-    if size == 0 {
-        return Ok(Vec::new());
-    }
-    let slice = staging.slice(0..size);
-    let (tx, rx) = futures::channel::oneshot::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-
-    #[cfg(not(target_arch = "wasm32"))]
-    device.poll(wgpu::Maintain::Wait);
-    #[cfg(target_arch = "wasm32")]
-    let _ = device;
-
-    match rx.await {
-        Ok(Ok(())) => {
-            let data = slice.get_mapped_range();
-            let out = data.to_vec();
-            drop(data);
-            staging.unmap();
-            Ok(out)
-        }
-        _ => Err(GpuError::BufferMapFailed),
-    }
-}
-
 /// Map a `MAP_READ | COPY_DST` staging buffer once and invoke `decode` directly
 /// on the mapped slice without allocating an intermediate `Vec<u8>`.
 async fn map_staging_and_decode<T>(
@@ -1136,8 +1102,15 @@ impl WebGpuCommitBackend {
                 reason: "poly length does not equal m * n",
             });
         }
-        self.commit_inner_async(Some(bytemuck::cast_slice(poly)), None, m, n, rs)
-            .await
+        self.commit_inner_async(
+            Some(bytemuck::cast_slice(poly)),
+            None,
+            None::<fn(&mut wgpu::CommandEncoder)>,
+            m,
+            n,
+            rs,
+        )
+        .await
     }
 
     /// Commit to a polynomial that is **already resident** in a GPU buffer
@@ -1153,19 +1126,48 @@ impl WebGpuCommitBackend {
     where
         F: BinaryFieldElement + Send + Sync + Pod + 'static,
     {
-        self.commit_inner_async(None, Some(src_buf), m, n, rs).await
+        self.commit_inner_async(
+            None,
+            Some(src_buf),
+            None::<fn(&mut wgpu::CommandEncoder)>,
+            m,
+            n,
+            rs,
+        )
+        .await
     }
 
-    async fn commit_inner_async<F>(
+    /// Commit to a polynomial that will be produced in `src_buf` by
+    /// `record_prologue` inside the same `CommandEncoder` and `queue.submit`
+    /// batch as the RS encode, Merkle commit, and 32-byte root readback.
+    pub(crate) async fn commit_resident_buffer_with_prologue_async<F, P>(
+        &self,
+        src_buf: &Buffer,
+        m: usize,
+        n: usize,
+        rs: &ReedSolomon<F>,
+        record_prologue: P,
+    ) -> Result<GpuCommitment<F>, GpuError>
+    where
+        F: BinaryFieldElement + Send + Sync + Pod + 'static,
+        P: FnOnce(&mut wgpu::CommandEncoder),
+    {
+        self.commit_inner_async(None, Some(src_buf), Some(record_prologue), m, n, rs)
+            .await
+    }
+
+    async fn commit_inner_async<F, P>(
         &self,
         host_bytes: Option<&[u8]>,
         gpu_src: Option<&Buffer>,
+        record_prologue: Option<P>,
         m: usize,
         n: usize,
         rs: &ReedSolomon<F>,
     ) -> Result<GpuCommitment<F>, GpuError>
     where
         F: BinaryFieldElement + Send + Sync + Pod + 'static,
+        P: FnOnce(&mut wgpu::CommandEncoder),
     {
         let field = FieldKind::from_type::<F>()?;
         let block = rs.block_length();
@@ -1370,6 +1372,12 @@ impl WebGpuCommitBackend {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ligerito_resident_commit_encoder"),
             });
+
+        // Record optional fused prologue pass (e.g. partial_eval_lift) before
+        // copying `gpu_src` into `matrix_buf`.
+        if let Some(prologue) = record_prologue {
+            prologue(&mut encoder);
+        }
 
         // Optional GPU-to-GPU copy from resident polynomial buffer.
         if let Some(src) = gpu_src {

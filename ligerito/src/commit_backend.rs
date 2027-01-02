@@ -77,14 +77,22 @@ impl<F: BinaryFieldElement + Send + Sync + bytemuck::Pod + 'static> ResidentComm
         &self,
         queries: &[usize],
     ) -> core::result::Result<(Vec<Vec<F>>, BatchedMerkleProof), Self::Error> {
-        let rows: Vec<Vec<F>> = queries
-            .iter()
-            .map(|&q| {
-                (0..self.num_cols)
-                    .map(|c| self.cols[c * self.num_rows + q])
-                    .collect()
-            })
-            .collect();
+        let num_rows = self.num_rows;
+        let num_cols = self.num_cols;
+        let mut rows = Vec::with_capacity(queries.len());
+        if !queries.is_empty() {
+            let cols = &self.cols[..num_cols * num_rows];
+            for &q in queries {
+                let mut row = Vec::with_capacity(num_cols);
+                if num_cols > 0 {
+                    assert!(q < num_rows, "query index out of bounds");
+                    for col in cols.chunks_exact(num_rows) {
+                        row.push(col[q]);
+                    }
+                }
+                rows.push(row);
+            }
+        }
         let proof = self.tree.prove(queries);
         Ok((rows, proof))
     }

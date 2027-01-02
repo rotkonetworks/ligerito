@@ -204,6 +204,85 @@ macro_rules! blake3_after_round0_head {
     }};
 }
 
+/// Round-0 G-functions 0..=6 only. For v2 msg-salt grinding they consume only
+/// `m[0..14]` (tag, zeros, and fixed salt words `s0..s1`), so this prefix is
+/// loop-invariant across all grind iterations.
+#[allow(unused_macros)]
+macro_rules! blake3_round0_g0_to_g6 {
+    ($g:ident) => {{
+        $g!(0, 4, 8, 12, 0, 1);
+        $g!(1, 5, 9, 13, 2, 3);
+        $g!(2, 6, 10, 14, 4, 5);
+        $g!(3, 7, 11, 15, 6, 7);
+        $g!(0, 5, 10, 15, 8, 9);
+        $g!(1, 6, 11, 12, 10, 11);
+        $g!(2, 7, 8, 13, 12, 13);
+    }};
+}
+
+/// Everything after [`blake3_round0_g0_to_g6`]: round-0 G7 and rounds 1..=6.
+#[allow(unused_macros)]
+macro_rules! blake3_after_round0_g6 {
+    ($g:ident) => {{
+        // round 0 G7
+        $g!(3, 4, 9, 14, 14, 15);
+        // round 1
+        $g!(0, 4, 8, 12, 2, 6);
+        $g!(1, 5, 9, 13, 3, 10);
+        $g!(2, 6, 10, 14, 7, 0);
+        $g!(3, 7, 11, 15, 4, 13);
+        $g!(0, 5, 10, 15, 1, 11);
+        $g!(1, 6, 11, 12, 12, 5);
+        $g!(2, 7, 8, 13, 9, 14);
+        $g!(3, 4, 9, 14, 15, 8);
+        // round 2
+        $g!(0, 4, 8, 12, 3, 4);
+        $g!(1, 5, 9, 13, 10, 12);
+        $g!(2, 6, 10, 14, 13, 2);
+        $g!(3, 7, 11, 15, 7, 14);
+        $g!(0, 5, 10, 15, 6, 5);
+        $g!(1, 6, 11, 12, 9, 0);
+        $g!(2, 7, 8, 13, 11, 15);
+        $g!(3, 4, 9, 14, 8, 1);
+        // round 3
+        $g!(0, 4, 8, 12, 10, 7);
+        $g!(1, 5, 9, 13, 12, 9);
+        $g!(2, 6, 10, 14, 14, 3);
+        $g!(3, 7, 11, 15, 13, 15);
+        $g!(0, 5, 10, 15, 4, 0);
+        $g!(1, 6, 11, 12, 11, 2);
+        $g!(2, 7, 8, 13, 5, 8);
+        $g!(3, 4, 9, 14, 1, 6);
+        // round 4
+        $g!(0, 4, 8, 12, 12, 13);
+        $g!(1, 5, 9, 13, 9, 11);
+        $g!(2, 6, 10, 14, 15, 10);
+        $g!(3, 7, 11, 15, 14, 8);
+        $g!(0, 5, 10, 15, 7, 2);
+        $g!(1, 6, 11, 12, 5, 3);
+        $g!(2, 7, 8, 13, 0, 1);
+        $g!(3, 4, 9, 14, 6, 4);
+        // round 5
+        $g!(0, 4, 8, 12, 9, 14);
+        $g!(1, 5, 9, 13, 11, 5);
+        $g!(2, 6, 10, 14, 8, 12);
+        $g!(3, 7, 11, 15, 15, 1);
+        $g!(0, 5, 10, 15, 13, 3);
+        $g!(1, 6, 11, 12, 0, 10);
+        $g!(2, 7, 8, 13, 2, 6);
+        $g!(3, 4, 9, 14, 4, 7);
+        // round 6
+        $g!(0, 4, 8, 12, 11, 15);
+        $g!(1, 5, 9, 13, 5, 0);
+        $g!(2, 6, 10, 14, 1, 9);
+        $g!(3, 7, 11, 15, 8, 6);
+        $g!(0, 5, 10, 15, 14, 10);
+        $g!(1, 6, 11, 12, 2, 12);
+        $g!(2, 7, 8, 13, 3, 4);
+        $g!(3, 4, 9, 14, 7, 13);
+    }};
+}
+
 /// One independent WOTS+C chain walk job for multi-signature batch verification.
 #[derive(Clone, Copy, Debug)]
 pub struct ChainJob {
@@ -396,7 +475,132 @@ pub fn byte_sum_words4(w: &[u32; 4]) -> u32 {
     (s16 & 0xffff) + (s16 >> 16)
 }
 
-/// Scalar 16-chain lockstep walk (portable oracle).
+/// Round-0 G0..=G4 of a scalar v2 chain step: depends only on `(entity, slot_lo, slot_hi)`.
+#[inline(always)]
+fn chain_prefix_scalar(entity: &[u32; 4], slot_lo: u32, slot_hi: u32) -> [u32; 16] {
+    let mut s = [
+        entity[0],
+        entity[1],
+        entity[2],
+        entity[3],
+        slot_lo,
+        slot_hi,
+        CHAIN_KEY_TAG[0],
+        CHAIN_KEY_TAG[1],
+        BLAKE3_IV[0],
+        BLAKE3_IV[1],
+        BLAKE3_IV[2],
+        BLAKE3_IV[3],
+        0,
+        0,
+        WOTS_BLOCK_LEN,
+        FLAG_CHAIN_STEP,
+    ];
+    macro_rules! g {
+        ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {
+            g_scalar(&mut s, $a, $b, $c, $d, 0, 0);
+        };
+    }
+    blake3_round0_head!(g);
+    s
+}
+
+/// Finish a scalar v2 chain step from a [`chain_prefix_scalar`] state.
+#[inline(always)]
+fn chain_finish_scalar(
+    pre: &[u32; 16],
+    chain: u32,
+    step: u32,
+    val: &[u32; 4],
+) -> [u32; 4] {
+    let mut s = *pre;
+    let blk = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, chain, val[0], val[1], val[2], val[3], step,
+    ];
+    macro_rules! g {
+        ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {
+            g_scalar(&mut s, $a, $b, $c, $d, blk[$x], blk[$y]);
+        };
+    }
+    blake3_after_round0_head!(g);
+    [s[0] ^ s[8], s[1] ^ s[9], s[2] ^ s[10], s[3] ^ s[11]]
+}
+
+/// Round-0 G0..=G6 of a scalar v2 msg-salt compression: loop-invariant across all grind counters.
+#[inline(always)]
+fn msg_salt_prefix_scalar(msg_cv: &[u32; 8], salt_base: &[u32; 4]) -> [u32; 16] {
+    let mut s = [
+        msg_cv[0],
+        msg_cv[1],
+        msg_cv[2],
+        msg_cv[3],
+        msg_cv[4],
+        msg_cv[5],
+        msg_cv[6],
+        msg_cv[7],
+        BLAKE3_IV[0],
+        BLAKE3_IV[1],
+        BLAKE3_IV[2],
+        BLAKE3_IV[3],
+        0,
+        0,
+        WOTS_BLOCK_LEN,
+        FLAG_MSG_SALT,
+    ];
+    let blk = [
+        MSG_BLOCK_TAG[0],
+        MSG_BLOCK_TAG[1],
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        salt_base[0],
+        salt_base[1],
+        salt_base[2],
+        0,
+    ];
+    macro_rules! g {
+        ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {
+            g_scalar(&mut s, $a, $b, $c, $d, blk[$x], blk[$y]);
+        };
+    }
+    blake3_round0_g0_to_g6!(g);
+    s
+}
+
+/// Finish a scalar v2 msg-salt compression from a [`msg_salt_prefix_scalar`] state.
+#[inline(always)]
+fn msg_salt_finish_scalar(
+    pre: &[u32; 16],
+    tag0: u32,
+    tag1: u32,
+    s0: u32,
+    s1: u32,
+    s2: u32,
+    ctr: u32,
+) -> [u32; 4] {
+    let mut s = *pre;
+    let blk = [
+        tag0, tag1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, s0, s1, s2, ctr,
+    ];
+    macro_rules! g {
+        ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {
+            g_scalar(&mut s, $a, $b, $c, $d, blk[$x], blk[$y]);
+        };
+    }
+    blake3_after_round0_g6!(g);
+    [s[0] ^ s[8], s[1] ^ s[9], s[2] ^ s[10], s[3] ^ s[11]]
+}
+
+/// Scalar 16-chain lockstep walk (portable oracle & WASM path).
+/// Hoists the shared round-0 key prefix once for all 16 chains and pipelines
+/// groups of 4 independent chains to expose ILP on scalar/WASM targets.
 pub fn walk_chains_16_scalar(
     entity: &[u32; 4],
     slot_lo: u32,
@@ -405,24 +609,82 @@ pub fn walk_chains_16_scalar(
     counts: &[u32; 16],
     vals: &mut [[u32; 4]; 16],
 ) {
-    for chain in 0..16 {
-        let mut step = start_steps[chain];
-        let mut v = vals[chain];
-        for _ in 0..counts[chain] {
-            v = chain_step_scalar(entity, slot_lo, slot_hi, chain as u32, step, &v);
-            step += 1;
+    let pre = chain_prefix_scalar(entity, slot_lo, slot_hi);
+    let mut base = 0usize;
+    while base < 16 {
+        let mut s0 = start_steps[base];
+        let mut s1 = start_steps[base + 1];
+        let mut s2 = start_steps[base + 2];
+        let mut s3 = start_steps[base + 3];
+        let mut r0 = counts[base];
+        let mut r1 = counts[base + 1];
+        let mut r2 = counts[base + 2];
+        let mut r3 = counts[base + 3];
+        let mut v0 = vals[base];
+        let mut v1 = vals[base + 1];
+        let mut v2 = vals[base + 2];
+        let mut v3 = vals[base + 3];
+        let c0 = base as u32;
+        let c1 = (base + 1) as u32;
+        let c2 = (base + 2) as u32;
+        let c3 = (base + 3) as u32;
+
+        let min_r = r0.min(r1).min(r2).min(r3);
+        for _ in 0..min_r {
+            let n0 = chain_finish_scalar(&pre, c0, s0, &v0);
+            let n1 = chain_finish_scalar(&pre, c1, s1, &v1);
+            let n2 = chain_finish_scalar(&pre, c2, s2, &v2);
+            let n3 = chain_finish_scalar(&pre, c3, s3, &v3);
+            v0 = n0;
+            v1 = n1;
+            v2 = n2;
+            v3 = n3;
+            s0 += 1;
+            s1 += 1;
+            s2 += 1;
+            s3 += 1;
         }
-        vals[chain] = v;
+        r0 -= min_r;
+        r1 -= min_r;
+        r2 -= min_r;
+        r3 -= min_r;
+
+        for _ in 0..r0 {
+            v0 = chain_finish_scalar(&pre, c0, s0, &v0);
+            s0 += 1;
+        }
+        for _ in 0..r1 {
+            v1 = chain_finish_scalar(&pre, c1, s1, &v1);
+            s1 += 1;
+        }
+        for _ in 0..r2 {
+            v2 = chain_finish_scalar(&pre, c2, s2, &v2);
+            s2 += 1;
+        }
+        for _ in 0..r3 {
+            v3 = chain_finish_scalar(&pre, c3, s3, &v3);
+            s3 += 1;
+        }
+
+        vals[base] = v0;
+        vals[base + 1] = v1;
+        vals[base + 2] = v2;
+        vals[base + 3] = v3;
+        base += 4;
     }
 }
 
 /// Scalar pool walk for batch verification.
 pub fn walk_chains_pool_scalar(jobs: &mut [ChainJob]) {
     for job in jobs.iter_mut() {
+        if job.steps == 0 {
+            continue;
+        }
+        let pre = chain_prefix_scalar(&job.entity, job.slot_lo, job.slot_hi);
         let mut step = job.start_step;
         let mut v = job.val;
         for _ in 0..job.steps {
-            v = chain_step_scalar(&job.entity, job.slot_lo, job.slot_hi, job.chain, step, &v);
+            v = chain_finish_scalar(&pre, job.chain, step, &v);
             step += 1;
         }
         job.val = v;
@@ -432,22 +694,27 @@ pub fn walk_chains_pool_scalar(jobs: &mut [ChainJob]) {
 /// Scalar deterministic salt grinding: finds the smallest `counter >= 0` such that
 /// `byte_sum(H_msg(msg_cv, [salt_base[0], salt_base[1], salt_base[2], salt_base[3].wrapping_add(counter)])) == target_sum`
 /// (the counter lives in salt word 3 = block word `m[15]`, the last word round 0 consumes, so
-/// almost all of round 0 is loop-invariant during grinding)
+/// round 0 G0..=G6 is hoisted outside the grind loop)
 pub fn grind_salt_scalar_impl(
     msg_cv: &[u32; 8],
     salt_base: &[u32; 4],
     target_sum: u32,
 ) -> ([u32; 4], [u32; 4]) {
+    let pre = msg_salt_prefix_scalar(msg_cv, salt_base);
     let mut c = 0u32;
     loop {
-        let salt = [
+        let ctr = salt_base[3].wrapping_add(c);
+        let digest = msg_salt_finish_scalar(
+            &pre,
+            MSG_BLOCK_TAG[0],
+            MSG_BLOCK_TAG[1],
             salt_base[0],
             salt_base[1],
             salt_base[2],
-            salt_base[3].wrapping_add(c),
-        ];
-        let digest = msg_salt_hash_scalar(msg_cv, &salt);
+            ctr,
+        );
         if byte_sum_words4(&digest) == target_sum {
+            let salt = [salt_base[0], salt_base[1], salt_base[2], ctr];
             return (salt, digest);
         }
         c = c.wrapping_add(1);
@@ -760,6 +1027,7 @@ pub mod avx512 {
 
     /// 16-way BLAKE3 compression of one block (`counter = 0`), returning output words 0..4.
     /// Written over the full schedule; zero message words are constant-folded by LLVM.
+    #[allow(dead_code)]
     #[inline]
     #[target_feature(enable = "avx512f")]
     unsafe fn compress16(cv: &[__m512i; 8], m: &[__m512i; 16], flags: u32) -> [__m512i; 4] {
@@ -1173,13 +1441,72 @@ pub mod avx512 {
         let mask_ffff = _mm512_set1_epi32(0x0000_ffff);
         let target_vec = _mm512_set1_epi32(target_sum as i32);
 
+        // Hoist round-0 G0..=G6 (depends only on msg_cv, tag, zeros, s0, s1 — invariant across all counters).
+        let pre = {
+            let mut v = [
+                cv[0],
+                cv[1],
+                cv[2],
+                cv[3],
+                cv[4],
+                cv[5],
+                cv[6],
+                cv[7],
+                _mm512_set1_epi32(BLAKE3_IV[0] as i32),
+                _mm512_set1_epi32(BLAKE3_IV[1] as i32),
+                _mm512_set1_epi32(BLAKE3_IV[2] as i32),
+                _mm512_set1_epi32(BLAKE3_IV[3] as i32),
+                zero,
+                zero,
+                _mm512_set1_epi32(WOTS_BLOCK_LEN as i32),
+                _mm512_set1_epi32(FLAG_MSG_SALT as i32),
+            ];
+            let block_pre = [
+                tag0, tag1, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, s0, s1, s2,
+                zero,
+            ];
+            macro_rules! g {
+                ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
+                    let (a, b, c, d) = ($a, $b, $c, $d);
+                    v[a] = _mm512_add_epi32(_mm512_add_epi32(v[a], v[b]), block_pre[$x]);
+                    v[d] = _mm512_ror_epi32(_mm512_xor_si512(v[d], v[a]), 16);
+                    v[c] = _mm512_add_epi32(v[c], v[d]);
+                    v[b] = _mm512_ror_epi32(_mm512_xor_si512(v[b], v[c]), 12);
+                    v[a] = _mm512_add_epi32(_mm512_add_epi32(v[a], v[b]), block_pre[$y]);
+                    v[d] = _mm512_ror_epi32(_mm512_xor_si512(v[d], v[a]), 8);
+                    v[c] = _mm512_add_epi32(v[c], v[d]);
+                    v[b] = _mm512_ror_epi32(_mm512_xor_si512(v[b], v[c]), 7);
+                }};
+            }
+            blake3_round0_g0_to_g6!(g);
+            v
+        };
+
         let mut base_c = 0u32;
         loop {
             let block = [
                 tag0, tag1, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, s0, s1, s2,
                 ctr,
             ];
-            let [o0, o1, o2, o3] = compress16(&cv, &block, FLAG_MSG_SALT);
+            let mut v = pre;
+            macro_rules! g {
+                ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
+                    let (a, b, c, d) = ($a, $b, $c, $d);
+                    v[a] = _mm512_add_epi32(_mm512_add_epi32(v[a], v[b]), block[$x]);
+                    v[d] = _mm512_ror_epi32(_mm512_xor_si512(v[d], v[a]), 16);
+                    v[c] = _mm512_add_epi32(v[c], v[d]);
+                    v[b] = _mm512_ror_epi32(_mm512_xor_si512(v[b], v[c]), 12);
+                    v[a] = _mm512_add_epi32(_mm512_add_epi32(v[a], v[b]), block[$y]);
+                    v[d] = _mm512_ror_epi32(_mm512_xor_si512(v[d], v[a]), 8);
+                    v[c] = _mm512_add_epi32(v[c], v[d]);
+                    v[b] = _mm512_ror_epi32(_mm512_xor_si512(v[b], v[c]), 7);
+                }};
+            }
+            blake3_after_round0_g6!(g);
+            let o0 = _mm512_xor_si512(v[0], v[8]);
+            let o1 = _mm512_xor_si512(v[1], v[9]);
+            let o2 = _mm512_xor_si512(v[2], v[10]);
+            let o3 = _mm512_xor_si512(v[3], v[11]);
 
             let even = _mm512_add_epi32(
                 _mm512_add_epi32(_mm512_and_si512(o0, mask_ff), _mm512_and_si512(o1, mask_ff)),
@@ -1234,24 +1561,12 @@ pub mod avx2 {
         WOTS_BLOCK_LEN,
     };
 
-    /// 8-way WOTS+C v2 chain step from the walker's register layout (keyed 64-byte block).
+    /// Round-0 G0..=G4 of an 8-way AVX2 v2 chain step (depends only on per-lane keys `m[0..6]`).
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn compress8_chain_step(m: &[__m256i; 12]) -> [__m256i; 4] {
+    unsafe fn chain_prefix8(m: &[__m256i; 12], shuf16: __m256i, shuf8: __m256i) -> [__m256i; 16] {
         let zero = _mm256_setzero_si256();
-        let shuf16 = _mm256_set_epi8(
-            13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
-            13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
-        );
-        let shuf8 = _mm256_set_epi8(
-            12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
-            12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
-        );
-        // v2 keyed chain step: key = entity || slot || tag, block = 0^40 || chain || val || step
-        let m16 = [
-            zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m[6], m[8], m[9], m[10],
-            m[11], m[7],
-        ];
+        let blk = [zero; 16];
         let mut v = [
             m[0],
             m[1],
@@ -1274,6 +1589,42 @@ pub mod avx2 {
         macro_rules! g8 {
             ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
                 let (a, b, c, d) = ($a, $b, $c, $d);
+                v[a] = _mm256_add_epi32(_mm256_add_epi32(v[a], v[b]), blk[$x]);
+                v[d] = _mm256_shuffle_epi8(_mm256_xor_si256(v[d], v[a]), shuf16);
+                v[c] = _mm256_add_epi32(v[c], v[d]);
+                let t = _mm256_xor_si256(v[b], v[c]);
+                v[b] = _mm256_or_si256(_mm256_srli_epi32(t, 12), _mm256_slli_epi32(t, 20));
+                v[a] = _mm256_add_epi32(_mm256_add_epi32(v[a], v[b]), blk[$y]);
+                v[d] = _mm256_shuffle_epi8(_mm256_xor_si256(v[d], v[a]), shuf8);
+                v[c] = _mm256_add_epi32(v[c], v[d]);
+                let t = _mm256_xor_si256(v[b], v[c]);
+                v[b] = _mm256_or_si256(_mm256_srli_epi32(t, 7), _mm256_slli_epi32(t, 25));
+            }};
+        }
+
+        blake3_round0_head!(g8);
+        v
+    }
+
+    /// Finish an 8-way AVX2 v2 chain step from a [`chain_prefix8`] state (round-0 G5.. and rounds 1..6).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn chain_finish8(
+        pre: &[__m256i; 16],
+        m: &[__m256i; 12],
+        shuf16: __m256i,
+        shuf8: __m256i,
+    ) -> [__m256i; 4] {
+        let zero = _mm256_setzero_si256();
+        let m16 = [
+            zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m[6], m[8], m[9], m[10],
+            m[11], m[7],
+        ];
+        let mut v = *pre;
+
+        macro_rules! g8 {
+            ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
+                let (a, b, c, d) = ($a, $b, $c, $d);
                 v[a] = _mm256_add_epi32(_mm256_add_epi32(v[a], v[b]), m16[$x]);
                 v[d] = _mm256_shuffle_epi8(_mm256_xor_si256(v[d], v[a]), shuf16);
                 v[c] = _mm256_add_epi32(v[c], v[d]);
@@ -1287,7 +1638,7 @@ pub mod avx2 {
             }};
         }
 
-        blake3_rounds_unrolled!(g8);
+        blake3_after_round0_head!(g8);
 
         [
             _mm256_xor_si256(v[0], v[8]),
@@ -1309,6 +1660,14 @@ pub mod avx2 {
     ) {
         let zero = _mm256_setzero_si256();
         let one = _mm256_set1_epi32(1);
+        let shuf16 = _mm256_set_epi8(
+            13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+            13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+        );
+        let shuf8 = _mm256_set_epi8(
+            12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
+            12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
+        );
 
         for half in 0..2 {
             let base = half * 8;
@@ -1344,13 +1703,14 @@ pub mod avx2 {
                 _mm256_loadu_si256(v3.as_ptr() as *const __m256i),
             ];
             let mut rem = _mm256_loadu_si256(rm.as_ptr() as *const __m256i);
+            let pre = chain_prefix8(&m, shuf16, shuf8);
 
             loop {
                 let mask_vec = _mm256_cmpgt_epi32(rem, zero);
                 if _mm256_testz_si256(mask_vec, mask_vec) != 0 {
                     break;
                 }
-                let out = compress8_chain_step(&m);
+                let out = chain_finish8(&pre, &m, shuf16, shuf8);
                 m[8] = _mm256_blendv_epi8(m[8], out[0], mask_vec);
                 m[9] = _mm256_blendv_epi8(m[9], out[1], mask_vec);
                 m[10] = _mm256_blendv_epi8(m[10], out[2], mask_vec);
@@ -1376,6 +1736,14 @@ pub mod avx2 {
         if total == 0 {
             return;
         }
+        let shuf16 = _mm256_set_epi8(
+            13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+            13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+        );
+        let shuf8 = _mm256_set_epi8(
+            12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
+            12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
+        );
         let mut lane_job = [usize::MAX; 8];
         let mut next_idx = 0usize;
         let mut m_arr = [[0u32; 8]; 12];
@@ -1452,8 +1820,9 @@ pub mod avx2 {
                 tmp &= tmp - 1;
             }
 
+            let pre = chain_prefix8(&m, shuf16, shuf8);
             for _ in 0..min_steps {
-                let out = compress8_chain_step(&m);
+                let out = chain_finish8(&pre, &m, shuf16, shuf8);
                 m[8] = _mm256_blendv_epi8(m[8], out[0], active_vec);
                 m[9] = _mm256_blendv_epi8(m[9], out[1], active_vec);
                 m[10] = _mm256_blendv_epi8(m[10], out[2], active_vec);
@@ -1535,12 +1904,11 @@ pub mod avx2 {
         let mask_ffff = _mm256_set1_epi32(0x0000_ffff);
         let target_vec = _mm256_set1_epi32(target_sum as i32);
 
-        let mut base_c = 0u32;
-        loop {
-            // v2: block = "WOTSmsg2" || 0^40 || salt0 || salt1 || salt2 || (salt3 + ctr)
-            let m16 = [
+        // Hoist round-0 G0..=G6 (depends only on msg_cv, tag, zeros, s0, s1 — invariant across all counters).
+        let pre = {
+            let m16_pre = [
                 tag0, tag1, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m1, m2, m3,
-                m0,
+                zero,
             ];
             let mut v = [
                 _mm256_set1_epi32(msg_cv[0] as i32),
@@ -1560,6 +1928,33 @@ pub mod avx2 {
                 _mm256_set1_epi32(WOTS_BLOCK_LEN as i32),
                 _mm256_set1_epi32(FLAG_MSG_SALT as i32),
             ];
+            macro_rules! g8 {
+                ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
+                    let (a, b, c, d) = ($a, $b, $c, $d);
+                    v[a] = _mm256_add_epi32(_mm256_add_epi32(v[a], v[b]), m16_pre[$x]);
+                    v[d] = _mm256_shuffle_epi8(_mm256_xor_si256(v[d], v[a]), shuf16);
+                    v[c] = _mm256_add_epi32(v[c], v[d]);
+                    let t = _mm256_xor_si256(v[b], v[c]);
+                    v[b] = _mm256_or_si256(_mm256_srli_epi32(t, 12), _mm256_slli_epi32(t, 20));
+                    v[a] = _mm256_add_epi32(_mm256_add_epi32(v[a], v[b]), m16_pre[$y]);
+                    v[d] = _mm256_shuffle_epi8(_mm256_xor_si256(v[d], v[a]), shuf8);
+                    v[c] = _mm256_add_epi32(v[c], v[d]);
+                    let t = _mm256_xor_si256(v[b], v[c]);
+                    v[b] = _mm256_or_si256(_mm256_srli_epi32(t, 7), _mm256_slli_epi32(t, 25));
+                }};
+            }
+            blake3_round0_g0_to_g6!(g8);
+            v
+        };
+
+        let mut base_c = 0u32;
+        loop {
+            // v2: block = "WOTSmsg2" || 0^40 || salt0 || salt1 || salt2 || (salt3 + ctr)
+            let m16 = [
+                tag0, tag1, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m1, m2, m3,
+                m0,
+            ];
+            let mut v = pre;
 
             macro_rules! g8 {
                 ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
@@ -1577,7 +1972,7 @@ pub mod avx2 {
                 }};
             }
 
-            blake3_rounds_unrolled!(g8);
+            blake3_after_round0_g6!(g8);
 
             let o0 = _mm256_xor_si256(v[0], v[8]);
             let o1 = _mm256_xor_si256(v[1], v[9]);
@@ -1641,16 +2036,12 @@ pub mod neon {
 
     const ROT8_TABLE: [u8; 16] = [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12];
 
-    /// 4-way WOTS+C v2 chain step from the walker's register layout (keyed 64-byte block).
+    /// Round-0 G0..=G4 of a 4-way NEON v2 chain step (depends only on per-lane keys `m[0..6]`).
     #[inline]
     #[target_feature(enable = "neon")]
-    unsafe fn compress4_chain_step(m: &[uint32x4_t; 12], tbl: uint8x16_t) -> [uint32x4_t; 4] {
+    unsafe fn chain_prefix4(m: &[uint32x4_t; 12], tbl: uint8x16_t) -> [uint32x4_t; 16] {
         let zero = vdupq_n_u32(0);
-        // v2 keyed chain step: key = entity || slot || tag, block = 0^40 || chain || val || step
-        let m16 = [
-            zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m[6], m[8], m[9], m[10],
-            m[11], m[7],
-        ];
+        let blk = [zero; 16];
         let mut v = [
             m[0],
             m[1],
@@ -1673,6 +2064,46 @@ pub mod neon {
         macro_rules! g4 {
             ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
                 let (a, b, c, d) = ($a, $b, $c, $d);
+                v[a] = vaddq_u32(vaddq_u32(v[a], v[b]), blk[$x]);
+                v[d] = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(veorq_u32(
+                    v[d], v[a],
+                ))));
+                v[c] = vaddq_u32(v[c], v[d]);
+                let t = veorq_u32(v[b], v[c]);
+                v[b] = vsriq_n_u32::<12>(vshlq_n_u32::<20>(t), t);
+                v[a] = vaddq_u32(vaddq_u32(v[a], v[b]), blk[$y]);
+                v[d] = vreinterpretq_u32_u8(vqtbl1q_u8(
+                    vreinterpretq_u8_u32(veorq_u32(v[d], v[a])),
+                    tbl,
+                ));
+                v[c] = vaddq_u32(v[c], v[d]);
+                let t = veorq_u32(v[b], v[c]);
+                v[b] = vsriq_n_u32::<7>(vshlq_n_u32::<25>(t), t);
+            }};
+        }
+
+        blake3_round0_head!(g4);
+        v
+    }
+
+    /// Finish a 4-way NEON v2 chain step from a [`chain_prefix4`] state (round-0 G5.. and rounds 1..6).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn chain_finish4(
+        pre: &[uint32x4_t; 16],
+        m: &[uint32x4_t; 12],
+        tbl: uint8x16_t,
+    ) -> [uint32x4_t; 4] {
+        let zero = vdupq_n_u32(0);
+        let m16 = [
+            zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m[6], m[8], m[9], m[10],
+            m[11], m[7],
+        ];
+        let mut v = *pre;
+
+        macro_rules! g4 {
+            ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
+                let (a, b, c, d) = ($a, $b, $c, $d);
                 v[a] = vaddq_u32(vaddq_u32(v[a], v[b]), m16[$x]);
                 v[d] = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(veorq_u32(
                     v[d], v[a],
@@ -1691,7 +2122,7 @@ pub mod neon {
             }};
         }
 
-        blake3_rounds_unrolled!(g4);
+        blake3_after_round0_head!(g4);
 
         [
             veorq_u32(v[0], v[8]),
@@ -1749,13 +2180,14 @@ pub mod neon {
                 vld1q_u32(v3.as_ptr()),
             ];
             let mut rem = vld1q_u32(rm.as_ptr());
+            let pre = chain_prefix4(&m, tbl);
 
             loop {
                 let mask = vcgtq_u32(rem, zero);
                 if vmaxvq_u32(mask) == 0 {
                     break;
                 }
-                let out = compress4_chain_step(&m, tbl);
+                let out = chain_finish4(&pre, &m, tbl);
                 m[8] = vbslq_u32(mask, out[0], m[8]);
                 m[9] = vbslq_u32(mask, out[1], m[9]);
                 m[10] = vbslq_u32(mask, out[2], m[10]);
@@ -1854,8 +2286,9 @@ pub mod neon {
                     min_steps = rem_arr[lane];
                 }
             }
+            let pre = chain_prefix4(&m, tbl);
             for _ in 0..min_steps {
-                let out = compress4_chain_step(&m, tbl);
+                let out = chain_finish4(&pre, &m, tbl);
                 m[8] = vbslq_u32(active, out[0], m[8]);
                 m[9] = vbslq_u32(active, out[1], m[9]);
                 m[10] = vbslq_u32(active, out[2], m[10]);
@@ -1927,12 +2360,11 @@ pub mod neon {
         let mask_ff = vdupq_n_u32(0x00ff_00ff);
         let mask_ffff = vdupq_n_u32(0x0000_ffff);
 
-        let mut base_c = 0u32;
-        loop {
-            // v2: block = "WOTSmsg2" || 0^40 || salt0 || salt1 || salt2 || (salt3 + ctr)
-            let m16 = [
+        // Hoist round-0 G0..=G6 (depends only on msg_cv, tag, zeros, s0, s1 — invariant across all counters).
+        let pre = {
+            let m16_pre = [
                 tag0, tag1, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m1, m2, m3,
-                m0,
+                zero,
             ];
             let mut v = [
                 vdupq_n_u32(msg_cv[0]),
@@ -1955,6 +2387,38 @@ pub mod neon {
             macro_rules! g4 {
                 ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
                     let (a, b, c, d) = ($a, $b, $c, $d);
+                    v[a] = vaddq_u32(vaddq_u32(v[a], v[b]), m16_pre[$x]);
+                    v[d] = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(veorq_u32(
+                        v[d], v[a],
+                    ))));
+                    v[c] = vaddq_u32(v[c], v[d]);
+                    let t = veorq_u32(v[b], v[c]);
+                    v[b] = vsriq_n_u32::<12>(vshlq_n_u32::<20>(t), t);
+                    v[a] = vaddq_u32(vaddq_u32(v[a], v[b]), m16_pre[$y]);
+                    v[d] = vreinterpretq_u32_u8(vqtbl1q_u8(
+                        vreinterpretq_u8_u32(veorq_u32(v[d], v[a])),
+                        tbl,
+                    ));
+                    v[c] = vaddq_u32(v[c], v[d]);
+                    let t = veorq_u32(v[b], v[c]);
+                    v[b] = vsriq_n_u32::<7>(vshlq_n_u32::<25>(t), t);
+                }};
+            }
+            blake3_round0_g0_to_g6!(g4);
+            v
+        };
+
+        let mut base_c = 0u32;
+        loop {
+            // v2: block = "WOTSmsg2" || 0^40 || salt0 || salt1 || salt2 || (salt3 + ctr)
+            let m16 = [
+                tag0, tag1, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, m1, m2, m3,
+                m0,
+            ];
+            let mut v = pre;
+            macro_rules! g4 {
+                ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
+                    let (a, b, c, d) = ($a, $b, $c, $d);
                     v[a] = vaddq_u32(vaddq_u32(v[a], v[b]), m16[$x]);
                     v[d] = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(veorq_u32(
                         v[d], v[a],
@@ -1972,7 +2436,7 @@ pub mod neon {
                     v[b] = vsriq_n_u32::<7>(vshlq_n_u32::<25>(t), t);
                 }};
             }
-            blake3_rounds_unrolled!(g4);
+            blake3_after_round0_g6!(g4);
             let o0 = veorq_u32(v[0], v[8]);
             let o1 = veorq_u32(v[1], v[9]);
             let o2 = veorq_u32(v[2], v[10]);

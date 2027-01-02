@@ -486,6 +486,7 @@ struct ProverScratchPool {
     sumcheck_reduce_bgs: [Option<Arc<wgpu::BindGroup>>; 2],
     fold_bgs: [Option<Arc<wgpu::BindGroup>>; 2],
     fold_and_reduce_bgs: [Option<Arc<wgpu::BindGroup>>; 2],
+    induce_bgs: [Option<Arc<wgpu::BindGroup>>; 2],
 }
 
 impl ProverScratchPool {
@@ -497,6 +498,7 @@ impl ProverScratchPool {
         self.sumcheck_reduce_bgs = [None, None];
         self.fold_bgs = [None, None];
         self.fold_and_reduce_bgs = [None, None];
+        self.induce_bgs = [None, None];
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -693,7 +695,7 @@ impl ProverScratchPool {
         let limit = Self::storage_buffer_limit(gpu);
         let (sks_buf, alpha_buf) = {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-            let (s, _) = Self::acquire_slot(
+            let (s, r_sks) = Self::acquire_slot(
                 &gpu.device,
                 limit,
                 &mut guard.sks_buf,
@@ -703,7 +705,7 @@ impl ProverScratchPool {
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
                 "ligerito_sks_x_lifted",
             );
-            let (a, _) = Self::acquire_slot(
+            let (a, r_alpha) = Self::acquire_slot(
                 &gpu.device,
                 limit,
                 &mut guard.alpha_buf,
@@ -713,6 +715,9 @@ impl ProverScratchPool {
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
                 "ligerito_alpha_pows",
             );
+            if r_sks || r_alpha {
+                guard.induce_bgs = [None, None];
+            }
             (s, a)
         };
         if !sks_bytes.is_empty() {
@@ -754,6 +759,8 @@ impl ProverScratchPool {
                 }
                 if slot <= 2 {
                     guard.invalidate_sumcheck_bgs();
+                } else if slot == 4 {
+                    guard.induce_bgs = [None, None];
                 }
                 new_buf
             }
@@ -803,6 +810,69 @@ impl ProverScratchPool {
         } else {
             None
         }
+    }
+
+    fn basis_orientation(&self, basis_buf: &Buffer) -> Option<usize> {
+        let ba = self.b_a.as_ref()?.0.as_ref();
+        let bb = self.b_b.as_ref()?.0.as_ref();
+        if core::ptr::eq(basis_buf, ba) {
+            Some(0)
+        } else if core::ptr::eq(basis_buf, bb) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+}
+
+/// Prepared `partial_eval_lift` compute pass ready to be recorded into the
+/// subsequent resident commit `CommandEncoder` (eliminating a separate submit).
+struct PendingLiftPass {
+    is_t_gf32: bool,
+    bg: wgpu::BindGroup,
+    wx: u32,
+    wy: u32,
+}
+
+impl PendingLiftPass {
+    fn record_on(&self, pipelines: &ProverPipelines, encoder: &mut wgpu::CommandEncoder) {
+        if self.is_t_gf32 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("partial_eval_lift_gf32"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipelines.lift_gf32);
+            pass.set_bind_group(0, &self.bg, &[]);
+            pass.dispatch_workgroups(self.wx, self.wy, 1);
+        } else {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("partial_eval_lift_gf128"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipelines.lift_gf128);
+            pass.set_bind_group(0, &self.bg, &[]);
+            pass.dispatch_workgroups(self.wx, self.wy, 1);
+        }
+    }
+}
+
+/// Prepared `induce_and_glue_basis` compute pass ready to be recorded into the
+/// next sumcheck reduction or hybrid pair readback `CommandEncoder`.
+struct PendingInducePass {
+    bg: Arc<wgpu::BindGroup>,
+    wx: u32,
+    wy: u32,
+}
+
+impl PendingInducePass {
+    fn record_on(&self, pipelines: &ProverPipelines, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("induce_and_glue_basis"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipelines.induce_and_glue_basis);
+        pass.set_bind_group(0, self.bg.as_ref(), &[]);
+        pass.dispatch_workgroups(self.wx, self.wy, 1);
     }
 }
 
@@ -1331,24 +1401,46 @@ impl WebGpuProver {
         let (mut v_cur, mut v_next, mut b_cur, mut b_next) =
             ProverScratchPool::acquire_vec_buffers(&self.scratch, &self.gpu, vec_bytes);
 
-        if let Some(v_folded) = v_lifted {
+        let pending_lift = if let Some(v_folded) = v_lifted {
             self.gpu
                 .queue
                 .write_buffer(&v_cur, 0, bytemuck::cast_slice(&v_folded));
+            None
         } else {
-            self.dispatch_partial_eval_lift(&raw_poly_buf, &rho_0, m0, n0, is_t_gf32, &v_cur)?;
-        }
-        drop(raw_poly_buf);
-
-        let mut wtns_prev = self
-            .commit_backend
-            .commit_resident_buffer_async(
+            Some(self.prepare_partial_eval_lift(
+                &raw_poly_buf,
+                &rho_0,
+                m0,
+                n0,
+                is_t_gf32,
                 &v_cur,
-                config.dims[0].0,
-                config.dims[0].1,
-                &config.reed_solomon_codes[0],
-            )
-            .await?;
+            )?)
+        };
+
+        let mut wtns_prev = match pending_lift {
+            Some(lift) => {
+                self.commit_backend
+                    .commit_resident_buffer_with_prologue_async(
+                        &v_cur,
+                        config.dims[0].0,
+                        config.dims[0].1,
+                        &config.reed_solomon_codes[0],
+                        |encoder| lift.record_on(&self.pipelines, encoder),
+                    )
+                    .await?
+            }
+            None => {
+                self.commit_backend
+                    .commit_resident_buffer_async(
+                        &v_cur,
+                        config.dims[0].0,
+                        config.dims[0].1,
+                        &config.reed_solomon_codes[0],
+                    )
+                    .await?
+            }
+        };
+        drop(raw_poly_buf);
         let cm_1 = RecursiveLigeroCommitment {
             root: wtns_prev.root(),
         };
@@ -1378,25 +1470,23 @@ impl WebGpuProver {
 
         let sks_vks_0: Vec<T> = eval_sk_at_vks(m0);
         let sks_x_0: Vec<U> = compute_sks_x_lifted(vcfg.initial_dim, &sks_vks_0, &queries_0);
-        match eval_residual {
-            None => {
-                self.dispatch_induce_and_glue_basis(
-                    &sks_x_0,
-                    &alpha_pows_0,
-                    m0,
-                    vcfg.initial_dim,
-                    queries_0.len(),
-                    false,
-                    U::zero(),
-                    &b_cur,
-                )?;
-            }
+        let mut pending_induce = Some(match eval_residual {
+            None => self.prepare_induce_and_glue_basis(
+                &sks_x_0,
+                &alpha_pows_0,
+                m0,
+                vcfg.initial_dim,
+                queries_0.len(),
+                false,
+                U::zero(),
+                &b_cur,
+            )?,
             Some(q_res) => {
                 let beta = fs.get_challenge::<U>();
                 self.gpu
                     .queue
                     .write_buffer(&b_cur, 0, bytemuck::cast_slice(&q_res));
-                self.dispatch_induce_and_glue_basis(
+                self.prepare_induce_and_glue_basis(
                     &sks_x_0,
                     &alpha_pows_0,
                     m0,
@@ -1405,16 +1495,19 @@ impl WebGpuProver {
                     true,
                     beta,
                     &b_cur,
-                )?;
+                )?
             }
-        }
+        });
 
         let mut cur_len = m0;
         let mut sumcheck_transcript = Vec::new();
 
         for i in 0..config.recursive_steps {
             if cur_len <= self.cpu_cutoff {
-                let (v_host, b_host) = self.read_pair_from_gpu_async(&v_cur, &b_cur, cur_len).await?;
+                let pending = pending_induce.take();
+                let (v_host, b_host) = self
+                    .read_pair_from_gpu_async(&v_cur, &b_cur, cur_len, pending.as_ref())
+                    .await?;
                 let finalized = finish_recursive_on_cpu_grinded_async(
                     config,
                     &vcfg,
@@ -1455,8 +1548,15 @@ impl WebGpuProver {
                     core::mem::swap(&mut b_cur, &mut b_next);
                     c
                 } else {
-                    self.sumcheck_round_coeffs_async(&v_cur, &b_cur, &b_next, half_len)
-                        .await?
+                    let pending = pending_induce.take();
+                    self.sumcheck_round_coeffs_async(
+                        &v_cur,
+                        &b_cur,
+                        &b_next,
+                        half_len,
+                        pending.as_ref(),
+                    )
+                    .await?
                 };
                 fs.absorb_elem(coeffs.0);
                 fs.absorb_elem(coeffs.1);
@@ -1565,7 +1665,7 @@ impl WebGpuProver {
             let beta = fs.get_challenge::<U>();
             let sks_vks: Vec<U> = eval_sk_at_vks(config.dims[i].0);
             let sks_x: Vec<U> = compute_sks_x_lifted(vcfg.log_dims[i], &sks_vks, &queries);
-            self.dispatch_induce_and_glue_basis(
+            pending_induce = Some(self.prepare_induce_and_glue_basis(
                 &sks_x,
                 &alpha_pows,
                 cur_len,
@@ -1574,7 +1674,7 @@ impl WebGpuProver {
                 true,
                 beta,
                 &b_cur,
-            )?;
+            )?);
 
             wtns_prev = wtns_next;
         }
@@ -1808,20 +1908,27 @@ impl WebGpuProver {
         let (mut v_cur, mut v_next, mut b_cur, mut b_next) =
             ProverScratchPool::acquire_vec_buffers(&self.scratch, &self.gpu, vec_bytes);
 
-        // GPU `partial_eval_lift(raw_poly_buf, eq(rho_0)) -> v_cur`.
-        self.dispatch_partial_eval_lift(&raw_poly_buf, &rho_0, m0, n0, is_t_gf32, &v_cur)?;
-        drop(raw_poly_buf);
-
-        // Commit `wtns_1` directly from resident GPU `v_cur` (zero host round-trip).
+        // Fuse GPU `partial_eval_lift(raw_poly_buf, eq(rho_0)) -> v_cur` with
+        // `wtns_1` commitment into a single `CommandEncoder` and `queue.submit`.
+        let pending_lift = self.prepare_partial_eval_lift(
+            &raw_poly_buf,
+            &rho_0,
+            m0,
+            n0,
+            is_t_gf32,
+            &v_cur,
+        )?;
         let mut wtns_prev = self
             .commit_backend
-            .commit_resident_buffer_async(
+            .commit_resident_buffer_with_prologue_async(
                 &v_cur,
                 config.dims[0].0,
                 config.dims[0].1,
                 &config.reed_solomon_codes[0],
+                |encoder| pending_lift.record_on(&self.pipelines, encoder),
             )
             .await?;
+        drop(raw_poly_buf);
         let cm_1 = RecursiveLigeroCommitment {
             root: wtns_prev.root(),
         };
@@ -1849,25 +1956,23 @@ impl WebGpuProver {
 
         let sks_vks_0: Vec<T> = eval_sk_at_vks(m0);
         let sks_x_0: Vec<U> = compute_sks_x_lifted(vcfg.initial_dim, &sks_vks_0, &queries_0);
-        match eval_residual {
-            None => {
-                self.dispatch_induce_and_glue_basis(
-                    &sks_x_0,
-                    &alpha_pows_0,
-                    m0,
-                    vcfg.initial_dim,
-                    queries_0.len(),
-                    false,
-                    U::zero(),
-                    &b_cur,
-                )?;
-            }
+        let mut pending_induce = Some(match eval_residual {
+            None => self.prepare_induce_and_glue_basis(
+                &sks_x_0,
+                &alpha_pows_0,
+                m0,
+                vcfg.initial_dim,
+                queries_0.len(),
+                false,
+                U::zero(),
+                &b_cur,
+            )?,
             Some(q_res) => {
                 let beta = fs.get_challenge::<U>();
                 self.gpu
                     .queue
                     .write_buffer(&b_cur, 0, bytemuck::cast_slice(&q_res));
-                self.dispatch_induce_and_glue_basis(
+                self.prepare_induce_and_glue_basis(
                     &sks_x_0,
                     &alpha_pows_0,
                     m0,
@@ -1876,16 +1981,19 @@ impl WebGpuProver {
                     true,
                     beta,
                     &b_cur,
-                )?;
+                )?
             }
-        }
+        });
 
         let mut cur_len = m0;
         let mut sumcheck_transcript = Vec::new();
 
         for i in 0..config.recursive_steps {
             if cur_len <= self.cpu_cutoff {
-                let (v_host, b_host) = self.read_pair_from_gpu_async(&v_cur, &b_cur, cur_len).await?;
+                let pending = pending_induce.take();
+                let (v_host, b_host) = self
+                    .read_pair_from_gpu_async(&v_cur, &b_cur, cur_len, pending.as_ref())
+                    .await?;
                 let finalized = finish_recursive_on_cpu_async(
                     config,
                     &vcfg,
@@ -1923,8 +2031,15 @@ impl WebGpuProver {
                     core::mem::swap(&mut b_cur, &mut b_next);
                     c
                 } else {
-                    self.sumcheck_round_coeffs_async(&v_cur, &b_cur, &b_next, half_len)
-                        .await?
+                    let pending = pending_induce.take();
+                    self.sumcheck_round_coeffs_async(
+                        &v_cur,
+                        &b_cur,
+                        &b_next,
+                        half_len,
+                        pending.as_ref(),
+                    )
+                    .await?
                 };
                 fs.absorb_elem(coeffs.0);
                 fs.absorb_elem(coeffs.1);
@@ -2029,7 +2144,7 @@ impl WebGpuProver {
             let beta = fs.get_challenge::<U>();
             let sks_vks: Vec<U> = eval_sk_at_vks(config.dims[i].0);
             let sks_x: Vec<U> = compute_sks_x_lifted(vcfg.log_dims[i], &sks_vks, &queries);
-            self.dispatch_induce_and_glue_basis(
+            pending_induce = Some(self.prepare_induce_and_glue_basis(
                 &sks_x,
                 &alpha_pows,
                 cur_len,
@@ -2038,7 +2153,7 @@ impl WebGpuProver {
                 true,
                 beta,
                 &b_cur,
-            )?;
+            )?);
 
             wtns_prev = wtns_next;
         }
@@ -2046,7 +2161,7 @@ impl WebGpuProver {
         unreachable!("recursive_steps >= 1 is enforced by validate()")
     }
 
-    fn dispatch_partial_eval_lift<U: BinaryFieldElement + Pod>(
+    fn prepare_partial_eval_lift<U: BinaryFieldElement + Pod>(
         &self,
         raw_poly_buf: &Buffer,
         rho: &[U],
@@ -2054,7 +2169,7 @@ impl WebGpuProver {
         num_cols: usize,
         is_t_gf32: bool,
         out_v: &Buffer,
-    ) -> Result<(), GpuError> {
+    ) -> Result<PendingLiftPass, GpuError> {
         let eq = eq_table_lsb(rho);
         let eq_buf =
             ProverScratchPool::acquire_eq_buf(&self.scratch, &self.gpu, bytemuck::cast_slice(&eq));
@@ -2073,15 +2188,8 @@ impl WebGpuProver {
         let param_size = NonZeroU64::new(core::mem::size_of::<LiftParams>() as u64);
 
         let (wx, wy) = self.gpu.limits.dispatch_2d(num_rows as u64)?;
-        let mut encoder = self
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ligerito_partial_eval_lift_encoder"),
-            });
-
-        if is_t_gf32 {
-            let bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bg = if is_t_gf32 {
+            self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ligerito_lift_gf32_bg"),
                 layout: &self.pipelines.lift_gf32_layout,
                 entries: &[
@@ -2110,16 +2218,9 @@ impl WebGpuProver {
                         }),
                     },
                 ],
-            });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("partial_eval_lift_gf32"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.lift_gf32);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            })
         } else {
-            let bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ligerito_lift_gf128_bg"),
                 layout: &self.pipelines.lift_gf128_layout,
                 entries: &[
@@ -2144,22 +2245,19 @@ impl WebGpuProver {
                         }),
                     },
                 ],
-            });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("partial_eval_lift_gf128"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.lift_gf128);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(wx, wy, 1);
-        }
+            })
+        };
 
-        self.gpu.queue.submit(Some(encoder.finish()));
-        Ok(())
+        Ok(PendingLiftPass {
+            is_t_gf32,
+            bg,
+            wx,
+            wy,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_induce_and_glue_basis<U: BinaryFieldElement + Pod>(
+    fn prepare_induce_and_glue_basis<U: BinaryFieldElement + Pod>(
         &self,
         sks_x_lifted: &[U],
         alpha_pows: &[U],
@@ -2169,7 +2267,7 @@ impl WebGpuProver {
         glue: bool,
         beta: U,
         basis_buf: &Buffer,
-    ) -> Result<(), GpuError> {
+    ) -> Result<PendingInducePass, GpuError> {
         let (sks_buf, alpha_buf) = ProverScratchPool::acquire_induce_scratch(
             &self.scratch,
             &self.gpu,
@@ -2192,51 +2290,49 @@ impl WebGpuProver {
         );
         let param_size = NonZeroU64::new(core::mem::size_of::<InduceParams>() as u64);
 
-        let bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ligerito_induce_basis_bg"),
-            layout: &self.pipelines.induce_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: sks_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: alpha_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: basis_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &*params_buf,
-                        offset: 0,
-                        size: param_size,
-                    }),
-                },
-            ],
-        });
+        let bg = {
+            let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            let orient = guard.basis_orientation(basis_buf);
+            if let Some(cached) = orient.and_then(|idx| guard.induce_bgs[idx].as_ref()) {
+                Arc::clone(cached)
+            } else {
+                let created = Arc::new(self.gpu.device.create_bind_group(
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("ligerito_induce_basis_bg"),
+                        layout: &self.pipelines.induce_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: sks_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: alpha_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: basis_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &*params_buf,
+                                    offset: 0,
+                                    size: param_size,
+                                }),
+                            },
+                        ],
+                    },
+                ));
+                if let Some(idx) = orient {
+                    guard.induce_bgs[idx] = Some(Arc::clone(&created));
+                }
+                created
+            }
+        };
 
         let (wx, wy) = self.gpu.limits.dispatch_2d(basis_len as u64)?;
-        let mut encoder = self
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ligerito_induce_basis_encoder"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("induce_and_glue_basis"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.induce_and_glue_basis);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(wx, wy, 1);
-        }
-        self.gpu.queue.submit(Some(encoder.finish()));
-        Ok(())
+        Ok(PendingInducePass { bg, wx, wy })
     }
 
     async fn sumcheck_round_coeffs_async<U: BinaryFieldElement + Pod>(
@@ -2245,6 +2341,7 @@ impl WebGpuProver {
         b_cur: &Buffer,
         unused_b_dst: &Buffer,
         half_len: usize,
+        prologue: Option<&PendingInducePass>,
     ) -> Result<(U, U, U), GpuError> {
         let total_wg = sumcheck_reduce_workgroups(half_len as u64);
         let (wx, wy) = dispatch_2d_workgroups(&self.gpu.limits, total_wg)?;
@@ -2319,6 +2416,9 @@ impl WebGpuProver {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ligerito_sumcheck_reduce_encoder"),
             });
+        if let Some(p) = prologue {
+            p.record_on(&self.pipelines, &mut encoder);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sumcheck_round_reduce"),
@@ -2501,6 +2601,7 @@ impl WebGpuProver {
         v_cur: &Buffer,
         b_cur: &Buffer,
         len: usize,
+        prologue: Option<&PendingInducePass>,
     ) -> Result<(Vec<U>, Vec<U>), GpuError> {
         let single_bytes = (len as u64) * (GF128_BYTES as u64);
         let total_bytes = single_bytes * 2;
@@ -2512,6 +2613,9 @@ impl WebGpuProver {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ligerito_hybrid_pair_read_encoder"),
             });
+        if let Some(p) = prologue {
+            p.record_on(&self.pipelines, &mut encoder);
+        }
         encoder.copy_buffer_to_buffer(v_cur, 0, &staging, 0, single_bytes);
         encoder.copy_buffer_to_buffer(b_cur, 0, &staging, single_bytes, single_bytes);
         self.gpu.queue.submit(Some(encoder.finish()));

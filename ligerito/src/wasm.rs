@@ -103,8 +103,8 @@ pub fn prove(
     let transcript_type = transcript.as_deref().unwrap_or("blake3");
     let fs = create_transcript(transcript_type)?;
 
-    // Convert to BinaryElem32
-    let poly: Vec<BinaryElem32> = polynomial.iter().map(|&x| BinaryElem32::from(x)).collect();
+    // Zero-copy view: BinaryElem32 is #[repr(transparent)] over BinaryPoly32(u32) + Pod
+    let poly: &[BinaryElem32] = bytemuck::cast_slice(polynomial);
 
     // Helper macro to reduce repetition
     macro_rules! prove_with_config {
@@ -120,7 +120,7 @@ pub fn prove(
                 )));
             }
 
-            prove_with_transcript(&config, &poly, fs)
+            prove_with_transcript(&config, poly, fs)
                 .map_err(|e| JsValue::from_str(&format!("Proving failed: {}", e)))?
         }};
     }
@@ -368,10 +368,45 @@ pub mod webgpu_bindings {
         is_available().await
     }
 
+    use std::cell::RefCell;
+
     /// Persistent browser WebGPU Ligerito prover sharing one `GPUDevice` and compiled WGSL pipelines.
     #[wasm_bindgen]
     pub struct WebGpuLigeritoProver {
         inner: WebGpuProver,
+        /// Reusable evaluation-claim buffer across consecutive frames (never borrowed across `.await`).
+        claims_scratch: RefCell<Vec<EvalClaim<BinaryElem32>>>,
+        /// Reusable serialization buffer across consecutive frames (avoids repeated reallocations).
+        ser_scratch: RefCell<Vec<u8>>,
+    }
+
+    impl WebGpuLigeritoProver {
+        fn serialize_bincode_reusing<T: serde::Serialize>(
+            &self,
+            value: &T,
+        ) -> Result<Vec<u8>, JsValue> {
+            let mut buf = self.ser_scratch.take();
+            buf.clear();
+            let res = bincode::serialize_into(&mut buf, value)
+                .map_err(|e| JsValue::from_str(&format!("Serialization failed: {e}")));
+            let out = res.map(|()| buf.to_vec());
+            self.ser_scratch.replace(buf);
+            out
+        }
+
+        #[cfg(feature = "postcard-serde")]
+        fn serialize_postcard_reusing<T: serde::Serialize>(
+            &self,
+            value: &T,
+        ) -> Result<Vec<u8>, JsValue> {
+            let mut buf = self.ser_scratch.take();
+            buf.clear();
+            let buf = postcard::to_extend(value, buf)
+                .map_err(|e| JsValue::from_str(&format!("Postcard serialization failed: {e}")))?;
+            let out = buf.to_vec();
+            self.ser_scratch.replace(buf);
+            Ok(out)
+        }
     }
 
     #[wasm_bindgen]
@@ -382,7 +417,11 @@ pub mod webgpu_bindings {
             let inner = WebGpuProver::new_async()
                 .await
                 .map_err(|e| JsValue::from_str(&format!("WebGPU init failed: {e}")))?;
-            Ok(Self { inner })
+            Ok(Self {
+                inner,
+                claims_scratch: RefCell::new(Vec::new()),
+                ser_scratch: RefCell::new(Vec::new()),
+            })
         }
 
         /// Active WebGPU adapter name.
@@ -422,15 +461,14 @@ pub mod webgpu_bindings {
             }
             let cfg = prover_config_for(config_size)?;
             let fs = create_transcript(transcript.as_deref().unwrap_or("blake3"))?;
-            let poly: Vec<BinaryElem32> =
-                polynomial.iter().map(|&x| BinaryElem32::from(x)).collect();
+            // Zero-copy view: BinaryElem32 is #[repr(transparent)] over BinaryPoly32(u32) + Pod
+            let poly: &[BinaryElem32] = bytemuck::cast_slice(polynomial);
             let proof = self
                 .inner
-                .prove_with_transcript_async(&cfg, &poly, fs)
+                .prove_with_transcript_async(&cfg, poly, fs)
                 .await
                 .map_err(|e| JsValue::from_str(&format!("WebGPU prove failed: {e}")))?;
-            bincode::serialize(&proof)
-                .map_err(|e| JsValue::from_str(&format!("Serialization failed: {e}")))
+            self.serialize_bincode_reusing(&proof)
         }
 
         /// Prove a `BinaryElem32` polynomial on WebGPU and return `postcard`-serialized proof bytes.
@@ -450,15 +488,13 @@ pub mod webgpu_bindings {
             }
             let cfg = prover_config_for(config_size)?;
             let fs = create_transcript(transcript.as_deref().unwrap_or("blake3"))?;
-            let poly: Vec<BinaryElem32> =
-                polynomial.iter().map(|&x| BinaryElem32::from(x)).collect();
+            let poly: &[BinaryElem32] = bytemuck::cast_slice(polynomial);
             let proof = self
                 .inner
-                .prove_with_transcript_async(&cfg, &poly, fs)
+                .prove_with_transcript_async(&cfg, poly, fs)
                 .await
                 .map_err(|e| JsValue::from_str(&format!("WebGPU prove failed: {e}")))?;
-            postcard::to_allocvec(&proof)
-                .map_err(|e| JsValue::from_str(&format!("Postcard serialization failed: {e}")))
+            self.serialize_postcard_reusing(&proof)
         }
 
         /// Prove a `BinaryElem32` polynomial with explicit evaluation claims on WebGPU and return
@@ -488,12 +524,14 @@ pub mod webgpu_bindings {
             if !stmt_label.is_empty() {
                 fs.absorb_bytes(stmt_label.as_bytes(), stmt);
             }
-            let poly: Vec<BinaryElem32> =
-                polynomial.iter().map(|&x| BinaryElem32::from(x)).collect();
-            let mut claims = Vec::with_capacity(eval_indices.len());
+            let poly: &[BinaryElem32] = bytemuck::cast_slice(polynomial);
+            let mut claims = self.claims_scratch.take();
+            claims.clear();
+            claims.reserve(eval_indices.len());
             for &idx_u32 in eval_indices {
                 let index = idx_u32 as usize;
                 if index >= poly.len() {
+                    self.claims_scratch.replace(claims);
                     return Err(JsValue::from_str(&format!(
                         "eval index {index} out of bounds for len {}",
                         poly.len()
@@ -504,13 +542,14 @@ pub mod webgpu_bindings {
                     value: poly[index],
                 });
             }
-            let proof = self
+            let proof_res = self
                 .inner
-                .prove_with_evaluations_async(&cfg, &poly, &claims, fs)
-                .await
+                .prove_with_evaluations_async(&cfg, poly, &claims, fs)
+                .await;
+            self.claims_scratch.replace(claims);
+            let proof = proof_res
                 .map_err(|e| JsValue::from_str(&format!("WebGPU eval prove failed: {e}")))?;
-            postcard::to_allocvec(&proof)
-                .map_err(|e| JsValue::from_str(&format!("Postcard serialization failed: {e}")))
+            self.serialize_postcard_reusing(&proof)
         }
 
         /// Prove an HVZK `ZkLayout` commitment with public evaluation claims on WebGPU and return
@@ -534,44 +573,42 @@ pub mod webgpu_bindings {
             let layout = ZkLayout::for_config(&vcfg, public_rows)
                 .map_err(|e| JsValue::from_str(&format!("ZkLayout failed: {e:?}")))?;
 
-            let pub_elems: Vec<BinaryElem32> = public_words
-                .iter()
-                .map(|&x| BinaryElem32::from(x))
-                .collect();
-            let priv_elems: Vec<BinaryElem32> = private_witness
-                .iter()
-                .take(layout.private_capacity())
-                .map(|&x| BinaryElem32::from(x))
-                .collect();
-            let claims: Vec<EvalClaim<BinaryElem32>> = pub_elems
-                .iter()
-                .enumerate()
-                .map(|(slot, &value)| EvalClaim {
-                    index: layout.public_index(slot),
-                    value,
-                })
-                .collect();
+            let pub_elems: &[BinaryElem32] = bytemuck::cast_slice(public_words);
+            let priv_len = private_witness.len().min(layout.private_capacity());
+            let priv_elems: &[BinaryElem32] = bytemuck::cast_slice(&private_witness[..priv_len]);
 
             let mut fs = create_transcript(transcript.as_deref().unwrap_or("blake3"))?;
             if !stmt_label.is_empty() {
                 fs.absorb_bytes(stmt_label.as_bytes(), stmt);
             }
+
+            let mut claims = self.claims_scratch.take();
+            claims.clear();
+            claims.reserve(pub_elems.len());
+            for (slot, &value) in pub_elems.iter().enumerate() {
+                claims.push(EvalClaim {
+                    index: layout.public_index(slot),
+                    value,
+                });
+            }
+
             let mut rng = rand::thread_rng();
-            let proof = self
+            let proof_res = self
                 .inner
                 .prove_zk_with_evaluations_async(
                     &cfg,
                     &layout,
-                    &pub_elems,
-                    &priv_elems,
+                    pub_elems,
+                    priv_elems,
                     &claims,
                     fs,
                     &mut rng,
                 )
-                .await
+                .await;
+            self.claims_scratch.replace(claims);
+            let proof = proof_res
                 .map_err(|e| JsValue::from_str(&format!("WebGPU HVZK prove failed: {e}")))?;
-            postcard::to_allocvec(&proof)
-                .map_err(|e| JsValue::from_str(&format!("Postcard serialization failed: {e}")))
+            self.serialize_postcard_reusing(&proof)
         }
     }
 }

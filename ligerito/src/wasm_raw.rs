@@ -179,52 +179,79 @@ pub extern "C" fn prove_raw(poly_ptr: *const u32, poly_len: u32, config_size: u8
         return build_error("polynomial length mismatch");
     }
 
-    // Read polynomial from WASM memory
+    // Zero-copy view: BinaryElem32 is #[repr(transparent)] over BinaryPoly32(u32) + Pod
     let poly_slice = unsafe { slice::from_raw_parts(poly_ptr, poly_len as usize) };
-    let poly: Vec<BinaryElem32> = poly_slice.iter().map(|&x| BinaryElem32::from(x)).collect();
+    let poly: &[BinaryElem32] = bytemuck::cast_slice(poly_slice);
 
     // Generate proof
     let proof_result = match config_size {
         12 => {
             let config =
                 hardcoded_config_12(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
-            prover::<BinaryElem32, BinaryElem128>(&config, &poly)
+            prover::<BinaryElem32, BinaryElem128>(&config, poly)
         }
         20 => {
             let config =
                 hardcoded_config_20(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
-            prover::<BinaryElem32, BinaryElem128>(&config, &poly)
+            prover::<BinaryElem32, BinaryElem128>(&config, poly)
         }
         24 => {
             let config =
                 hardcoded_config_24(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
-            prover::<BinaryElem32, BinaryElem128>(&config, &poly)
+            prover::<BinaryElem32, BinaryElem128>(&config, poly)
         }
         26 => {
             let config =
                 hardcoded_config_26(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
-            prover::<BinaryElem32, BinaryElem128>(&config, &poly)
+            prover::<BinaryElem32, BinaryElem128>(&config, poly)
         }
         28 => {
             let config =
                 hardcoded_config_28(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
-            prover::<BinaryElem32, BinaryElem128>(&config, &poly)
+            prover::<BinaryElem32, BinaryElem128>(&config, poly)
         }
         30 => {
             let config =
                 hardcoded_config_30(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
-            prover::<BinaryElem32, BinaryElem128>(&config, &poly)
+            prover::<BinaryElem32, BinaryElem128>(&config, poly)
         }
         _ => unreachable!(),
     };
 
     match proof_result {
         Ok(proof) => {
-            // Serialize proof
-            match bincode::serialize(&proof) {
-                Ok(bytes) => build_result(0, &bytes),
-                Err(e) => build_error(&format!("serialization failed: {}", e)),
+            // Serialize proof directly into the C-ABI result buffer (avoids intermediate Vec + copy)
+            let data_len_u64 = match bincode::serialized_size(&proof) {
+                Ok(n) => n,
+                Err(e) => return build_error(&format!("serialization failed: {}", e)),
+            };
+            let data_len = match u32::try_from(data_len_u64) {
+                Ok(n) => n,
+                Err(_) => return build_error("proof too large"),
+            };
+            let total_size = match 5usize.checked_add(data_len as usize) {
+                Some(s) => s,
+                None => return build_error("proof too large"),
+            };
+            let layout = match Layout::from_size_align(total_size, 8) {
+                Ok(l) => l,
+                Err(_) => return build_error("invalid result layout"),
+            };
+            let ptr = unsafe { alloc(layout) };
+            if ptr.is_null() {
+                return ptr;
             }
+            unsafe {
+                *ptr = 0;
+                let len_bytes = data_len.to_le_bytes();
+                core::ptr::copy_nonoverlapping(len_bytes.as_ptr(), ptr.add(1), 4);
+                let mut dst = slice::from_raw_parts_mut(ptr.add(5), data_len as usize);
+                if let Err(e) = bincode::serialize_into(&mut dst, &proof) {
+                    dealloc(ptr, layout);
+                    return build_error(&format!("serialization failed: {}", e));
+                }
+            }
+            ptr
         }
         Err(e) => build_error(&format!("proving failed: {}", e)),
     }
