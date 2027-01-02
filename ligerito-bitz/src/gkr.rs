@@ -212,6 +212,85 @@ pub(crate) fn fold_half_c_lsb(arr: &[F], r: F) -> Vec<F> {
     out
 }
 
+/// Reduce an unreduced 256-bit carryless polynomial product `(lo, hi)` modulo the
+/// `GF(2^128)` irreducible `x^128 + x^7 + x^2 + x + 1`.
+#[inline(always)]
+fn reduce_gf128_u256(lo: u128, hi: u128) -> F {
+    let t = hi ^ (hi >> 127) ^ (hi >> 126) ^ (hi >> 121);
+    let res = lo ^ t ^ (t << 1) ^ (t << 2) ^ (t << 7);
+    F::from_value(res)
+}
+
+/// Fold LSB `b` row variable of `mat` (`rows × cols`, `rows` even) into `(rows / 2) × cols`,
+/// reusing `mat` (sequential strict in-place overwrite) or double-buffering with `scratch`
+/// (parallel) to avoid per-round heap allocations and page faults.
+/// If `out_rows > rows / 2`, trailing rows in `(rows / 2)..out_rows` are filled with `F::one()`.
+#[inline]
+fn fold_b_rows_lsb_in_place(
+    mat: &mut Vec<F>,
+    scratch: &mut Vec<F>,
+    rows: usize,
+    out_rows: usize,
+    cols: usize,
+    r: F,
+) {
+    let next_rows = rows / 2;
+    debug_assert_eq!(rows % 2, 0);
+    debug_assert!(out_rows >= next_rows);
+    debug_assert!(mat.len() >= rows * cols);
+    let out_len = out_rows * cols;
+    #[cfg(feature = "parallel")]
+    if next_rows * cols >= 2048 {
+        scratch.resize(out_len, F::zero());
+        let src = mat.as_slice();
+        scratch[..next_rows * cols]
+            .par_chunks_mut(cols)
+            .enumerate()
+            .for_each(|(b, dst)| {
+                let r0 = &src[(2 * b) * cols..(2 * b + 1) * cols];
+                let r1 = &src[(2 * b + 1) * cols..(2 * b + 2) * cols];
+                for c in 0..cols {
+                    let a = r0[c];
+                    dst[c] = a.add(&a.add(&r1[c]).mul(&r));
+                }
+            });
+        if out_rows > next_rows {
+            scratch[next_rows * cols..out_len].fill(F::one());
+        }
+        std::mem::swap(mat, scratch);
+        return;
+    }
+    let _ = scratch;
+    if next_rows > 0 {
+        let (dst, rest) = mat.split_at_mut(cols);
+        let r1 = &rest[..cols];
+        for c in 0..cols {
+            let a = dst[c];
+            dst[c] = a.add(&a.add(&r1[c]).mul(&r));
+        }
+    }
+    for b in 1..next_rows {
+        let (head, tail) = mat.split_at_mut((2 * b) * cols);
+        let dst = &mut head[b * cols..(b + 1) * cols];
+        let r0 = &tail[..cols];
+        let r1 = &tail[cols..2 * cols];
+        for c in 0..cols {
+            let a = r0[c];
+            dst[c] = a.add(&a.add(&r1[c]).mul(&r));
+        }
+    }
+    if out_rows > next_rows {
+        if mat.len() < out_len {
+            mat.resize(out_len, F::one());
+        } else {
+            mat[next_rows * cols..out_len].fill(F::one());
+            mat.truncate(out_len);
+        }
+    } else {
+        mat.truncate(out_len);
+    }
+}
+
 /// Fold LSB `b` row variable of a row-major `rows × cols` matrix into `(rows / 2) × cols`.
 #[inline]
 pub(crate) fn fold_b_rows_lsb(mat: &[F], rows: usize, cols: usize, r: F) -> Vec<F> {
@@ -332,6 +411,22 @@ pub(crate) fn quad_entry_table(ys: &[F]) -> [F; 16] {
         }
     }
     t
+}
+
+/// Fold two 2-entry lookup tables into a 4-entry lookup table at challenge `r`.
+#[inline]
+fn fold_2_to_4(lo: [F; 2], hi: [F; 2], r: F) -> [F; 4] {
+    let one_m = F::one().add(&r);
+    let r_hi0 = r.mul(&hi[0]);
+    let r_hi1 = r.mul(&hi[1]);
+    let m_lo0 = one_m.mul(&lo[0]);
+    let m_lo1 = one_m.mul(&lo[1]);
+    [
+        m_lo0.add(&r_hi0),
+        m_lo1.add(&r_hi0),
+        m_lo0.add(&r_hi1),
+        m_lo1.add(&r_hi1),
+    ]
 }
 
 /// Fold two 4-entry lookup tables into a 16-entry lookup table at challenge `r`.
@@ -531,21 +626,39 @@ pub(crate) fn build_bucketed_layers(
     let rows = 1usize << start_k;
     let one = F::one();
 
-    let mut cur_all_one: Vec<bool> = (0..rows)
+    let active_y = y.iter().rposition(|&yi| yi != one).map_or(0, |i| i + 1);
+    let mut active_rows = active_y.div_ceil(8);
+    let mut cur_all_one: Vec<bool> = (0..active_rows)
         .map(|b| y[8 * b..8 * b + 8].iter().all(|&v| v == one))
         .collect();
     let mut cur = vec![F::zero(); rows * l2];
     let fill_start = |b: usize, dst: &mut [F]| {
-        if cur_all_one[b] {
+        if b >= active_rows || cur_all_one[b] {
             dst.fill(one);
             return;
         }
         let ys = &y[8 * b..8 * b + 8];
-        let lo = quad_entry_table(&ys[0..4]);
-        let hi = quad_entry_table(&ys[4..8]);
+        let lo_all_one = ys[0..4].iter().all(|&v| v == one);
+        let hi_all_one = ys[4..8].iter().all(|&v| v == one);
         let nib_g = b / 2;
         let nib_shift = (b % 2) * 8;
         let nib_row = &nib16[nib_g * l2..(nib_g + 1) * l2];
+        if hi_all_one {
+            let lo = quad_entry_table(&ys[0..4]);
+            for c in 0..l2 {
+                dst[c] = lo[((nib_row[c] >> nib_shift) & 0x0F) as usize];
+            }
+            return;
+        }
+        if lo_all_one {
+            let hi = quad_entry_table(&ys[4..8]);
+            for c in 0..l2 {
+                dst[c] = hi[(((nib_row[c] >> nib_shift) >> 4) & 0x0F) as usize];
+            }
+            return;
+        }
+        let lo = quad_entry_table(&ys[0..4]);
+        let hi = quad_entry_table(&ys[4..8]);
         if l2 >= 256 {
             let mut oct = [F::zero(); 256];
             for h in 0..16 {
@@ -584,14 +697,21 @@ pub(crate) fn build_bucketed_layers(
     for k in (0..start_k).rev() {
         let prev = &layers_data[k + 1];
         let rows = 1usize << k;
+        let prev_active_rows = active_rows;
+        let next_active_rows = prev_active_rows.div_ceil(2);
         let prev_all_one = cur_all_one;
-        let next_all_one: Vec<bool> = (0..rows)
-            .map(|b| prev_all_one[2 * b] && prev_all_one[2 * b + 1])
+        let is_prev_all_one = |idx: usize| idx >= prev_active_rows || prev_all_one[idx];
+        let next_all_one: Vec<bool> = (0..next_active_rows)
+            .map(|b| is_prev_all_one(2 * b) && is_prev_all_one(2 * b + 1))
             .collect();
         let mut cur = vec![F::zero(); rows * l2];
         let fill_row = |b: usize, dst: &mut [F]| {
-            let a0 = prev_all_one[2 * b];
-            let a1 = prev_all_one[2 * b + 1];
+            if b >= next_active_rows {
+                dst.fill(one);
+                return;
+            }
+            let a0 = is_prev_all_one(2 * b);
+            let a1 = is_prev_all_one(2 * b + 1);
             if a0 && a1 {
                 dst.fill(one);
             } else if a0 {
@@ -624,6 +744,7 @@ pub(crate) fn build_bucketed_layers(
         }
         layers_data[k] = cur;
         cur_all_one = next_all_one;
+        active_rows = next_active_rows;
     }
 
     layers_data
@@ -965,15 +1086,16 @@ fn prove_batched_grand_product_inner(
             // Build T^{(2)} tables: per (b_pos in 0..l1/4, side in 0..2), 4 entries indexed by (bit0, bit1).
             let r0 = r_taken[0];
             let groups_r1 = cur_rows / 2;
-            let mut t2_p0 = Vec::with_capacity(groups_r1);
-            let mut t2_p1 = Vec::with_capacity(groups_r1);
+            let mut t2_p0: Vec<[F; 4]> = Vec::with_capacity(groups_r1);
+            let mut t2_p1: Vec<[F; 4]> = Vec::with_capacity(groups_r1);
             for g in 0..groups_r1 {
-                t2_p0.push(fold_entry_table(&[one, y[4 * g]], &[one, y[4 * g + 2]], r0));
-                t2_p1.push(fold_entry_table(
-                    &[one, y[4 * g + 1]],
-                    &[one, y[4 * g + 3]],
-                    r0,
-                ));
+                if 4 * g >= active_y {
+                    t2_p0.push([one; 4]);
+                    t2_p1.push([one; 4]);
+                } else {
+                    t2_p0.push(fold_2_to_4([one, y[4 * g]], [one, y[4 * g + 2]], r0));
+                    t2_p1.push(fold_2_to_4([one, y[4 * g + 1]], [one, y[4 * g + 3]], r0));
+                }
             }
 
             // --- Round 1 (b_1): 256-bucket H2 (zero-bucket eliminated) -> derive 16-bucket H0 -> ZERO inner-loop muls! ---
@@ -1094,11 +1216,16 @@ fn prove_batched_grand_product_inner(
             // Build T^{(3)} tables: per (b_pos in 0..l1/8, side in 0..2), 16 entries indexed by 4 bits.
             let r1_ch = r_taken[1];
             let groups_r2 = groups_r1 / 2;
-            let mut t3_p0 = Vec::with_capacity(groups_r2);
-            let mut t3_p1 = Vec::with_capacity(groups_r2);
+            let mut t3_p0: Vec<[F; 16]> = Vec::with_capacity(groups_r2);
+            let mut t3_p1: Vec<[F; 16]> = Vec::with_capacity(groups_r2);
             for g in 0..groups_r2 {
-                t3_p0.push(fold_entry_table(&t2_p0[2 * g], &t2_p0[2 * g + 1], r1_ch));
-                t3_p1.push(fold_entry_table(&t2_p1[2 * g], &t2_p1[2 * g + 1], r1_ch));
+                if 8 * g >= active_y {
+                    t3_p0.push([one; 16]);
+                    t3_p1.push([one; 16]);
+                } else {
+                    t3_p0.push(fold_4_to_16(&t2_p0[2 * g], &t2_p0[2 * g + 1], r1_ch));
+                    t3_p1.push(fold_4_to_16(&t2_p1[2 * g], &t2_p1[2 * g + 1], r1_ch));
+                }
             }
 
             // --- Round 2 (b_2): BitZ Eq. 62 4-way 256-bucket split -> ZERO inner-loop muls! ---
@@ -1153,12 +1280,17 @@ fn prove_batched_grand_product_inner(
             let mut t1_p0: Vec<[F; 4]> = Vec::with_capacity(cur_rows);
             let mut t1_p1: Vec<[F; 4]> = Vec::with_capacity(cur_rows);
             for b in 0..cur_rows {
-                let y0 = y[4 * b];
-                let y1 = y[4 * b + 1];
-                let y2 = y[4 * b + 2];
-                let y3 = y[4 * b + 3];
-                t1_p0.push([one, y0, y1, y0.mul(&y1)]);
-                t1_p1.push([one, y2, y3, y2.mul(&y3)]);
+                if 4 * b >= active_y {
+                    t1_p0.push([one; 4]);
+                    t1_p1.push([one; 4]);
+                } else {
+                    let y0 = y[4 * b];
+                    let y1 = y[4 * b + 1];
+                    let y2 = y[4 * b + 2];
+                    let y3 = y[4 * b + 3];
+                    t1_p0.push([one, y0, y1, y0.mul(&y1)]);
+                    t1_p1.push([one, y2, y3, y2.mul(&y3)]);
+                }
             }
 
             // --- Round 0 (b_0): 256-bucket H2 (zero-bucket eliminated) -> derive 16-bucket H0 -> ZERO inner-loop muls! ---
@@ -1275,8 +1407,13 @@ fn prove_batched_grand_product_inner(
             let mut t2_p0: Vec<[F; 16]> = Vec::with_capacity(groups_r1);
             let mut t2_p1: Vec<[F; 16]> = Vec::with_capacity(groups_r1);
             for g in 0..groups_r1 {
-                t2_p0.push(fold_4_to_16(&t1_p0[2 * g], &t1_p0[2 * g + 1], r0));
-                t2_p1.push(fold_4_to_16(&t1_p1[2 * g], &t1_p1[2 * g + 1], r0));
+                if 8 * g >= active_y {
+                    t2_p0.push([one; 16]);
+                    t2_p1.push([one; 16]);
+                } else {
+                    t2_p0.push(fold_4_to_16(&t1_p0[2 * g], &t1_p0[2 * g + 1], r0));
+                    t2_p1.push(fold_4_to_16(&t1_p1[2 * g], &t1_p1[2 * g + 1], r0));
+                }
             }
 
             // --- Round 1 (b_1): BitZ Eq. 62 4-way 256-bucket split -> ZERO inner-loop muls! ---
@@ -1327,11 +1464,17 @@ fn prove_batched_grand_product_inner(
             }
         } else if max_bucket_rounds == 1 {
             // Layer `k == r1 - 3`: each side of `L_{r1-2}` is a 4-bit product (16-entry LUT).
+            let one = F::one();
             let mut t1_p0: Vec<[F; 16]> = Vec::with_capacity(cur_rows);
             let mut t1_p1: Vec<[F; 16]> = Vec::with_capacity(cur_rows);
             for b in 0..cur_rows {
-                t1_p0.push(quad_entry_table(&y[8 * b..8 * b + 4]));
-                t1_p1.push(quad_entry_table(&y[8 * b + 4..8 * b + 8]));
+                if 8 * b >= active_y {
+                    t1_p0.push([one; 16]);
+                    t1_p1.push([one; 16]);
+                } else {
+                    t1_p0.push(quad_entry_table(&y[8 * b..8 * b + 4]));
+                    t1_p1.push(quad_entry_table(&y[8 * b + 4..8 * b + 8]));
+                }
             }
 
             // --- Round 0 (b_0): BitZ Eq. 62 4-way 256-bucket split -> ZERO inner-loop muls! ---
@@ -1397,6 +1540,8 @@ fn prove_batched_grand_product_inner(
         // `p0`/`p1` are empty exactly while the first generic round still reads `next_layer`
         // directly: virtual row `i` of `p0` is `next_layer` row `2 i`, of `p1` row `2 i + 1`.
         let mut in_place = p0.is_empty();
+        let mut scratch0: Vec<F> = Vec::new();
+        let mut scratch1: Vec<F> = Vec::new();
         for b_round in max_bucket_rounds..k {
             let alpha = cur_r_b[b_round];
             let next_rows = cur_rows / 2;
@@ -1426,15 +1571,25 @@ fn prove_batched_grand_product_inner(
                     let a1_row = &m0[ra1..ra1 + l2];
                     let b0_row = &m1[rb0..rb0 + l2];
                     let b1_row = &m1[rb1..rb1 + l2];
-                    let mut s0 = F::zero();
-                    let mut s2 = F::zero();
+                    let mut s0_lo = 0u128;
+                    let mut s0_hi = 0u128;
+                    let mut s2_lo = 0u128;
+                    let mut s2_hi = 0u128;
                     for c in 0..l2 {
                         let ec = eq_c_init[c];
                         let a0 = a0_row[c];
                         let b0 = b0_row[c];
-                        s0 = s0.add(&ec.mul(&a0).mul(&b0));
-                        s2 = s2.add(&ec.mul(&a0.add(&a1_row[c])).mul(&b0.add(&b1_row[c])));
+                        let (h0, l0) = ec.mul(&a0).poly().mul_full(&b0.poly()).split();
+                        s0_lo ^= l0.value();
+                        s0_hi ^= h0.value();
+                        let da = a0.add(&a1_row[c]);
+                        let db = b0.add(&b1_row[c]);
+                        let (h2, l2_p) = ec.mul(&da).poly().mul_full(&db.poly()).split();
+                        s2_lo ^= l2_p.value();
+                        s2_hi ^= h2.value();
                     }
+                    let s0 = reduce_gf128_u256(s0_lo, s0_hi);
+                    let s2 = reduce_gf128_u256(s2_lo, s2_hi);
                     let eb = eq_b_rest[br];
                     (eb.mul(&s0), eb.mul(&s2))
                 };
@@ -1473,24 +1628,20 @@ fn prove_batched_grand_product_inner(
             if active_next > 0 {
                 let active_even = ((active_cur + 1) & !1).min(cur_rows);
                 let next_active_even = ((active_next + 1) & !1).min(next_rows);
-                let (mut np0, mut np1) = if in_place {
-                    (
-                        fold_b_rows_strided(next_layer, active_even, l2, rj, 2, 0),
-                        fold_b_rows_strided(next_layer, active_even, l2, rj, 2, 1),
-                    )
+                if in_place {
+                    let mut np0 = fold_b_rows_strided(next_layer, active_even, l2, rj, 2, 0);
+                    let mut np1 = fold_b_rows_strided(next_layer, active_even, l2, rj, 2, 1);
+                    if next_active_even > active_next {
+                        np0.resize(next_active_even * l2, F::one());
+                        np1.resize(next_active_even * l2, F::one());
+                    }
+                    p0 = np0;
+                    p1 = np1;
+                    in_place = false;
                 } else {
-                    (
-                        fold_b_rows_lsb(&p0, active_even, l2, rj),
-                        fold_b_rows_lsb(&p1, active_even, l2, rj),
-                    )
-                };
-                if next_active_even > active_next {
-                    np0.resize(next_active_even * l2, F::one());
-                    np1.resize(next_active_even * l2, F::one());
+                    fold_b_rows_lsb_in_place(&mut p0, &mut scratch0, active_even, next_active_even, l2, rj);
+                    fold_b_rows_lsb_in_place(&mut p1, &mut scratch1, active_even, next_active_even, l2, rj);
                 }
-                p0 = np0;
-                p1 = np1;
-                in_place = false;
             }
             cur_rows = next_rows;
             active_cur = active_next;
@@ -1510,17 +1661,29 @@ fn prove_batched_grand_product_inner(
             let alpha = cur_r_c[c_round];
             let eq_c_rest = eq_table(&cur_r_c[c_round + 1..]);
             let half = eq_c_rest.len();
-            let mut t0_acc = F::zero();
-            let mut t_inf_acc = F::zero();
+            let mut t0_lo = 0u128;
+            let mut t0_hi = 0u128;
+            let mut t_inf_lo = 0u128;
+            let mut t_inf_hi = 0u128;
             for i in 0..half {
                 let ec = eq_c_rest[i];
                 let a0 = p0[2 * i];
                 let a1 = p0[2 * i + 1];
                 let b0 = p1[2 * i];
                 let b1 = p1[2 * i + 1];
-                t0_acc = t0_acc.add(&ec.mul(&a0).mul(&b0));
-                t_inf_acc = t_inf_acc.add(&ec.mul(&a0.add(&a1)).mul(&b0.add(&b1)));
+                let (h0, l0) = ec.mul(&a0).poly().mul_full(&b0.poly()).split();
+                t0_lo ^= l0.value();
+                t0_hi ^= h0.value();
+                let (h2, l2_p) = ec
+                    .mul(&a0.add(&a1))
+                    .poly()
+                    .mul_full(&b0.add(&b1).poly())
+                    .split();
+                t_inf_lo ^= l2_p.value();
+                t_inf_hi ^= h2.value();
             }
+            let t0_acc = reduce_gf128_u256(t0_lo, t0_hi);
+            let t_inf_acc = reduce_gf128_u256(t_inf_lo, t_inf_hi);
             let t0_scaled = eq_prefix.mul(&t0_acc);
             let t_inf_scaled = eq_prefix.mul(&t_inf_acc);
             let raw = [val(t0_scaled), val(t_inf_scaled)];
@@ -1803,6 +1966,143 @@ mod tests {
                 .expect("verifier must accept bucketed proof");
             assert_eq!(v_opt.z, v_ref.z);
             assert_eq!(v_opt.col_claims, v_ref.col_claims);
+        }
+    }
+
+    #[test]
+    fn reduce_gf128_u256_matches_field_mul() {
+        let edges: [u128; 12] = [
+            0,
+            1,
+            2,
+            3,
+            0x87,
+            1u128 << 120,
+            1u128 << 121,
+            1u128 << 126,
+            1u128 << 127,
+            u128::MAX,
+            u128::MAX ^ 1,
+            0xfedc_ba98_7654_3210_0123_4567_89ab_cdef,
+        ];
+        for &a_raw in &edges {
+            let a = fe(a_raw);
+            for &b_raw in &edges {
+                let b = fe(b_raw);
+                let (hi, lo) = a.poly().mul_full(&b.poly()).split();
+                assert_eq!(reduce_gf128_u256(lo.value(), hi.value()), a.mul(&b));
+            }
+        }
+
+        let mut rng: u64 = 0xd1b5_4a32_d192_ed03;
+        let mut next_f = || {
+            let lo = next_u64(&mut rng) as u128;
+            let hi = next_u64(&mut rng) as u128;
+            fe(lo | (hi << 64))
+        };
+        for _ in 0..512 {
+            let a = next_f();
+            let b = next_f();
+            let (hi, lo) = a.poly().mul_full(&b.poly()).split();
+            assert_eq!(reduce_gf128_u256(lo.value(), hi.value()), a.mul(&b));
+        }
+
+        // Verify unreduced inner-product accumulation matches per-term reduced sum.
+        let mut s_ref = F::zero();
+        let mut acc_lo = 0u128;
+        let mut acc_hi = 0u128;
+        for _ in 0..128 {
+            let ec = next_f();
+            let a = next_f();
+            let b = next_f();
+            s_ref = s_ref.add(&ec.mul(&a).mul(&b));
+            let (hi, lo) = ec.mul(&a).poly().mul_full(&b.poly()).split();
+            acc_lo ^= lo.value();
+            acc_hi ^= hi.value();
+        }
+        assert_eq!(reduce_gf128_u256(acc_lo, acc_hi), s_ref);
+    }
+
+    #[test]
+    fn fold_b_rows_lsb_in_place_matches_allocating() {
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        let mut next_f = || {
+            let lo = next_u64(&mut rng) as u128;
+            let hi = next_u64(&mut rng) as u128;
+            fe(lo | (hi << 64))
+        };
+        for &(rows, cols, pad_odd) in &[
+            (2usize, 1usize, false),
+            (2, 4, true),
+            (4, 8, false),
+            (6, 16, true),
+            (16, 256, false),
+            (18, 256, true),
+        ] {
+            let mat: Vec<F> = (0..rows * cols).map(|_| next_f()).collect();
+            let r = next_f();
+            let mut expected = fold_b_rows_lsb(&mat, rows, cols, r);
+            let out_rows = rows / 2 + usize::from(pad_odd);
+            if pad_odd {
+                expected.resize(out_rows * cols, F::one());
+            }
+            let mut buf = mat.clone();
+            let mut scratch = Vec::new();
+            fold_b_rows_lsb_in_place(&mut buf, &mut scratch, rows, out_rows, cols, r);
+            assert_eq!(buf, expected);
+        }
+    }
+
+    #[test]
+    fn differential_bucketed_vs_generic_with_trailing_ones() {
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        let g = generator();
+        for &(r1, r2, active_y) in &[
+            (4usize, 3usize, 0usize),
+            (4, 3, 1),
+            (4, 3, 3),
+            (4, 3, 5),
+            (4, 3, 8),
+            (4, 3, 9),
+            (5, 4, 13),
+            (6, 4, 19),
+            (6, 5, 33),
+        ] {
+            let l1 = 1usize << r1;
+            let l2 = 1usize << r2;
+            let bits: Vec<u8> = (0..l1 * l2).map(|_| (next_u64(&mut rng) & 1) as u8).collect();
+            let mut y = vec![F::one(); l1];
+            for (i, slot) in y.iter_mut().take(active_y).enumerate() {
+                if i % 7 != 3 {
+                    let exp = (next_u64(&mut rng) as u128).wrapping_add((i as u128) * 19 + 5);
+                    *slot = pow_u128(g, exp);
+                }
+            }
+            let mut g_mu = vec![F::one(); l2];
+            for i in 0..l1 {
+                let yi = y[i];
+                let row = &bits[i * l2..(i + 1) * l2];
+                for j in 0..l2 {
+                    if row[j] & 1 == 1 {
+                        g_mu[j] = g_mu[j].mul(&yi);
+                    }
+                }
+            }
+
+            let mut fs_ref = FiatShamir::new_blake3();
+            let (proof_ref, red_ref) =
+                prove_batched_grand_product_inner(&bits, &y, &g_mu, r1, r2, None, false, &mut fs_ref);
+            let mut fs_opt = FiatShamir::new_blake3();
+            let (proof_opt, red_opt) =
+                prove_batched_grand_product_inner(&bits, &y, &g_mu, r1, r2, None, true, &mut fs_opt);
+
+            assert_eq!(
+                encode_proof_bytes(&proof_opt),
+                encode_proof_bytes(&proof_ref),
+                "trailing-ones (r1={r1}, r2={r2}, active_y={active_y}): proof bytes differ"
+            );
+            assert_eq!(red_opt.z, red_ref.z);
+            assert_eq!(red_opt.col_claims, red_ref.col_claims);
         }
     }
 }
