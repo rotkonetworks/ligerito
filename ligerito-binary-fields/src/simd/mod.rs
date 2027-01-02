@@ -168,9 +168,16 @@ pub fn carryless_mul_64(a: BinaryPoly64, b: BinaryPoly64) -> BinaryPoly128 {
         target_feature = "simd128"
     ))]
     {
-        return portable::carryless_mul_64_wasm_simd(a, b);
+        portable::carryless_mul_64_wasm_simd(a, b)
     }
-    portable::carryless_mul_64_soft(a, b)
+    #[cfg(not(all(
+        feature = "hardware-accel",
+        target_arch = "wasm32",
+        target_feature = "simd128"
+    )))]
+    {
+        portable::carryless_mul_64_soft(a, b)
+    }
 }
 
 /// 128×128 -> 128 truncated carry-less polynomial multiplication.
@@ -224,8 +231,34 @@ pub fn mul_gf128_fast(a: BinaryElem128, b: BinaryElem128) -> BinaryElem128 {
 pub fn batch_add_gf128(a: &[BinaryElem128], b: &[BinaryElem128], out: &mut [BinaryElem128]) {
     assert_eq!(a.len(), b.len());
     assert_eq!(a.len(), out.len());
-    for i in 0..a.len() {
-        out[i] = a[i].add(&b[i]);
+    #[cfg(all(
+        feature = "hardware-accel",
+        target_arch = "wasm32",
+        target_feature = "simd128"
+    ))]
+    {
+        use ::core::arch::wasm32::{v128, v128_load, v128_store, v128_xor};
+        let n = a.len();
+        let a_ptr = a.as_ptr() as *const v128;
+        let b_ptr = b.as_ptr() as *const v128;
+        let out_ptr = out.as_mut_ptr() as *mut v128;
+        unsafe {
+            for i in 0..n {
+                let va = v128_load(a_ptr.add(i));
+                let vb = v128_load(b_ptr.add(i));
+                v128_store(out_ptr.add(i), v128_xor(va, vb));
+            }
+        }
+    }
+    #[cfg(not(all(
+        feature = "hardware-accel",
+        target_arch = "wasm32",
+        target_feature = "simd128"
+    )))]
+    {
+        for i in 0..a.len() {
+            out[i] = a[i].add(&b[i]);
+        }
     }
 }
 

@@ -14,11 +14,13 @@
 //!
 //! At query time (`open_queries` / `open_queries_async`):
 //! - Copy only the `Q` requested rows + gather only the deduplicated Merkle
-//!   sibling hashes on GPU, reading back `O(Q * n + Q * depth)` bytes.
+//!   sibling hashes on GPU into one combined staging buffer, reading back
+//!   `O(Q * n + Q * depth)` bytes in a single `map_async` round-trip.
 
 use core::any::TypeId;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use binary_fields::{BinaryElem128, BinaryElem32, BinaryFieldElement};
@@ -26,11 +28,14 @@ use bytemuck::{Pod, Zeroable};
 use merkle_tree::{BatchedMerkleProof, Hash, MerkleRoot};
 use reed_solomon::ReedSolomon;
 use wgpu::{
-    BindGroupLayout, Buffer, BufferDescriptor, BufferUsages, ComputePipeline, PipelineLayoutDescriptor,
+    BindGroup, BindGroupLayout, Buffer, BufferDescriptor, BufferUsages, ComputePipeline,
+    PipelineLayoutDescriptor,
 };
 
 use super::device::{GpuDevice, GpuError, HASH_BYTES};
 use super::shaders;
+
+const MAX_RECYCLED_RESIDENT_BUFFERS: usize = 4;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -222,6 +227,40 @@ pub(crate) async fn read_staging_buffer(
         Ok(Ok(())) => {
             let data = slice.get_mapped_range();
             let out = data.to_vec();
+            drop(data);
+            staging.unmap();
+            Ok(out)
+        }
+        _ => Err(GpuError::BufferMapFailed),
+    }
+}
+
+/// Map a `MAP_READ | COPY_DST` staging buffer once and invoke `decode` directly
+/// on the mapped slice without allocating an intermediate `Vec<u8>`.
+async fn map_staging_and_decode<T>(
+    device: &wgpu::Device,
+    staging: &Buffer,
+    size: u64,
+    decode: impl FnOnce(&[u8]) -> T,
+) -> Result<T, GpuError> {
+    if size == 0 {
+        return Ok(decode(&[]));
+    }
+    let slice = staging.slice(0..size);
+    let (tx, rx) = futures::channel::oneshot::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+
+    #[cfg(not(target_arch = "wasm32"))]
+    device.poll(wgpu::Maintain::Wait);
+    #[cfg(target_arch = "wasm32")]
+    let _ = device;
+
+    match rx.await {
+        Ok(Ok(())) => {
+            let data = slice.get_mapped_range();
+            let out = decode(&data);
             drop(data);
             staging.unmap();
             Ok(out)
@@ -495,25 +534,44 @@ impl CommitPipelines {
     }
 }
 
-/// Growable pool of transient staging, uniform, and small upload/gather buffers
-/// reused across commitments and query openings to avoid per-proof WebGPU buffer
-/// creation/destruction IPC overhead.
+#[derive(Hash, PartialEq, Eq, Clone, Copy)]
+struct CommitBgKey {
+    kind: u8,
+    ids: [u64; 4],
+}
+
+/// Growable pool of transient staging, uniform, resident recycled buffers, and
+/// bind groups reused across commitments and query openings to avoid per-proof
+/// WebGPU buffer/bind-group creation IPC overhead.
 ///
-/// Lock discipline: callers acquire a cloned `Arc<Buffer>` synchronously and drop
-/// the [`Mutex`] guard immediately—never across `.await` points.
+/// Lock discipline: callers acquire a cloned `Arc<Buffer>` / `Arc<BindGroup>`
+/// synchronously and drop the [`Mutex`] guard immediately—never across `.await` points.
 #[derive(Default)]
 struct CommitScratchPool {
+    next_buf_id: u64,
     root_staging: Option<Arc<Buffer>>,
-    rows_staging: Option<(Arc<Buffer>, u64)>,
-    gather_idx_gpu: Option<(Arc<Buffer>, u64)>,
-    gather_out_gpu: Option<(Arc<Buffer>, u64)>,
-    gather_staging: Option<(Arc<Buffer>, u64)>,
-    pis_buf: Option<(Arc<Buffer>, u64)>,
-    twiddles_buf: Option<(Arc<Buffer>, u64)>,
-    uniforms: Vec<(Arc<Buffer>, u64)>,
+    rows_staging: Option<(Arc<Buffer>, u64, u64)>,
+    gather_idx_gpu: Option<(Arc<Buffer>, u64, u64)>,
+    gather_out_gpu: Option<(Arc<Buffer>, u64, u64)>,
+    pis_buf: Option<(Arc<Buffer>, u64, u64)>,
+    pis_cached_bytes: Vec<u8>,
+    twiddles_buf: Option<(Arc<Buffer>, u64, u64)>,
+    twiddles_cached_bytes: Vec<u8>,
+    uniforms: Vec<(Arc<Buffer>, u64, u64)>,
+    recycled_matrices: Vec<(Arc<Buffer>, u64, u64)>,
+    recycled_merkles: Vec<(Arc<Buffer>, u64, u64)>,
+    bind_groups: HashMap<CommitBgKey, Arc<BindGroup>>,
+    rs_params_scratch: Vec<u8>,
+    merkle_params_scratch: Vec<u8>,
 }
 
 impl CommitScratchPool {
+    #[inline]
+    fn alloc_id(&mut self) -> u64 {
+        self.next_buf_id += 1;
+        self.next_buf_id
+    }
+
     fn storage_buffer_limit(gpu: &GpuDevice) -> u64 {
         (gpu.limits.max_storage_buffer_binding_size() as u64).min(gpu.limits.max_buffer_size())
     }
@@ -535,22 +593,25 @@ impl CommitScratchPool {
 
     #[allow(clippy::too_many_arguments)]
     fn acquire_slot(
+        next_buf_id: &mut u64,
+        bind_groups: &mut HashMap<CommitBgKey, Arc<BindGroup>>,
         device: &wgpu::Device,
         limit: u64,
-        slot: &mut Option<(Arc<Buffer>, u64)>,
+        slot: &mut Option<(Arc<Buffer>, u64, u64)>,
         min_bytes: u64,
         min_floor: u64,
         align_mask: u64,
         usage: BufferUsages,
         label: &'static str,
-    ) -> Arc<Buffer> {
+    ) -> (Arc<Buffer>, u64, bool) {
         let min_bytes = min_bytes.max(min_floor);
-        if let Some((buf, cap)) = slot.as_ref() {
+        if let Some((buf, cap, id)) = slot.as_ref() {
             if *cap >= min_bytes {
-                return Arc::clone(buf);
+                return (Arc::clone(buf), *id, false);
             }
         }
-        let prev_cap = slot.as_ref().map_or(0, |(_, c)| *c);
+        let had_prev = slot.is_some();
+        let prev_cap = slot.as_ref().map_or(0, |(_, c, _)| *c);
         let mut alloc_bytes = min_bytes
             .max(prev_cap.saturating_mul(2))
             .checked_next_power_of_two()
@@ -568,124 +629,268 @@ impl CommitScratchPool {
             usage,
             mapped_at_creation: false,
         }));
-        *slot = Some((Arc::clone(&buf), alloc_bytes));
-        buf
+        *next_buf_id += 1;
+        let id = *next_buf_id;
+        *slot = Some((Arc::clone(&buf), alloc_bytes, id));
+        if had_prev {
+            bind_groups.clear();
+        }
+        (buf, id, true)
     }
 
-    fn acquire_pis(pool: &Mutex<Self>, gpu: &GpuDevice, bytes: &[u8]) -> Arc<Buffer> {
+    fn acquire_matrix_buf(
+        pool: &Mutex<Self>,
+        device: &wgpu::Device,
+        min_bytes: u64,
+    ) -> (Arc<Buffer>, u64, u64, bool) {
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(best_idx) = guard
+            .recycled_matrices
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, cap, _))| *cap >= min_bytes)
+            .min_by_key(|(_, (_, cap, _))| *cap)
+            .map(|(i, _)| i)
+        {
+            let (buf, cap, id) = guard.recycled_matrices.swap_remove(best_idx);
+            return (buf, cap, id, true);
+        }
+        let buf = Arc::new(device.create_buffer(&BufferDescriptor {
+            label: Some("ligerito_encoded_matrix"),
+            size: min_bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        }));
+        let id = guard.alloc_id();
+        (buf, min_bytes, id, false)
+    }
+
+    fn acquire_merkle_buf(
+        pool: &Mutex<Self>,
+        device: &wgpu::Device,
+        min_bytes: u64,
+    ) -> (Arc<Buffer>, u64, u64) {
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(best_idx) = guard
+            .recycled_merkles
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, cap, _))| *cap >= min_bytes)
+            .min_by_key(|(_, (_, cap, _))| *cap)
+            .map(|(i, _)| i)
+        {
+            return guard.recycled_merkles.swap_remove(best_idx);
+        }
+        let buf = Arc::new(device.create_buffer(&BufferDescriptor {
+            label: Some("ligerito_merkle_tree"),
+            size: min_bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        }));
+        let id = guard.alloc_id();
+        (buf, min_bytes, id)
+    }
+
+    fn recycle_resident(
+        pool: &Mutex<Self>,
+        matrix: (Arc<Buffer>, u64, u64),
+        merkle: (Arc<Buffer>, u64, u64),
+    ) {
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.recycled_matrices.len() < MAX_RECYCLED_RESIDENT_BUFFERS {
+            guard.recycled_matrices.push(matrix);
+        } else {
+            guard.bind_groups.clear();
+        }
+        if guard.recycled_merkles.len() < MAX_RECYCLED_RESIDENT_BUFFERS {
+            guard.recycled_merkles.push(merkle);
+        } else {
+            guard.bind_groups.clear();
+        }
+    }
+
+    fn get_or_create_bg(
+        pool: &Mutex<Self>,
+        key: CommitBgKey,
+        create: impl FnOnce() -> BindGroup,
+    ) -> Arc<BindGroup> {
+        {
+            let guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bg) = guard.bind_groups.get(&key) {
+                return Arc::clone(bg);
+            }
+        }
+        let bg = Arc::new(create());
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.bind_groups.insert(key, Arc::clone(&bg));
+        bg
+    }
+
+    fn acquire_pis(pool: &Mutex<Self>, gpu: &GpuDevice, bytes: &[u8]) -> (Arc<Buffer>, u64) {
         let limit = Self::storage_buffer_limit(gpu);
-        let buf = {
+        let (buf, id, needs_upload) = {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-            Self::acquire_slot(
+            let CommitScratchPool {
+                next_buf_id,
+                bind_groups,
+                pis_buf,
+                pis_cached_bytes,
+                ..
+            } = &mut *guard;
+            let (buf, id, reallocated) = Self::acquire_slot(
+                next_buf_id,
+                bind_groups,
                 &gpu.device,
                 limit,
-                &mut guard.pis_buf,
+                pis_buf,
                 bytes.len() as u64,
                 16,
                 3,
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
                 "ligerito_rs_pis",
-            )
+            );
+            let dirty = reallocated || pis_cached_bytes.as_slice() != bytes;
+            if dirty {
+                pis_cached_bytes.clear();
+                pis_cached_bytes.extend_from_slice(bytes);
+            }
+            (buf, id, dirty)
         };
-        if !bytes.is_empty() {
+        if needs_upload && !bytes.is_empty() {
             gpu.queue.write_buffer(&buf, 0, bytes);
         }
-        buf
+        (buf, id)
     }
 
-    fn acquire_twiddles(pool: &Mutex<Self>, gpu: &GpuDevice, bytes: &[u8]) -> Arc<Buffer> {
+    fn acquire_twiddles(pool: &Mutex<Self>, gpu: &GpuDevice, bytes: &[u8]) -> (Arc<Buffer>, u64) {
         let limit = Self::storage_buffer_limit(gpu);
-        let buf = {
+        let (buf, id, needs_upload) = {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-            Self::acquire_slot(
+            let CommitScratchPool {
+                next_buf_id,
+                bind_groups,
+                twiddles_buf,
+                twiddles_cached_bytes,
+                ..
+            } = &mut *guard;
+            let (buf, id, reallocated) = Self::acquire_slot(
+                next_buf_id,
+                bind_groups,
                 &gpu.device,
                 limit,
-                &mut guard.twiddles_buf,
+                twiddles_buf,
                 bytes.len() as u64,
                 16,
                 3,
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
                 "ligerito_rs_twiddles",
-            )
+            );
+            let dirty = reallocated || twiddles_cached_bytes.as_slice() != bytes;
+            if dirty {
+                twiddles_cached_bytes.clear();
+                twiddles_cached_bytes.extend_from_slice(bytes);
+            }
+            (buf, id, dirty)
         };
-        if !bytes.is_empty() {
+        if needs_upload && !bytes.is_empty() {
             gpu.queue.write_buffer(&buf, 0, bytes);
         }
-        buf
+        (buf, id)
     }
 
     fn acquire_rows_staging(pool: &Mutex<Self>, gpu: &GpuDevice, min_bytes: u64) -> Arc<Buffer> {
         let limit = gpu.limits.max_buffer_size();
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let CommitScratchPool {
+            next_buf_id,
+            bind_groups,
+            rows_staging,
+            ..
+        } = &mut *guard;
         Self::acquire_slot(
+            next_buf_id,
+            bind_groups,
             &gpu.device,
             limit,
-            &mut guard.rows_staging,
+            rows_staging,
             min_bytes,
             64,
-            3,
+            31,
             BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             "ligerito_opened_rows_staging",
         )
+        .0
     }
 
-    fn acquire_gather_idx(pool: &Mutex<Self>, gpu: &GpuDevice, bytes: &[u8]) -> Arc<Buffer> {
+    fn acquire_gather_idx(pool: &Mutex<Self>, gpu: &GpuDevice, bytes: &[u8]) -> (Arc<Buffer>, u64) {
         let limit = Self::storage_buffer_limit(gpu);
-        let buf = {
+        let (buf, id) = {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-            Self::acquire_slot(
+            let CommitScratchPool {
+                next_buf_id,
+                bind_groups,
+                gather_idx_gpu,
+                ..
+            } = &mut *guard;
+            let (buf, id, _) = Self::acquire_slot(
+                next_buf_id,
+                bind_groups,
                 &gpu.device,
                 limit,
-                &mut guard.gather_idx_gpu,
+                gather_idx_gpu,
                 bytes.len() as u64,
                 16,
                 3,
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
                 "ligerito_sibling_indices",
-            )
+            );
+            (buf, id)
         };
         if !bytes.is_empty() {
             gpu.queue.write_buffer(&buf, 0, bytes);
         }
-        buf
+        (buf, id)
     }
 
-    fn acquire_gather_out(pool: &Mutex<Self>, gpu: &GpuDevice, min_bytes: u64) -> Arc<Buffer> {
+    fn acquire_gather_out(
+        pool: &Mutex<Self>,
+        gpu: &GpuDevice,
+        min_bytes: u64,
+    ) -> (Arc<Buffer>, u64) {
         let limit = Self::storage_buffer_limit(gpu);
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-        Self::acquire_slot(
+        let CommitScratchPool {
+            next_buf_id,
+            bind_groups,
+            gather_out_gpu,
+            ..
+        } = &mut *guard;
+        let (buf, id, _) = Self::acquire_slot(
+            next_buf_id,
+            bind_groups,
             &gpu.device,
             limit,
-            &mut guard.gather_out_gpu,
+            gather_out_gpu,
             min_bytes,
             32,
             31,
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
             "ligerito_gathered_siblings",
-        )
+        );
+        (buf, id)
     }
 
-    fn acquire_gather_staging(pool: &Mutex<Self>, gpu: &GpuDevice, min_bytes: u64) -> Arc<Buffer> {
-        let limit = gpu.limits.max_buffer_size();
-        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-        Self::acquire_slot(
-            &gpu.device,
-            limit,
-            &mut guard.gather_staging,
-            min_bytes,
-            32,
-            31,
-            BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            "ligerito_siblings_staging",
-        )
-    }
-
-    fn acquire_uniform(pool: &Mutex<Self>, gpu: &GpuDevice, slot: usize, bytes: &[u8]) -> Arc<Buffer> {
+    fn acquire_uniform(
+        pool: &Mutex<Self>,
+        gpu: &GpuDevice,
+        slot: usize,
+        bytes: &[u8],
+    ) -> (Arc<Buffer>, u64) {
         let min_bytes = (bytes.len() as u64).max(16);
-        let buf = {
+        let (buf, id) = {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
             if slot < guard.uniforms.len() && guard.uniforms[slot].1 >= min_bytes {
-                Arc::clone(&guard.uniforms[slot].0)
+                (Arc::clone(&guard.uniforms[slot].0), guard.uniforms[slot].2)
             } else {
                 let alloc_bytes = min_bytes.next_power_of_two().max(64);
                 let new_buf = Arc::new(gpu.device.create_buffer(&BufferDescriptor {
@@ -694,8 +899,10 @@ impl CommitScratchPool {
                     usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
+                let new_id = guard.alloc_id();
                 if slot < guard.uniforms.len() {
-                    guard.uniforms[slot] = (Arc::clone(&new_buf), alloc_bytes);
+                    guard.uniforms[slot] = (Arc::clone(&new_buf), alloc_bytes, new_id);
+                    guard.bind_groups.clear();
                 } else {
                     while guard.uniforms.len() < slot {
                         let filler = Arc::new(gpu.device.create_buffer(&BufferDescriptor {
@@ -704,15 +911,138 @@ impl CommitScratchPool {
                             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                             mapped_at_creation: false,
                         }));
-                        guard.uniforms.push((filler, 64));
+                        let fid = guard.alloc_id();
+                        guard.uniforms.push((filler, 64, fid));
                     }
-                    guard.uniforms.push((Arc::clone(&new_buf), alloc_bytes));
+                    guard
+                        .uniforms
+                        .push((Arc::clone(&new_buf), alloc_bytes, new_id));
                 }
-                new_buf
+                (new_buf, new_id)
             }
         };
         gpu.queue.write_buffer(&buf, 0, bytes);
-        buf
+        (buf, id)
+    }
+
+    fn upload_rs_and_merkle_params(
+        pool: &Mutex<Self>,
+        gpu: &GpuDevice,
+        m: usize,
+        n: usize,
+        block: usize,
+        log_block: usize,
+        field: FieldKind,
+        uniform_stride: u64,
+        merkle_stride: u64,
+    ) -> ((Arc<Buffer>, u64), (Arc<Buffer>, u64), (Arc<Buffer>, u64)) {
+        let rs_param_slots = 1 + log_block;
+        let rs_total = rs_param_slots * uniform_stride as usize;
+        let merkle_level_slots = log_block.max(1);
+        let merkle_total = merkle_level_slots * merkle_stride as usize;
+
+        let (rs_buf_entry, hash_buf_entry, merkle_buf_entry) = {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            guard.rs_params_scratch.clear();
+            guard.rs_params_scratch.resize(rs_total, 0);
+
+            let pi_params = RsParams {
+                num_rows: m as u32,
+                num_cols: n as u32,
+                stride: 0,
+                twiddle_base: 0,
+            };
+            guard.rs_params_scratch[0..core::mem::size_of::<RsParams>()]
+                .copy_from_slice(bytemuck::bytes_of(&pi_params));
+
+            for level in 0..log_block {
+                let stride = block >> (level + 1);
+                let twiddle_base = (1u32 << level) - 1;
+                let p = RsParams {
+                    num_rows: block as u32,
+                    num_cols: n as u32,
+                    stride: stride as u32,
+                    twiddle_base,
+                };
+                let off = (1 + level) * uniform_stride as usize;
+                guard.rs_params_scratch[off..off + core::mem::size_of::<RsParams>()]
+                    .copy_from_slice(bytemuck::bytes_of(&p));
+            }
+
+            guard.merkle_params_scratch.clear();
+            guard.merkle_params_scratch.resize(merkle_total, 0);
+            for level in 0..log_block {
+                let src_node_offset = merkle_layer_offset(block, level) as u32;
+                let dst_node_offset = merkle_layer_offset(block, level + 1) as u32;
+                let num_dst_nodes = (block >> (level + 1)) as u32;
+                let p = MerkleLevelParams {
+                    src_node_offset,
+                    dst_node_offset,
+                    num_dst_nodes,
+                    _pad: 0,
+                };
+                let off = level * merkle_stride as usize;
+                guard.merkle_params_scratch[off..off + core::mem::size_of::<MerkleLevelParams>()]
+                    .copy_from_slice(bytemuck::bytes_of(&p));
+            }
+
+            let hash_params = HashRowParams {
+                num_rows: block as u32,
+                num_cols: n as u32,
+                row_words: (n as u32) * field.words_per_elem(),
+                _pad: 0,
+            };
+
+            let ensure_u = |g: &mut CommitScratchPool, slot: usize, min_bytes: u64| -> (Arc<Buffer>, u64) {
+                let min_bytes = min_bytes.max(16);
+                if slot < g.uniforms.len() && g.uniforms[slot].1 >= min_bytes {
+                    (Arc::clone(&g.uniforms[slot].0), g.uniforms[slot].2)
+                } else {
+                    let alloc_bytes = min_bytes.next_power_of_two().max(64);
+                    let new_buf = Arc::new(gpu.device.create_buffer(&BufferDescriptor {
+                        label: Some("ligerito_commit_scratch_uniform"),
+                        size: alloc_bytes,
+                        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                    let new_id = g.alloc_id();
+                    if slot < g.uniforms.len() {
+                        g.uniforms[slot] = (Arc::clone(&new_buf), alloc_bytes, new_id);
+                        g.bind_groups.clear();
+                    } else {
+                        while g.uniforms.len() < slot {
+                            let filler = Arc::new(gpu.device.create_buffer(&BufferDescriptor {
+                                label: Some("ligerito_commit_scratch_uniform"),
+                                size: 64,
+                                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            }));
+                            let fid = g.alloc_id();
+                            g.uniforms.push((filler, 64, fid));
+                        }
+                        g.uniforms.push((Arc::clone(&new_buf), alloc_bytes, new_id));
+                    }
+                    (new_buf, new_id)
+                }
+            };
+
+            let rs_len = guard.rs_params_scratch.len() as u64;
+            let rs_entry = ensure_u(&mut guard, 0, rs_len);
+            let hash_entry = ensure_u(&mut guard, 1, core::mem::size_of::<HashRowParams>() as u64);
+            let merkle_len = guard.merkle_params_scratch.len() as u64;
+            let merkle_entry = ensure_u(&mut guard, 2, merkle_len);
+
+            gpu.queue
+                .write_buffer(&rs_entry.0, 0, &guard.rs_params_scratch);
+            gpu.queue
+                .write_buffer(&hash_entry.0, 0, bytemuck::bytes_of(&hash_params));
+            gpu.queue
+                .write_buffer(&merkle_entry.0, 0, &guard.merkle_params_scratch);
+
+            (rs_entry, hash_entry, merkle_entry)
+        };
+
+        (rs_buf_entry, hash_buf_entry, merkle_buf_entry)
     }
 }
 
@@ -738,12 +1068,26 @@ pub struct GpuCommitment<F: BinaryFieldElement + Pod + 'static> {
     pipelines: Arc<CommitPipelines>,
     scratch: Arc<Mutex<CommitScratchPool>>,
     matrix_buf: Arc<Buffer>,
+    matrix_cap: u64,
+    matrix_id: u64,
     merkle_buf: Arc<Buffer>,
+    merkle_cap: u64,
+    merkle_id: u64,
     root: MerkleRoot,
     num_rows: usize,
     num_cols: usize,
     elem_bytes: usize,
     _marker: PhantomData<F>,
+}
+
+impl<F: BinaryFieldElement + Pod + 'static> Drop for GpuCommitment<F> {
+    fn drop(&mut self) {
+        CommitScratchPool::recycle_resident(
+            &self.scratch,
+            (Arc::clone(&self.matrix_buf), self.matrix_cap, self.matrix_id),
+            (Arc::clone(&self.merkle_buf), self.merkle_cap, self.merkle_id),
+        );
+    }
 }
 
 impl WebGpuCommitBackend {
@@ -842,32 +1186,32 @@ impl WebGpuCommitBackend {
         let log_block = block.trailing_zeros() as usize;
         let msg_bytes = (m as u64) * (n as u64) * (elem_bytes as u64);
 
-        // Allocate resident encoded matrix (WebGPU guarantees zero-initialization,
-        // so parity rows `m..block` start at zero without uploading zeros).
-        let matrix_buf = Arc::new(self.gpu.device.create_buffer(&BufferDescriptor {
-            label: Some("ligerito_encoded_matrix"),
-            size: plan.matrix_bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        }));
+        // Acquire (or recycle) resident encoded matrix and complete Merkle tree buffers.
+        let (matrix_buf, matrix_cap, matrix_id, matrix_recycled) =
+            CommitScratchPool::acquire_matrix_buf(
+                &self.scratch,
+                &self.gpu.device,
+                plan.matrix_bytes,
+            );
         if let Some(bytes) = host_bytes {
             self.gpu.queue.write_buffer(&matrix_buf, 0, bytes);
         }
 
-        // Allocate resident complete Merkle tree buffer (`2 * block - 1` nodes × 32 bytes).
-        let merkle_buf = Arc::new(self.gpu.device.create_buffer(&BufferDescriptor {
-            label: Some("ligerito_merkle_tree"),
-            size: plan.merkle_bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        }));
+        let (merkle_buf, merkle_cap, merkle_id) = CommitScratchPool::acquire_merkle_buf(
+            &self.scratch,
+            &self.gpu.device,
+            plan.merkle_bytes,
+        );
 
-        // Upload `rs.pis[0..m]` (small: `m` elements) into pooled scratch buffer.
-        let pis_buf =
-            CommitScratchPool::acquire_pis(&self.scratch, &self.gpu, bytemuck::cast_slice(&rs.pis[..m]));
+        // Upload `rs.pis[0..m]` and `rs.twiddles` into pooled scratch buffers (skipping
+        // redundant GPU writes when unchanged across consecutive commitments).
+        let (pis_buf, pis_id) = CommitScratchPool::acquire_pis(
+            &self.scratch,
+            &self.gpu,
+            bytemuck::cast_slice(&rs.pis[..m]),
+        );
 
-        // Upload `rs.twiddles[0..block - 1]` when `log_block > 0` into pooled scratch buffer.
-        let twiddles_buf = if log_block > 0 {
+        let twiddles_entry = if log_block > 0 {
             Some(CommitScratchPool::acquire_twiddles(
                 &self.scratch,
                 &self.gpu,
@@ -877,161 +1221,136 @@ impl WebGpuCommitBackend {
             None
         };
 
-        // Pack all dynamic uniform structs for `pi_scale` + `log_block` FFT levels.
+        // Pack and upload dynamic uniform structs using pooled CPU scratch vectors.
         let uniform_stride = self
             .gpu
             .limits
             .align_uniform_stride(core::mem::size_of::<RsParams>() as u64);
-        let rs_param_slots = 1 + log_block;
-        let mut rs_params_bytes = vec![0u8; rs_param_slots * uniform_stride as usize];
-
-        let pi_params = RsParams {
-            num_rows: m as u32,
-            num_cols: n as u32,
-            stride: 0,
-            twiddle_base: 0,
-        };
-        rs_params_bytes[0..core::mem::size_of::<RsParams>()]
-            .copy_from_slice(bytemuck::bytes_of(&pi_params));
-
-        for level in 0..log_block {
-            let stride = block >> (level + 1);
-            let twiddle_base = (1u32 << level) - 1;
-            let p = RsParams {
-                num_rows: block as u32,
-                num_cols: n as u32,
-                stride: stride as u32,
-                twiddle_base,
-            };
-            let off = (1 + level) * uniform_stride as usize;
-            rs_params_bytes[off..off + core::mem::size_of::<RsParams>()]
-                .copy_from_slice(bytemuck::bytes_of(&p));
-        }
-
-        // Distinct uniform slots (0, 1, 2) ensure passes in the same CommandEncoder
-        // never overwrite each other's uniform buffer before `queue.submit`.
-        let rs_params_buf =
-            CommitScratchPool::acquire_uniform(&self.scratch, &self.gpu, 0, &rs_params_bytes);
-
-        // Pack `HashRowParams` and all `MerkleLevelParams` (at least 1 slot for depth == 0).
-        let hash_params = HashRowParams {
-            num_rows: block as u32,
-            num_cols: n as u32,
-            row_words: (n as u32) * field.words_per_elem(),
-            _pad: 0,
-        };
-        let hash_params_buf = CommitScratchPool::acquire_uniform(
-            &self.scratch,
-            &self.gpu,
-            1,
-            bytemuck::bytes_of(&hash_params),
-        );
-
-        let merkle_level_slots = log_block.max(1);
         let merkle_stride = self
             .gpu
             .limits
             .align_uniform_stride(core::mem::size_of::<MerkleLevelParams>() as u64);
-        let mut merkle_params_bytes = vec![0u8; merkle_level_slots * merkle_stride as usize];
-        for level in 0..log_block {
-            let src_node_offset = merkle_layer_offset(block, level) as u32;
-            let dst_node_offset = merkle_layer_offset(block, level + 1) as u32;
-            let num_dst_nodes = (block >> (level + 1)) as u32;
-            let p = MerkleLevelParams {
-                src_node_offset,
-                dst_node_offset,
-                num_dst_nodes,
-                _pad: 0,
-            };
-            let off = level * merkle_stride as usize;
-            merkle_params_bytes[off..off + core::mem::size_of::<MerkleLevelParams>()]
-                .copy_from_slice(bytemuck::bytes_of(&p));
-        }
-
-        let merkle_params_buf =
-            CommitScratchPool::acquire_uniform(&self.scratch, &self.gpu, 2, &merkle_params_bytes);
+        let ((rs_params_buf, rs_params_id), (hash_params_buf, hash_params_id), (merkle_params_buf, merkle_params_id)) =
+            CommitScratchPool::upload_rs_and_merkle_params(
+                &self.scratch,
+                &self.gpu,
+                m,
+                n,
+                block,
+                log_block,
+                field,
+                uniform_stride,
+                merkle_stride,
+            );
 
         let rs_param_size = NonZeroU64::new(core::mem::size_of::<RsParams>() as u64);
-        let pi_bind_group = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ligerito_pi_scale_bg"),
-            layout: &self.pipelines.rs_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: matrix_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: pis_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &*rs_params_buf,
-                        offset: 0,
-                        size: rs_param_size,
-                    }),
-                },
-            ],
-        });
+        let pi_bind_group = CommitScratchPool::get_or_create_bg(
+            &self.scratch,
+            CommitBgKey {
+                kind: 0,
+                ids: [matrix_id, pis_id, rs_params_id, 0],
+            },
+            || {
+                self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ligerito_pi_scale_bg"),
+                    layout: &self.pipelines.rs_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: matrix_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: pis_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &*rs_params_buf,
+                                offset: 0,
+                                size: rs_param_size,
+                            }),
+                        },
+                    ],
+                })
+            },
+        );
 
-        let fft_bind_group = twiddles_buf.as_ref().map(|tw| {
-            self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ligerito_fft_bg"),
-                layout: &self.pipelines.rs_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: matrix_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: tw.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &*rs_params_buf,
-                            offset: 0,
-                            size: rs_param_size,
-                        }),
-                    },
-                ],
-            })
+        let fft_bind_group = twiddles_entry.as_ref().map(|(tw, tw_id)| {
+            CommitScratchPool::get_or_create_bg(
+                &self.scratch,
+                CommitBgKey {
+                    kind: 1,
+                    ids: [matrix_id, *tw_id, rs_params_id, 0],
+                },
+                || {
+                    self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ligerito_fft_bg"),
+                        layout: &self.pipelines.rs_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: matrix_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: tw.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &*rs_params_buf,
+                                    offset: 0,
+                                    size: rs_param_size,
+                                }),
+                            },
+                        ],
+                    })
+                },
+            )
         });
 
         let hash_param_size = NonZeroU64::new(core::mem::size_of::<HashRowParams>() as u64);
         let merkle_param_size = NonZeroU64::new(core::mem::size_of::<MerkleLevelParams>() as u64);
-        let merkle_bind_group = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ligerito_merkle_bg"),
-            layout: &self.pipelines.merkle_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: matrix_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: merkle_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &*hash_params_buf,
-                        offset: 0,
-                        size: hash_param_size,
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &*merkle_params_buf,
-                        offset: 0,
-                        size: merkle_param_size,
-                    }),
-                },
-            ],
-        });
+        let merkle_bind_group = CommitScratchPool::get_or_create_bg(
+            &self.scratch,
+            CommitBgKey {
+                kind: 2,
+                ids: [matrix_id, merkle_id, hash_params_id, merkle_params_id],
+            },
+            || {
+                self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ligerito_merkle_bg"),
+                    layout: &self.pipelines.merkle_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: matrix_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: merkle_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &*hash_params_buf,
+                                offset: 0,
+                                size: hash_param_size,
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &*merkle_params_buf,
+                                offset: 0,
+                                size: merkle_param_size,
+                            }),
+                        },
+                    ],
+                })
+            },
+        );
 
         // 32-byte pooled staging buffer for the Merkle root ONLY.
         let root_staging =
@@ -1057,6 +1376,11 @@ impl WebGpuCommitBackend {
             encoder.copy_buffer_to_buffer(src, 0, &matrix_buf, 0, msg_bytes);
         }
 
+        // Recycled matrix buffers must zero parity rows `m..block` on GPU before FFT.
+        if matrix_recycled && plan.matrix_bytes > msg_bytes {
+            encoder.clear_buffer(&matrix_buf, msg_bytes, None);
+        }
+
         // Pass 1: pi_scale over message rows `0..m`.
         let (pi_wx, pi_wy) = self.gpu.limits.dispatch_2d((m as u64) * (n as u64))?;
         {
@@ -1065,7 +1389,7 @@ impl WebGpuCommitBackend {
                 timestamp_writes: None,
             });
             pass.set_pipeline(pi_pipeline);
-            pass.set_bind_group(0, &pi_bind_group, &[0]);
+            pass.set_bind_group(0, &*pi_bind_group, &[0]);
             pass.dispatch_workgroups(pi_wx, pi_wy, 1);
         }
 
@@ -1082,7 +1406,7 @@ impl WebGpuCommitBackend {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(fft_pipeline);
-                pass.set_bind_group(0, fft_bg, &[dyn_offset]);
+                pass.set_bind_group(0, &**fft_bg, &[dyn_offset]);
                 pass.dispatch_workgroups(fft_wx, fft_wy, 1);
             }
         }
@@ -1095,7 +1419,7 @@ impl WebGpuCommitBackend {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipelines.hash_rows_to_leaves);
-            pass.set_bind_group(0, &merkle_bind_group, &[0]);
+            pass.set_bind_group(0, &*merkle_bind_group, &[0]);
             pass.dispatch_workgroups(leaf_wx, leaf_wy, 1);
         }
 
@@ -1109,7 +1433,7 @@ impl WebGpuCommitBackend {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipelines.merkle_reduce_level);
-            pass.set_bind_group(0, &merkle_bind_group, &[dyn_offset]);
+            pass.set_bind_group(0, &*merkle_bind_group, &[dyn_offset]);
             pass.dispatch_workgroups(wx, wy, 1);
         }
 
@@ -1125,17 +1449,28 @@ impl WebGpuCommitBackend {
 
         self.gpu.queue.submit(Some(encoder.finish()));
 
-        let root_bytes =
-            read_staging_buffer(&self.gpu.device, &root_staging, HASH_BYTES as u64).await?;
-        let mut root_arr: Hash = [0u8; HASH_BYTES];
-        root_arr.copy_from_slice(&root_bytes);
+        let root_arr: Hash = map_staging_and_decode(
+            &self.gpu.device,
+            &root_staging,
+            HASH_BYTES as u64,
+            |bytes| {
+                let mut h = [0u8; HASH_BYTES];
+                h.copy_from_slice(bytes);
+                h
+            },
+        )
+        .await?;
 
         Ok(GpuCommitment {
             gpu: Arc::clone(&self.gpu),
             pipelines: Arc::clone(&self.pipelines),
             scratch: Arc::clone(&self.scratch),
             matrix_buf,
+            matrix_cap,
+            matrix_id,
             merkle_buf,
+            merkle_cap,
+            merkle_id,
             root: MerkleRoot {
                 root: Some(root_arr),
             },
@@ -1164,7 +1499,8 @@ impl<F: BinaryFieldElement + Pod + 'static> GpuCommitment<F> {
     }
 
     /// Gather and read back ONLY the requested `queries` rows and their
-    /// deduplicated [`BatchedMerkleProof`] siblings from GPU memory.
+    /// deduplicated [`BatchedMerkleProof`] siblings from GPU memory in a single
+    /// command submission and single `map_async` readback.
     pub async fn open_queries_async(
         &self,
         queries: &[usize],
@@ -1181,8 +1517,20 @@ impl<F: BinaryFieldElement + Pod + 'static> GpuCommitment<F> {
 
         let row_bytes = (self.num_cols as u64) * (self.elem_bytes as u64);
         let total_rows_bytes = (queries.len() as u64) * row_bytes;
-        let rows_staging =
-            CommitScratchPool::acquire_rows_staging(&self.scratch, &self.gpu, total_rows_bytes);
+        let sib_count = sibling_indices.len();
+        let sib_bytes = (sib_count as u64) * (HASH_BYTES as u64);
+        let sib_offset = (total_rows_bytes + 31) & !31;
+        let total_staging_bytes = if sib_count > 0 {
+            sib_offset + sib_bytes
+        } else {
+            total_rows_bytes
+        };
+
+        let combined_staging = CommitScratchPool::acquire_rows_staging(
+            &self.scratch,
+            &self.gpu,
+            total_staging_bytes,
+        );
 
         let mut encoder = self
             .gpu
@@ -1196,107 +1544,118 @@ impl<F: BinaryFieldElement + Pod + 'static> GpuCommitment<F> {
             encoder.copy_buffer_to_buffer(
                 &self.matrix_buf,
                 (row as u64) * row_bytes,
-                &rows_staging,
+                &combined_staging,
                 (out_idx as u64) * row_bytes,
                 row_bytes,
             );
         }
 
-        // Gather only the deduplicated Merkle sibling hashes in one compute pass.
-        let siblings_staging = if !sibling_indices.is_empty() {
-            let count = sibling_indices.len();
-            let out_bytes = (count as u64) * (HASH_BYTES as u64);
-
-            let idx_buf = CommitScratchPool::acquire_gather_idx(
+        // Gather only the deduplicated Merkle sibling hashes in one compute pass
+        // and copy them into the tail of `combined_staging` for a single map_async.
+        if sib_count > 0 {
+            let (idx_buf, idx_id) = CommitScratchPool::acquire_gather_idx(
                 &self.scratch,
                 &self.gpu,
                 bytemuck::cast_slice(&sibling_indices),
             );
-            let out_gpu =
-                CommitScratchPool::acquire_gather_out(&self.scratch, &self.gpu, out_bytes);
+            let (out_gpu, out_id) =
+                CommitScratchPool::acquire_gather_out(&self.scratch, &self.gpu, sib_bytes);
             let params = GatherParams {
-                count: count as u32,
+                count: sib_count as u32,
                 _pad0: 0,
                 _pad1: 0,
                 _pad2: 0,
             };
-            let params_buf = CommitScratchPool::acquire_uniform(
+            let (params_buf, params_id) = CommitScratchPool::acquire_uniform(
                 &self.scratch,
                 &self.gpu,
                 3,
                 bytemuck::bytes_of(&params),
             );
-            let staging =
-                CommitScratchPool::acquire_gather_staging(&self.scratch, &self.gpu, out_bytes);
 
             let gather_param_size = NonZeroU64::new(core::mem::size_of::<GatherParams>() as u64);
-            let bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ligerito_gather_bg"),
-                layout: &self.pipelines.gather_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.merkle_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: idx_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: out_gpu.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &*params_buf,
-                            offset: 0,
-                            size: gather_param_size,
-                        }),
-                    },
-                ],
-            });
+            let bg = CommitScratchPool::get_or_create_bg(
+                &self.scratch,
+                CommitBgKey {
+                    kind: 3,
+                    ids: [self.merkle_id, idx_id, out_id, params_id],
+                },
+                || {
+                    self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ligerito_gather_bg"),
+                        layout: &self.pipelines.gather_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.merkle_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: idx_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: out_gpu.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &*params_buf,
+                                    offset: 0,
+                                    size: gather_param_size,
+                                }),
+                            },
+                        ],
+                    })
+                },
+            );
 
-            let (wx, wy) = self.gpu.limits.dispatch_2d(count as u64)?;
+            let (wx, wy) = self.gpu.limits.dispatch_2d(sib_count as u64)?;
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gather_merkle_nodes"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.pipelines.gather_merkle_nodes);
-                pass.set_bind_group(0, &bg, &[]);
+                pass.set_bind_group(0, &*bg, &[]);
                 pass.dispatch_workgroups(wx, wy, 1);
             }
 
-            encoder.copy_buffer_to_buffer(&out_gpu, 0, &staging, 0, out_bytes);
-            Some((staging, out_bytes))
-        } else {
-            None
-        };
+            encoder.copy_buffer_to_buffer(&out_gpu, 0, &combined_staging, sib_offset, sib_bytes);
+        }
 
         self.gpu.queue.submit(Some(encoder.finish()));
 
-        let rows_bytes =
-            read_staging_buffer(&self.gpu.device, &rows_staging, total_rows_bytes).await?;
-        let flat_elems: Vec<F> = bytemuck::pod_collect_to_vec(&rows_bytes);
-        let opened_rows: Vec<Vec<F>> = flat_elems
-            .chunks_exact(self.num_cols)
-            .map(|chunk| chunk.to_vec())
-            .collect();
+        let row_bytes_usize = row_bytes as usize;
+        let num_queries = queries.len();
+        let (opened_rows, siblings) = map_staging_and_decode(
+            &self.gpu.device,
+            &combined_staging,
+            total_staging_bytes,
+            |data| {
+                let mut rows = Vec::with_capacity(num_queries);
+                let rows_slice = &data[..total_rows_bytes as usize];
+                for chunk in rows_slice.chunks_exact(row_bytes_usize) {
+                    rows.push(bytemuck::pod_collect_to_vec::<u8, F>(chunk));
+                }
 
-        let siblings = if let Some((staging, out_bytes)) = siblings_staging {
-            let sib_bytes = read_staging_buffer(&self.gpu.device, &staging, out_bytes).await?;
-            sib_bytes
-                .chunks_exact(HASH_BYTES)
-                .map(|c| {
-                    let mut h = [0u8; HASH_BYTES];
-                    h.copy_from_slice(c);
-                    h
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                let sibs = if sib_count > 0 {
+                    let sib_slice = &data[sib_offset as usize..(sib_offset + sib_bytes) as usize];
+                    let mut out = Vec::with_capacity(sib_count);
+                    for c in sib_slice.chunks_exact(HASH_BYTES) {
+                        let mut h = [0u8; HASH_BYTES];
+                        h.copy_from_slice(c);
+                        out.push(h);
+                    }
+                    out
+                } else {
+                    Vec::new()
+                };
+
+                (rows, sibs)
+            },
+        )
+        .await?;
 
         Ok((opened_rows, BatchedMerkleProof { siblings }))
     }
@@ -1310,7 +1669,6 @@ impl<F: BinaryFieldElement + Pod + 'static> GpuCommitment<F> {
         pollster::block_on(self.open_queries_async(queries))
     }
 }
-
 
 #[cfg(test)]
 mod tests {

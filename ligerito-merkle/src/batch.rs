@@ -2,11 +2,15 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use crate::{hash_leaf, hash_siblings, CompleteMerkleTree, Hash, MerkleRoot};
+use crate::{hash_leaf, hash_pair_contiguous, hash_siblings, CompleteMerkleTree, Hash, MerkleRoot};
 use bytemuck::Pod;
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+
+/// Inline stack capacity for query/layer scratch buffers in batch opening & verification.
+/// Standard Ligerito proofs open `<= 256` leaves, so common calls incur zero heap allocations.
+const STACK_SCRATCH_CAP: usize = 256;
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -24,30 +28,98 @@ impl BatchedMerkleProof {
     }
 }
 
+/// Tight upper-bound estimate of deduplicated sibling hashes for `num_queries` over `layers`.
+#[inline]
+fn estimated_sibling_capacity(num_queries: usize, layers: usize) -> usize {
+    if num_queries == 0 || layers == 0 {
+        return 0;
+    }
+    let q_bits = (usize::BITS - num_queries.leading_zeros() - 1) as usize;
+    if layers <= q_bits {
+        num_queries.saturating_mul(layers)
+    } else {
+        num_queries
+            .saturating_mul(layers - q_bits)
+            .saturating_add(1usize << q_bits)
+    }
+}
+
+/// Hash `leaves` directly into `dst[..leaves.len()]`.
+#[inline]
+fn hash_leaves_into<T: Pod + Send + Sync>(leaves: &[T], dst: &mut [Hash]) {
+    let n = leaves.len();
+    debug_assert!(dst.len() >= n);
+    #[cfg(feature = "parallel")]
+    {
+        if n >= 64 {
+            dst[..n]
+                .par_iter_mut()
+                .zip(leaves.par_iter())
+                .for_each(|(out, leaf)| {
+                    *out = hash_leaf(leaf);
+                });
+            return;
+        }
+    }
+    for (out, leaf) in dst[..n].iter_mut().zip(leaves.iter()) {
+        *out = hash_leaf(leaf);
+    }
+}
+
+/// Collect deduplicated siblings across `layers[0..num_layers]` using caller-provided scratch.
+#[inline]
+fn collect_siblings_layers(
+    layers: &[Vec<Hash>],
+    num_layers: usize,
+    queries_buf: &mut [usize],
+    mut queries_cnt: usize,
+    siblings: &mut Vec<Hash>,
+) {
+    for layer in &layers[..num_layers] {
+        queries_cnt = ith_layer(layer, queries_cnt, queries_buf, siblings);
+    }
+}
+
 /// Create a batched proof for multiple queries (0-based indices)
 pub fn prove_batch(tree: &CompleteMerkleTree, queries: &[usize]) -> BatchedMerkleProof {
-    let mut siblings = Vec::new();
     let depth = tree.get_depth();
-
     if depth == 0 || queries.is_empty() {
-        return BatchedMerkleProof { siblings };
+        return BatchedMerkleProof {
+            siblings: Vec::new(),
+        };
     }
 
-    // Work with 0-based indices directly
-    let mut queries_buff = queries.to_vec();
-    let mut queries_cnt = queries_buff.len();
-
-    // Process each layer
-    for layer_idx in 0..depth {
-        queries_cnt = ith_layer(
-            &tree.layers[layer_idx],
-            queries_cnt,
-            &mut queries_buff,
-            &mut siblings,
-        );
+    let mut siblings = Vec::with_capacity(estimated_sibling_capacity(queries.len(), depth));
+    let n = queries.len();
+    if n <= STACK_SCRATCH_CAP {
+        let mut stack_buf = [0usize; STACK_SCRATCH_CAP];
+        stack_buf[..n].copy_from_slice(queries);
+        collect_siblings_layers(&tree.layers, depth, &mut stack_buf[..n], n, &mut siblings);
+    } else {
+        let mut queries_buff = queries.to_vec();
+        collect_siblings_layers(&tree.layers, depth, &mut queries_buff, n, &mut siblings);
     }
 
     BatchedMerkleProof { siblings }
+}
+
+/// Fold `layer[..curr_cnt]` and `queries[..curr_cnt]` upward through `num_layers` using `siblings`.
+#[inline]
+fn fold_verify_layers(
+    layer: &mut [Hash],
+    queries: &mut [usize],
+    mut curr_cnt: usize,
+    num_layers: usize,
+    siblings: &[Hash],
+) -> Option<(usize, usize)> {
+    let mut proof_cnt = 0;
+    for _ in 0..num_layers {
+        let (next_cnt, next_proof_cnt) =
+            verify_ith_layer(layer, queries, curr_cnt, siblings, proof_cnt)?;
+        curr_cnt = next_cnt;
+        proof_cnt = next_proof_cnt;
+    }
+    Some((curr_cnt, proof_cnt))
 }
 
 /// Verify a batched proof (0-based strictly sorted, distinct, in-bounds indices).
@@ -74,10 +146,10 @@ pub fn verify_batch<T: Pod + Send + Sync>(
     };
 
     // Enforce strictly ascending, in-bounds query indices (`0 <= q_0 < q_1 < ... < 2^depth`).
-    if leaf_indices.iter().any(|&idx| idx >= num_leaves) {
-        return false;
-    }
-    if leaf_indices.windows(2).any(|w| w[0] >= w[1]) {
+    // Once strictly ascending is verified, checking only the last index suffices for bounds.
+    if leaf_indices.windows(2).any(|w| w[0] >= w[1])
+        || *leaf_indices.last().unwrap() >= num_leaves
+    {
         return false;
     }
 
@@ -89,51 +161,46 @@ pub fn verify_batch<T: Pod + Send + Sync>(
         return hash_leaf(&leaves[0]) == expected_root;
     }
 
-    // Hash leaves (parallel when feature is enabled)
-    let mut layer: Vec<Hash> = {
-        #[cfg(feature = "parallel")]
-        {
-            leaves.par_iter().map(hash_leaf).collect()
-        }
-        #[cfg(not(feature = "parallel"))]
-        {
-            leaves.iter().map(hash_leaf).collect()
-        }
-    };
+    let n = leaves.len();
+    if n <= STACK_SCRATCH_CAP {
+        let mut layer = [[0u8; 32]; STACK_SCRATCH_CAP];
+        let mut queries = [0usize; STACK_SCRATCH_CAP];
+        hash_leaves_into(leaves, &mut layer[..n]);
+        queries[..n].copy_from_slice(leaf_indices);
 
-    // Work with 0-based indices directly
-    let mut queries = leaf_indices.to_vec();
-
-    let mut curr_cnt = queries.len();
-    let mut proof_cnt = 0;
-
-    // Process each layer
-    for _ in 0..depth {
-        let Some((next_cnt, next_proof_cnt)) = verify_ith_layer(
-            &mut layer,
-            &mut queries,
-            curr_cnt,
-            &proof.siblings,
-            proof_cnt,
-        ) else {
+        let Some((curr_cnt, proof_cnt)) =
+            fold_verify_layers(&mut layer[..n], &mut queries[..n], n, depth, &proof.siblings)
+        else {
             return false;
         };
 
-        curr_cnt = next_cnt;
-        proof_cnt = next_proof_cnt;
-    }
+        curr_cnt == 1
+            && queries[0] == 0
+            && proof_cnt == proof.siblings.len()
+            && layer[0] == expected_root
+    } else {
+        let mut layer = vec![[0u8; 32]; n];
+        hash_leaves_into(leaves, &mut layer);
+        let mut queries = leaf_indices.to_vec();
 
-    // Check that we consumed all siblings, arrived at root index 0, and matched the root hash.
-    curr_cnt == 1
-        && queries[0] == 0
-        && proof_cnt == proof.siblings.len()
-        && layer[0] == expected_root
+        let Some((curr_cnt, proof_cnt)) =
+            fold_verify_layers(&mut layer, &mut queries, n, depth, &proof.siblings)
+        else {
+            return false;
+        };
+
+        curr_cnt == 1
+            && queries[0] == 0
+            && proof_cnt == proof.siblings.len()
+            && layer[0] == expected_root
+    }
 }
 
+#[inline]
 fn ith_layer(
     current_layer: &[Hash],
     queries_len: usize,
-    queries: &mut Vec<usize>,
+    queries: &mut [usize],
     proof: &mut Vec<Hash>,
 ) -> usize {
     let mut next_queries_len = 0;
@@ -146,28 +213,21 @@ fn ith_layer(
         queries[next_queries_len] = query >> 1;
         next_queries_len += 1;
 
-        if i == queries_len - 1 {
-            proof.push(current_layer[sibling]);
-            break;
-        }
-
-        if !query.is_multiple_of(2) {
-            proof.push(current_layer[sibling]);
-            i += 1;
-        } else if queries[i + 1] != sibling {
-            proof.push(current_layer[sibling]);
-            i += 1;
-        } else {
+        if (query & 1) == 0 && i + 1 < queries_len && queries[i + 1] == sibling {
             i += 2;
+        } else {
+            proof.push(current_layer[sibling]);
+            i += 1;
         }
     }
 
     next_queries_len
 }
 
+#[inline]
 fn verify_ith_layer(
-    layer: &mut Vec<Hash>,
-    queries: &mut Vec<usize>,
+    layer: &mut [Hash],
+    queries: &mut [usize],
     curr_cnt: usize,
     proof: &[Hash],
     mut proof_cnt: usize,
@@ -180,33 +240,21 @@ fn verify_ith_layer(
         let sibling = query ^ 1;
 
         queries[next_cnt] = query >> 1;
-        next_cnt += 1;
 
-        if i == curr_cnt - 1 {
+        if (query & 1) == 0 && i + 1 < curr_cnt && queries[i + 1] == sibling {
+            layer[next_cnt] = hash_siblings(&layer[i], &layer[i + 1]);
+            i += 2;
+        } else {
             let pp = *proof.get(proof_cnt)?;
             proof_cnt += 1;
-            layer[next_cnt - 1] = if !query.is_multiple_of(2) {
+            layer[next_cnt] = if (query & 1) != 0 {
                 hash_siblings(&pp, &layer[i])
             } else {
                 hash_siblings(&layer[i], &pp)
             };
-            break;
-        }
-
-        if !query.is_multiple_of(2) {
-            let pp = *proof.get(proof_cnt)?;
-            proof_cnt += 1;
-            layer[next_cnt - 1] = hash_siblings(&pp, &layer[i]);
             i += 1;
-        } else if queries[i + 1] != sibling {
-            let pp = *proof.get(proof_cnt)?;
-            proof_cnt += 1;
-            layer[next_cnt - 1] = hash_siblings(&layer[i], &pp);
-            i += 1;
-        } else {
-            layer[next_cnt - 1] = hash_siblings(&layer[i], &layer[i + 1]);
-            i += 2;
         }
+        next_cnt += 1;
     }
 
     Some((next_cnt, proof_cnt))
@@ -265,30 +313,75 @@ pub fn prove_batch_with_cap(
     assert!(cap_depth <= depth, "cap_depth {cap_depth} exceeds tree depth {depth}");
 
     let cap_nodes = tree.layers[cap_depth].clone();
-    let mut siblings = Vec::new();
     if cap_depth == 0 || queries.is_empty() {
         return CappedBatchedMerkleProof {
             cap_depth,
             cap_nodes,
-            siblings,
+            siblings: Vec::new(),
         };
     }
 
-    let mut queries_buff = queries.to_vec();
-    let mut queries_cnt = queries_buff.len();
-    for layer_idx in 0..cap_depth {
-        queries_cnt = ith_layer(
-            &tree.layers[layer_idx],
-            queries_cnt,
-            &mut queries_buff,
-            &mut siblings,
-        );
+    let mut siblings = Vec::with_capacity(estimated_sibling_capacity(queries.len(), cap_depth));
+    let n = queries.len();
+    if n <= STACK_SCRATCH_CAP {
+        let mut stack_buf = [0usize; STACK_SCRATCH_CAP];
+        stack_buf[..n].copy_from_slice(queries);
+        collect_siblings_layers(&tree.layers, cap_depth, &mut stack_buf[..n], n, &mut siblings);
+    } else {
+        let mut queries_buff = queries.to_vec();
+        collect_siblings_layers(&tree.layers, cap_depth, &mut queries_buff, n, &mut siblings);
     }
 
     CappedBatchedMerkleProof {
         cap_depth,
         cap_nodes,
         siblings,
+    }
+}
+
+/// Fold a power-of-two `cap_nodes` layer upward in-place to its single root hash.
+#[inline]
+fn fold_cap_to_root(cap_nodes: &[Hash]) -> Hash {
+    debug_assert!(!cap_nodes.is_empty() && cap_nodes.len().is_power_of_two());
+    if cap_nodes.len() == 1 {
+        return cap_nodes[0];
+    }
+
+    #[cfg(feature = "op-count")]
+    crate::op_count::NODE.fetch_add(
+        (cap_nodes.len() - 1) as u64,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+
+    let half = cap_nodes.len() >> 1;
+    if half <= STACK_SCRATCH_CAP {
+        let mut buf = [[0u8; 32]; STACK_SCRATCH_CAP];
+        for (dst, pair) in buf[..half].iter_mut().zip(cap_nodes.chunks_exact(2)) {
+            *dst = hash_pair_contiguous(pair);
+        }
+        let mut len = half;
+        while len > 1 {
+            let next_len = len >> 1;
+            for j in 0..next_len {
+                buf[j] = hash_pair_contiguous(&buf[2 * j..2 * j + 2]);
+            }
+            len = next_len;
+        }
+        buf[0]
+    } else {
+        let mut buf = Vec::with_capacity(half);
+        for pair in cap_nodes.chunks_exact(2) {
+            buf.push(hash_pair_contiguous(pair));
+        }
+        let mut len = half;
+        while len > 1 {
+            let next_len = len >> 1;
+            for j in 0..next_len {
+                buf[j] = hash_pair_contiguous(&buf[2 * j..2 * j + 2]);
+            }
+            len = next_len;
+        }
+        buf[0]
     }
 }
 
@@ -323,69 +416,72 @@ pub fn verify_batch_with_cap<T: Pod + Send + Sync>(
     if proof.cap_nodes.len() != expected_cap_len {
         return false;
     }
-    if leaf_indices.iter().any(|&idx| idx >= num_leaves) {
-        return false;
-    }
-    if leaf_indices.windows(2).any(|w| w[0] >= w[1]) {
+    if leaf_indices.windows(2).any(|w| w[0] >= w[1])
+        || *leaf_indices.last().unwrap() >= num_leaves
+    {
         return false;
     }
 
-    // Hash opened leaves.
-    let mut layer: Vec<Hash> = {
-        #[cfg(feature = "parallel")]
-        {
-            leaves.par_iter().map(hash_leaf).collect()
-        }
-        #[cfg(not(feature = "parallel"))]
-        {
-            leaves.iter().map(hash_leaf).collect()
-        }
-    };
+    let n = leaves.len();
+    let cap_matches = if n <= STACK_SCRATCH_CAP {
+        let mut layer = [[0u8; 32]; STACK_SCRATCH_CAP];
+        let mut queries = [0usize; STACK_SCRATCH_CAP];
+        hash_leaves_into(leaves, &mut layer[..n]);
+        queries[..n].copy_from_slice(leaf_indices);
 
-    // Fold opened leaves through `cap_depth` layers using deduplicated siblings.
-    let mut queries = leaf_indices.to_vec();
-    let mut curr_cnt = queries.len();
-    let mut proof_cnt = 0;
-    for _ in 0..proof.cap_depth {
-        let Some((next_cnt, next_proof_cnt)) = verify_ith_layer(
-            &mut layer,
-            &mut queries,
-            curr_cnt,
+        let Some((curr_cnt, proof_cnt)) = fold_verify_layers(
+            &mut layer[..n],
+            &mut queries[..n],
+            n,
+            proof.cap_depth,
             &proof.siblings,
-            proof_cnt,
         ) else {
             return false;
         };
-        curr_cnt = next_cnt;
-        proof_cnt = next_proof_cnt;
-    }
 
-    if proof_cnt != proof.siblings.len() {
+        if proof_cnt != proof.siblings.len() {
+            return false;
+        }
+
+        (0..curr_cnt).all(|i| {
+            proof
+                .cap_nodes
+                .get(queries[i])
+                .is_some_and(|cap_hash| layer[i] == *cap_hash)
+        })
+    } else {
+        let mut layer = vec![[0u8; 32]; n];
+        hash_leaves_into(leaves, &mut layer);
+        let mut queries = leaf_indices.to_vec();
+
+        let Some((curr_cnt, proof_cnt)) = fold_verify_layers(
+            &mut layer,
+            &mut queries,
+            n,
+            proof.cap_depth,
+            &proof.siblings,
+        ) else {
+            return false;
+        };
+
+        if proof_cnt != proof.siblings.len() {
+            return false;
+        }
+
+        (0..curr_cnt).all(|i| {
+            proof
+                .cap_nodes
+                .get(queries[i])
+                .is_some_and(|cap_hash| layer[i] == *cap_hash)
+        })
+    };
+
+    if !cap_matches {
         return false;
     }
 
-    // Every folded node must match its committed cap node.
-    for i in 0..curr_cnt {
-        let idx = queries[i];
-        let Some(cap_hash) = proof.cap_nodes.get(idx) else {
-            return false;
-        };
-        if layer[i] != *cap_hash {
-            return false;
-        }
-    }
-
-    // Fold the full cap layer upward to confirm it commits to `expected_root`.
-    let mut cur = proof.cap_nodes.clone();
-    while cur.len() > 1 {
-        let mut next = Vec::with_capacity(cur.len() / 2);
-        for pair in cur.chunks_exact(2) {
-            next.push(hash_siblings(&pair[0], &pair[1]));
-        }
-        cur = next;
-    }
-
-    cur.len() == 1 && cur[0] == expected_root
+    // Fold the full cap layer upward in-place to confirm it commits to `expected_root`.
+    fold_cap_to_root(&proof.cap_nodes) == expected_root
 }
 
 #[cfg(test)]

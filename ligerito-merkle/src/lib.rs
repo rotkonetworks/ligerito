@@ -21,7 +21,6 @@ pub use batch::{
     BatchedMerkleProof, CappedBatchedMerkleProof,
 };
 
-use blake3::Hasher;
 use bytemuck::Pod;
 
 #[cfg(feature = "parallel")]
@@ -69,22 +68,28 @@ pub mod op_count {
     }
 }
 
+#[inline]
 pub fn hash_leaf<T: Pod>(leaf: &T) -> Hash {
     #[cfg(feature = "op-count")]
     op_count::LEAF.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let bytes = bytemuck::bytes_of(leaf);
-    let mut hasher = Hasher::new();
-    hasher.update(bytes);
-    *hasher.finalize().as_bytes()
+    *blake3::hash(bytemuck::bytes_of(leaf)).as_bytes()
 }
 
+#[inline]
 pub fn hash_siblings(left: &Hash, right: &Hash) -> Hash {
     #[cfg(feature = "op-count")]
     op_count::NODE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let mut hasher = Hasher::new();
-    hasher.update(left);
-    hasher.update(right);
-    *hasher.finalize().as_bytes()
+    let mut buf = [0u8; 64];
+    buf[..32].copy_from_slice(left);
+    buf[32..].copy_from_slice(right);
+    *blake3::hash(&buf).as_bytes()
+}
+
+/// Fast zero-copy BLAKE3 hash of two contiguous sibling hashes (`pair.len() == 2`).
+#[inline]
+pub(crate) fn hash_pair_contiguous(pair: &[Hash]) -> Hash {
+    debug_assert_eq!(pair.len(), 2);
+    *blake3::hash(bytemuck::cast_slice(pair)).as_bytes()
 }
 
 pub fn build_merkle_tree<T: Pod + Send + Sync>(leaves: &[T]) -> CompleteMerkleTree {
@@ -96,46 +101,77 @@ pub fn build_merkle_tree<T: Pod + Send + Sync>(leaves: &[T]) -> CompleteMerkleTr
         panic!("Number of leaves must be a power of 2");
     }
 
-    // parallelize initial leaf hashing for large leaf sets (when parallel feature is enabled)
+    let n = leaves.len();
+    let depth = n.trailing_zeros() as usize;
+
+    #[cfg(feature = "op-count")]
+    {
+        op_count::LEAF.fetch_add(n as u64, core::sync::atomic::Ordering::Relaxed);
+        if n > 1 {
+            op_count::NODE.fetch_add((n - 1) as u64, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    // Preallocate flat leaf hash buffer and hash leaves directly via single-shot blake3::hash.
     let mut current_layer: Vec<Hash> = {
         #[cfg(feature = "parallel")]
         {
-            if leaves.len() >= 64 {
-                leaves.par_iter().map(|leaf| hash_leaf(leaf)).collect()
+            if n >= 64 {
+                let mut out = vec![[0u8; 32]; n];
+                out.par_iter_mut()
+                    .zip(leaves.par_iter())
+                    .for_each(|(dst, leaf)| {
+                        *dst = *blake3::hash(bytemuck::bytes_of(leaf)).as_bytes();
+                    });
+                out
             } else {
-                leaves.iter().map(|leaf| hash_leaf(leaf)).collect()
+                let mut out = Vec::with_capacity(n);
+                for leaf in leaves {
+                    out.push(*blake3::hash(bytemuck::bytes_of(leaf)).as_bytes());
+                }
+                out
             }
         }
         #[cfg(not(feature = "parallel"))]
         {
-            leaves.iter().map(|leaf| hash_leaf(leaf)).collect()
+            let mut out = Vec::with_capacity(n);
+            for leaf in leaves {
+                out.push(*blake3::hash(bytemuck::bytes_of(leaf)).as_bytes());
+            }
+            out
         }
     };
 
-    let mut layers = Vec::with_capacity(leaves.len().trailing_zeros() as usize + 1);
+    let mut layers = Vec::with_capacity(depth + 1);
     while current_layer.len() > 1 {
-        // parallelize sibling hashing for larger layers only to avoid thread overhead (when parallel feature is enabled)
+        let next_len = current_layer.len() >> 1;
+        // Hash contiguous 64-byte sibling pairs directly without intermediate Hasher or copy buffers.
         let next_layer: Vec<Hash> = {
             #[cfg(feature = "parallel")]
             {
                 if current_layer.len() >= 64 {
-                    current_layer
-                        .par_chunks_exact(2)
-                        .map(|chunk| hash_siblings(&chunk[0], &chunk[1]))
-                        .collect()
+                    let mut out = vec![[0u8; 32]; next_len];
+                    out.par_iter_mut()
+                        .zip(current_layer.par_chunks_exact(2))
+                        .for_each(|(dst, chunk)| {
+                            *dst = hash_pair_contiguous(chunk);
+                        });
+                    out
                 } else {
-                    current_layer
-                        .chunks_exact(2)
-                        .map(|chunk| hash_siblings(&chunk[0], &chunk[1]))
-                        .collect()
+                    let mut out = Vec::with_capacity(next_len);
+                    for chunk in current_layer.chunks_exact(2) {
+                        out.push(hash_pair_contiguous(chunk));
+                    }
+                    out
                 }
             }
             #[cfg(not(feature = "parallel"))]
             {
-                current_layer
-                    .chunks_exact(2)
-                    .map(|chunk| hash_siblings(&chunk[0], &chunk[1]))
-                    .collect()
+                let mut out = Vec::with_capacity(next_len);
+                for chunk in current_layer.chunks_exact(2) {
+                    out.push(hash_pair_contiguous(chunk));
+                }
+                out
             }
         };
 
@@ -209,28 +245,21 @@ impl CompleteMerkleTree {
             return vec![];
         }
 
-        let mut trace = Vec::new();
+        let depth = self.layers.len() - 1;
+        let mut trace = Vec::with_capacity(depth);
         let mut current_index = index;
 
         // Iterate from leaf level up to root (but we collect top-to-bottom)
         // So we'll reverse at the end
-        for layer_idx in 0..(self.layers.len() - 1) {
+        for layer_idx in 0..depth {
             let layer = &self.layers[layer_idx];
+            let sibling_index = current_index ^ 1;
 
-            // Find sibling index (if index is even, sibling is index+1, else index-1)
-            let sibling_index = if current_index.is_multiple_of(2) {
-                current_index + 1
-            } else {
-                current_index - 1
-            };
-
-            // Add sibling hash to trace
             if sibling_index < layer.len() {
                 trace.push(layer[sibling_index]);
             }
 
-            // Move to parent index for next layer
-            current_index /= 2;
+            current_index >>= 1;
         }
 
         // Reverse to get top-to-bottom order (as per graypaper spec)
