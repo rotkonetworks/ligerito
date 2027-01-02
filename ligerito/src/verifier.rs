@@ -127,14 +127,27 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
 
     fn fold(&mut self, r: U) {
         let one = U::one();
+        let one_r = one.add(&r);
         for (c, a, off) in &mut self.rows {
             *c = c.mul(&one.add(&r.mul(&a[*off].add(&one))));
             *off += 1;
         }
-        for (i, w) in &mut self.sparse {
-            *w = w.mul(&if *i & 1 == 1 { r } else { one.add(&r) });
-            *i >>= 1;
+        // `sparse` is maintained in non-decreasing index order, so after `i >>= 1`
+        // equal indices are always adjacent and can be coalesced in O(n).
+        let mut out_len = 0usize;
+        for idx in 0..self.sparse.len() {
+            let (i, w) = self.sparse[idx];
+            let next_i = i >> 1;
+            let next_w = w.mul(&if i & 1 == 1 { r } else { one_r });
+            if out_len > 0 && self.sparse[out_len - 1].0 == next_i {
+                let prev = self.sparse[out_len - 1].1;
+                self.sparse[out_len - 1].1 = prev.add(&next_w);
+            } else {
+                self.sparse[out_len] = (next_i, next_w);
+                out_len += 1;
+            }
         }
+        self.sparse.truncate(out_len);
     }
 
     fn scale(&mut self, beta: U) {
@@ -705,14 +718,54 @@ where
 
         let num_rows = poly_len >> k;
         let mut row_acc = vec![U::zero(); num_rows];
+        let mut eq_col_scaled = vec![U::zero(); row_width];
         for (c, &a) in claims.iter().zip(&eval_alphas) {
+            if c.weights.is_empty() || a == U::zero() {
+                continue;
+            }
+            for col in 0..row_width {
+                eq_col_scaled[col] = a.mul(&eq_col_lsb[col]);
+            }
+            #[cfg(feature = "parallel")]
+            if c.weights.len() >= 16_384 {
+                use rayon::prelude::*;
+                let local_acc = c
+                    .weights
+                    .par_chunks(16_384)
+                    .fold(
+                        || vec![U::zero(); num_rows],
+                        |mut acc, chunk| {
+                            for &(idx, w) in chunk {
+                                if w == U::zero() {
+                                    continue;
+                                }
+                                let row_idx = idx >> k;
+                                acc[row_idx] =
+                                    acc[row_idx].add(&w.mul(&eq_col_scaled[idx & col_mask]));
+                            }
+                            acc
+                        },
+                    )
+                    .reduce(
+                        || vec![U::zero(); num_rows],
+                        |mut a_acc, b_acc| {
+                            for (dst, src) in a_acc.iter_mut().zip(b_acc.iter()) {
+                                *dst = dst.add(src);
+                            }
+                            a_acc
+                        },
+                    );
+                for (dst, src) in row_acc.iter_mut().zip(local_acc.iter()) {
+                    *dst = dst.add(src);
+                }
+                continue;
+            }
             for &(idx, w) in &c.weights {
                 if w == U::zero() {
                     continue;
                 }
-                let contrib = a.mul(&w).mul(&eq_col_lsb[idx & col_mask]);
                 let row_idx = idx >> k;
-                row_acc[row_idx] = row_acc[row_idx].add(&contrib);
+                row_acc[row_idx] = row_acc[row_idx].add(&w.mul(&eq_col_scaled[idx & col_mask]));
             }
         }
         for (row_idx, w) in row_acc.into_iter().enumerate() {
