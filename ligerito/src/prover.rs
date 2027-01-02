@@ -5,7 +5,7 @@ use crate::{
         LinearClaim, LinearClaimForm,
     },
     ligero::ligero_commit,
-    sumcheck_polys::{fold_lsb_in_place, product_round_coeffs},
+    sumcheck_polys::{fold_lsb_into_fast, product_round_coeffs_fast},
     transcript::{FiatShamir, Transcript, QUERY_GRIND_DOMAIN},
     utils::{eval_sk_at_vks, partial_eval_lift},
     FinalLigeroProof, FinalizedLigeritoProof, GrindedLigeritoProof, LigeritoProof, ProverConfig,
@@ -46,18 +46,45 @@ mod prof {
     }
 }
 
-fn product_sumcheck_round<U: BinaryFieldElement>(
+#[cfg(test)]
+fn product_sumcheck_round<U: BinaryFieldElement + Send + Sync + bytemuck::Pod + 'static>(
     f: &mut Vec<U>,
     g: &mut Vec<U>,
     fs: &mut impl Transcript,
 ) -> ((U, U, U), U) {
-    let coeffs = product_round_coeffs(f, g);
+    let coeffs = product_round_coeffs_fast(f, g);
     fs.absorb_elem(coeffs.0);
     fs.absorb_elem(coeffs.1);
     fs.absorb_elem(coeffs.2);
     let r = fs.get_challenge::<U>();
-    fold_lsb_in_place(f, r);
-    fold_lsb_in_place(g, r);
+    fold_lsb_in_place_skip_eq(f, r);
+    fold_lsb_in_place_skip_eq(g, r);
+    (coeffs, r)
+}
+
+fn product_sumcheck_round_buffered<
+    U: BinaryFieldElement + Send + Sync + bytemuck::Pod + 'static,
+>(
+    f: &mut Vec<U>,
+    g: &mut Vec<U>,
+    f_scratch: &mut Vec<U>,
+    g_scratch: &mut Vec<U>,
+    fs: &mut impl Transcript,
+) -> ((U, U, U), U) {
+    let coeffs = product_round_coeffs_fast(f, g);
+    fs.absorb_elem(coeffs.0);
+    fs.absorb_elem(coeffs.1);
+    fs.absorb_elem(coeffs.2);
+    let r = fs.get_challenge::<U>();
+    if f.len() >= 8192 {
+        fold_lsb_into_fast(f, f_scratch, r);
+        core::mem::swap(f, f_scratch);
+        fold_lsb_into_fast(g, g_scratch, r);
+        core::mem::swap(g, g_scratch);
+    } else {
+        fold_lsb_in_place_skip_eq(f, r);
+        fold_lsb_in_place_skip_eq(g, r);
+    }
     (coeffs, r)
 }
 
@@ -880,7 +907,7 @@ where
             let (s0, s1, s2) = if active_rows.len() >= 16 {
                 active_rows
                     .par_iter()
-                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                    .map(|(_, v_row, q_row)| product_round_coeffs_fast(v_row, q_row))
                     .reduce(
                         || (U::zero(), U::zero(), U::zero()),
                         |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
@@ -888,7 +915,7 @@ where
             } else {
                 active_rows
                     .iter()
-                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                    .map(|(_, v_row, q_row)| product_round_coeffs_fast(v_row, q_row))
                     .fold((U::zero(), U::zero(), U::zero()), |a, b| {
                         (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
                     })
@@ -896,7 +923,7 @@ where
             #[cfg(not(feature = "parallel"))]
             let (s0, s1, s2) = active_rows
                 .iter()
-                .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
+                .map(|(_, v_row, q_row)| product_round_coeffs_fast(v_row, q_row))
                 .fold((U::zero(), U::zero(), U::zero()), |a, b| {
                     (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
                 });
@@ -909,19 +936,19 @@ where
             #[cfg(feature = "parallel")]
             if active_rows.len() >= 16 {
                 active_rows.par_iter_mut().for_each(|(_, v_row, q_row)| {
-                    fold_lsb_in_place(v_row, r);
-                    fold_lsb_in_place(q_row, r);
+                    fold_lsb_in_place_skip_eq(v_row, r);
+                    fold_lsb_in_place_skip_eq(q_row, r);
                 });
             } else {
                 for (_, v_row, q_row) in &mut active_rows {
-                    fold_lsb_in_place(v_row, r);
-                    fold_lsb_in_place(q_row, r);
+                    fold_lsb_in_place_skip_eq(v_row, r);
+                    fold_lsb_in_place_skip_eq(q_row, r);
                 }
             }
             #[cfg(not(feature = "parallel"))]
             for (_, v_row, q_row) in &mut active_rows {
-                fold_lsb_in_place(v_row, r);
-                fold_lsb_in_place(q_row, r);
+                fold_lsb_in_place_skip_eq(v_row, r);
+                fold_lsb_in_place_skip_eq(q_row, r);
             }
         }
 
@@ -966,19 +993,32 @@ where
 
     let mut basis = match eval_residual {
         None => b_0,
-        Some(q) => {
+        Some(mut q) => {
             let beta = fs.get_challenge::<U>();
-            q.iter().zip(&b_0).map(|(qi, bi)| qi.add(&beta.mul(bi))).collect()
+            for (qi, bi) in q.iter_mut().zip(&b_0) {
+                *qi = qi.add(&beta.mul(bi));
+            }
+            q
         }
     };
 
     let mut sumcheck_transcript = Vec::new();
     let mut wtns_prev = wtns_1;
+    let mut v_scratch = Vec::new();
+    let mut basis_scratch = Vec::new();
+    let mut rs = Vec::new();
 
     for i in 0..config.recursive_steps {
-        let mut rs = Vec::with_capacity(config.ks[i]);
+        rs.clear();
+        rs.reserve(config.ks[i].saturating_sub(rs.capacity()));
         for _ in 0..config.ks[i] {
-            let (coeffs, r) = product_sumcheck_round(&mut v, &mut basis, fs);
+            let (coeffs, r) = product_sumcheck_round_buffered(
+                &mut v,
+                &mut basis,
+                &mut v_scratch,
+                &mut basis_scratch,
+                fs,
+            );
             sumcheck_transcript.push(coeffs);
             rs.push(r);
         }
@@ -1032,7 +1072,9 @@ where
         });
 
         let beta = fs.get_challenge::<U>();
-        basis = basis.iter().zip(&b).map(|(x, y)| x.add(&beta.mul(y))).collect();
+        for (x, y) in basis.iter_mut().zip(&b) {
+            *x = x.add(&beta.mul(y));
+        }
         wtns_prev = wtns_next;
     }
 
@@ -1181,22 +1223,32 @@ where
 
     let mut basis = match eval_residual {
         None => b_0,
-        Some(q) => {
+        Some(mut q) => {
             let beta = fs.get_challenge::<U>();
-            q.iter()
-                .zip(&b_0)
-                .map(|(qi, bi)| qi.add(&beta.mul(bi)))
-                .collect()
+            for (qi, bi) in q.iter_mut().zip(&b_0) {
+                *qi = qi.add(&beta.mul(bi));
+            }
+            q
         }
     };
 
     let mut sumcheck_transcript = Vec::new();
     let mut wtns_prev = wtns_1;
+    let mut v_scratch = Vec::new();
+    let mut basis_scratch = Vec::new();
+    let mut rs = Vec::new();
 
     for i in 0..config.recursive_steps {
-        let mut rs = Vec::with_capacity(config.ks[i]);
+        rs.clear();
+        rs.reserve(config.ks[i].saturating_sub(rs.capacity()));
         for _ in 0..config.ks[i] {
-            let (coeffs, r) = product_sumcheck_round(&mut v, &mut basis, &mut fs);
+            let (coeffs, r) = product_sumcheck_round_buffered(
+                &mut v,
+                &mut basis,
+                &mut v_scratch,
+                &mut basis_scratch,
+                &mut fs,
+            );
             sumcheck_transcript.push(coeffs);
             rs.push(r);
         }
@@ -1250,11 +1302,9 @@ where
         });
 
         let beta = fs.get_challenge::<U>();
-        basis = basis
-            .iter()
-            .zip(&b)
-            .map(|(x, y)| x.add(&beta.mul(y)))
-            .collect();
+        for (x, y) in basis.iter_mut().zip(&b) {
+            *x = x.add(&beta.mul(y));
+        }
         wtns_prev = wtns_next;
     }
 
@@ -1363,23 +1413,33 @@ where
 
     let mut basis = match eval_residual {
         None => b_0,
-        Some(q) => {
+        Some(mut q) => {
             let beta = fs.get_challenge::<U>();
-            q.iter()
-                .zip(&b_0)
-                .map(|(qi, bi)| qi.add(&beta.mul(bi)))
-                .collect()
+            for (qi, bi) in q.iter_mut().zip(&b_0) {
+                *qi = qi.add(&beta.mul(bi));
+            }
+            q
         }
     };
 
     let mut sumcheck_transcript = Vec::new();
     let mut wtns_prev = wtns_1;
+    let mut v_scratch = Vec::new();
+    let mut basis_scratch = Vec::new();
+    let mut rs = Vec::new();
 
     for i in 0..config.recursive_steps {
-        let mut rs = Vec::with_capacity(config.ks[i]);
+        rs.clear();
+        rs.reserve(config.ks[i].saturating_sub(rs.capacity()));
         let p = prof::start("recursive sumcheck rounds");
         for _ in 0..config.ks[i] {
-            let (coeffs, r) = product_sumcheck_round(&mut v, &mut basis, &mut fs);
+            let (coeffs, r) = product_sumcheck_round_buffered(
+                &mut v,
+                &mut basis,
+                &mut v_scratch,
+                &mut basis_scratch,
+                &mut fs,
+            );
             sumcheck_transcript.push(coeffs);
             rs.push(r);
         }
@@ -1442,11 +1502,9 @@ where
         });
 
         let beta = fs.get_challenge::<U>();
-        basis = basis
-            .iter()
-            .zip(&b)
-            .map(|(x, y)| x.add(&beta.mul(y)))
-            .collect();
+        for (x, y) in basis.iter_mut().zip(&b) {
+            *x = x.add(&beta.mul(y));
+        }
         wtns_prev = wtns_next;
     }
 

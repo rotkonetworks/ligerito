@@ -80,9 +80,11 @@ where
         for (j, &r) in challenges.iter().enumerate() {
             let half = 1 << j;
             let one_r = U::one().add(&r);
-            for i in 0..half {
-                eq[half + i] = eq[i].mul(&r);
-                eq[i] = eq[i].mul(&one_r);
+            let (lo, hi) = eq.split_at_mut(half);
+            for (lo_i, hi_i) in lo.iter_mut().zip(hi[..half].iter_mut()) {
+                let v = *lo_i;
+                *hi_i = v.mul(&r);
+                *lo_i = v.mul(&one_r);
             }
         }
         return dot_with_eq_generic(row, &eq[..row.len()]);
@@ -311,7 +313,11 @@ pub fn fold_lsb_in_place<F: BinaryFieldElement>(poly: &mut Vec<F>, r: F) {
     for i in 0..half {
         let p0 = poly[2 * i];
         let p1 = poly[2 * i + 1];
-        poly[i] = p0.add(&r.mul(&p1.add(&p0)));
+        poly[i] = if p0 == p1 {
+            p0
+        } else {
+            p0.add(&r.mul(&p1.add(&p0)))
+        };
     }
     poly.truncate(half);
 }
@@ -402,32 +408,67 @@ where
 {
     let mut basis_poly = vec![U::zero(); 1 << n];
     let mut enforced_sum = U::zero();
-    let alpha_pows = precompute_alpha_powers(alpha, opened_rows.len());
-    let eq = crate::utils::eq_table_lsb(v_challenges);
+    if opened_rows.is_empty() {
+        return (basis_poly, enforced_sum);
+    }
 
-    // reuse allocations across iterations
+    let mut stack_eq = [U::zero(); 256];
+    let heap_eq: Vec<U>;
+    let eq: &[U] = if v_challenges.len() <= 8 {
+        stack_eq[0] = U::one();
+        for (j, &r) in v_challenges.iter().enumerate() {
+            let half = 1 << j;
+            let one_r = U::one().add(&r);
+            let (lo, hi) = stack_eq.split_at_mut(half);
+            for (lo_i, hi_i) in lo.iter_mut().zip(hi[..half].iter_mut()) {
+                let v = *lo_i;
+                *hi_i = v.mul(&r);
+                *lo_i = v.mul(&one_r);
+            }
+        }
+        &stack_eq[..(1usize << v_challenges.len())]
+    } else {
+        heap_eq = crate::utils::eq_table_lsb(v_challenges);
+        &heap_eq
+    };
+
+    // reuse scratch buffers across iterations; write query 0 directly into basis_poly
     let mut local_sks_x = vec![T::zero(); sks_vks.len()];
-    let mut local_basis = vec![U::zero(); 1 << n];
+    let mut local_basis = if opened_rows.len() > 1 {
+        vec![U::zero(); 1 << n]
+    } else {
+        Vec::new()
+    };
+    let mut cur_alpha = U::one();
 
     for (i, (row, &query)) in opened_rows.iter().zip(sorted_queries.iter()).enumerate() {
-        let dot = dot_with_eq_generic(row, &eq);
-        let contribution = dot.mul(&alpha_pows[i]);
+        let dot = dot_with_eq_generic(row, eq);
+        let contribution = dot.mul(&cur_alpha);
         enforced_sum = enforced_sum.add(&contribution);
 
         let qf = T::from_bits(query as u64);
 
-        // compute scaled basis (clears buffers internally)
-        evaluate_scaled_basis_inplace(
-            &mut local_sks_x,
-            &mut local_basis,
-            sks_vks,
-            qf,
-            alpha_pows[i],
-        );
-
-        for (j, &val) in local_basis.iter().enumerate() {
-            basis_poly[j] = basis_poly[j].add(&val);
+        if i == 0 {
+            evaluate_scaled_basis_inplace(
+                &mut local_sks_x,
+                &mut basis_poly,
+                sks_vks,
+                qf,
+                cur_alpha,
+            );
+        } else {
+            evaluate_scaled_basis_inplace(
+                &mut local_sks_x,
+                &mut local_basis,
+                sks_vks,
+                qf,
+                cur_alpha,
+            );
+            for (dst, &val) in basis_poly.iter_mut().zip(local_basis.iter()) {
+                *dst = dst.add(&val);
+            }
         }
+        cur_alpha = cur_alpha.mul(&alpha);
     }
 
     (basis_poly, enforced_sum)
@@ -470,29 +511,24 @@ where
     let split = n.saturating_sub(par_bits).min(12);
     let tensor = |a: &[U], scale: U| {
         let mut t = vec![U::zero(); 1 << a.len()];
-        t[0] = scale;
-        for (j, &aj) in a.iter().enumerate() {
-            let half = 1 << j;
-            for i in 0..half {
-                t[half + i] = t[i].mul(&aj);
-            }
-        }
+        fill_tensor(&mut t, a, scale);
         t
     };
     let (prefixes, suffixes): (Vec<Vec<U>>, Vec<Vec<U>>) = sorted_queries
         .par_iter()
         .zip(alpha_pows.par_iter())
         .map(|(&q, &a)| {
-            let mut sks_x = vec![T::zero(); n.max(1)];
+            let mut sks = [U::zero(); 64];
             if n > 0 {
-                sks_x[0] = T::from_bits(q as u64);
+                let mut s_prev = T::from_bits(q as u64);
+                sks[0] = U::from(s_prev);
                 for j in 1..n {
-                    let p = sks_x[j - 1];
-                    sks_x[j] = p.mul(&p).add(&sks_vks[j - 1].mul(&p));
+                    let s_next = s_prev.mul(&s_prev).add(&sks_vks[j - 1].mul(&s_prev));
+                    sks[j] = U::from(s_next);
+                    s_prev = s_next;
                 }
             }
-            let sks: Vec<U> = sks_x[..n].iter().map(|&x| U::from(x)).collect();
-            (tensor(&sks[..split], a), tensor(&sks[split..], U::one()))
+            (tensor(&sks[..split], a), tensor(&sks[split..n], U::one()))
         })
         .unzip();
 
@@ -518,8 +554,9 @@ fn fill_tensor<U: BinaryFieldElement>(out: &mut [U], a: &[U], scale: U) {
     out[0] = scale;
     for (j, &aj) in a.iter().enumerate() {
         let half = 1 << j;
-        for i in 0..half {
-            out[half + i] = out[i].mul(&aj);
+        let (lo, hi) = out.split_at_mut(half);
+        for (lo_i, hi_i) in lo.iter().zip(hi[..half].iter_mut()) {
+            *hi_i = lo_i.mul(&aj);
         }
     }
 }

@@ -38,6 +38,8 @@ pub struct GpuFft {
     u32_scratch: Vec<u32>,
     /// Reusable CPU scratch buffer for packing aligned `FFTParams` slots.
     params_scratch: Vec<u8>,
+    /// `(n, uniform_stride)` last uploaded to `params_buffer`, cleared on realloc.
+    params_uploaded_key: Option<(usize, u64)>,
 }
 
 impl GpuFft {
@@ -52,6 +54,7 @@ impl GpuFft {
             bind_group: None,
             u32_scratch: Vec::new(),
             params_scratch: Vec::new(),
+            params_uploaded_key: None,
         }
     }
 
@@ -156,32 +159,22 @@ impl GpuFft {
         let data_bytes = (n as u64)
             .checked_mul(16)
             .ok_or_else(|| "FFT buffer size overflow".to_string())?;
+        let elem_size = core::mem::size_of::<F>();
+        let direct_16b_le = elem_size == 16 && cfg!(target_endian = "little");
 
-        // Pack field elements into reusable CPU scratch buffer (4 x u32 per element).
-        self.pack_elements_to_u32(data);
+        // Pack field elements only when not directly 16-byte little-endian.
+        if !direct_16b_le {
+            self.pack_elements_to_u32(data);
+        }
 
-        // Pack all log(n) pass parameters at device-aligned uniform offsets into a
-        // single CPU scratch buffer so one queue.write_buffer feeds every pass.
+        // Compute device-aligned uniform stride for all log(n) pass parameters.
         let param_size = core::mem::size_of::<FFTParams>() as u64;
         let uniform_stride = self.device.limits.align_uniform_stride(param_size);
         let params_bytes = (log_n as u64)
             .checked_mul(uniform_stride)
             .ok_or_else(|| "FFT params buffer size overflow".to_string())?;
         let params_total = params_bytes as usize;
-        self.params_scratch.clear();
-        self.params_scratch.resize(params_total, 0u8);
-
-        for pass in 0..log_n {
-            let params = FFTParams {
-                size: n as u32,
-                stride: 1u32 << pass,
-                log_stride: pass,
-                _padding: 0,
-            };
-            let off = (pass as usize) * (uniform_stride as usize);
-            self.params_scratch[off..off + core::mem::size_of::<FFTParams>()]
-                .copy_from_slice(bytemuck::bytes_of(&params));
-        }
+        let params_key = (n, uniform_stride);
 
         // Ensure reusable GPU buffers are large enough, invalidating the cached
         // bind group whenever either bound buffer is reallocated.
@@ -214,6 +207,7 @@ impl GpuFft {
                 mapped_at_creation: false,
             });
             self.params_buffer = Some((buf, params_bytes));
+            self.params_uploaded_key = None;
             need_rebind = true;
         }
 
@@ -229,6 +223,24 @@ impl GpuFft {
                 mapped_at_creation: false,
             });
             self.staging_buffer = Some((buf, data_bytes));
+        }
+
+        let need_params_upload = self.params_uploaded_key != Some(params_key);
+        if need_params_upload {
+            if self.params_scratch.len() != params_total {
+                self.params_scratch.resize(params_total, 0u8);
+            }
+            for pass in 0..log_n {
+                let params = FFTParams {
+                    size: n as u32,
+                    stride: 1u32 << pass,
+                    log_stride: pass,
+                    _padding: 0,
+                };
+                let off = (pass as usize) * (uniform_stride as usize);
+                self.params_scratch[off..off + core::mem::size_of::<FFTParams>()]
+                    .copy_from_slice(bytemuck::bytes_of(&params));
+            }
         }
 
         if need_rebind {
@@ -272,13 +284,22 @@ impl GpuFft {
             .as_ref()
             .ok_or("Staging buffer missing")?;
 
-        // Upload data and all pass uniforms before submitting the batched encoder.
-        self.device
-            .queue
-            .write_buffer(data_buffer, 0, bytemuck::cast_slice(&self.u32_scratch));
-        self.device
-            .queue
-            .write_buffer(params_buffer, 0, &self.params_scratch);
+        // Upload data (zero-copy for 16-byte LE elements) and pass uniforms if stale.
+        if direct_16b_le {
+            self.device
+                .queue
+                .write_buffer(data_buffer, 0, bytemuck::cast_slice(data));
+        } else {
+            self.device
+                .queue
+                .write_buffer(data_buffer, 0, bytemuck::cast_slice(&self.u32_scratch));
+        }
+        if need_params_upload {
+            self.device
+                .queue
+                .write_buffer(params_buffer, 0, &self.params_scratch);
+            self.params_uploaded_key = Some(params_key);
+        }
 
         let half_n = (n / 2) as u32;
         let workgroup_size = self.device.optimal_workgroup_size(half_n);
@@ -328,8 +349,9 @@ impl GpuFft {
 
         {
             let mapped = buffer_slice.get_mapped_range();
-            let elem_size = core::mem::size_of::<F>();
-            if elem_size <= 16 {
+            if direct_16b_le {
+                bytemuck::cast_slice_mut::<F, u8>(data).copy_from_slice(&mapped[..data_bytes as usize]);
+            } else if elem_size <= 16 {
                 for (elem, chunk) in data.iter_mut().zip(mapped.chunks_exact(16)) {
                     *elem = bytemuck::pod_read_unaligned::<F>(&chunk[..elem_size]);
                 }
@@ -347,20 +369,20 @@ impl GpuFft {
     where
         F: bytemuck::Pod,
     {
-        self.u32_scratch.clear();
-        self.u32_scratch.reserve(elements.len() * 4);
+        let target_len = elements.len() * 4;
+        self.u32_scratch.resize(target_len, 0);
         let elem_size = core::mem::size_of::<F>().min(16);
 
-        for elem in elements {
+        for (dst, elem) in self.u32_scratch.chunks_exact_mut(4).zip(elements.iter()) {
             let elem_bytes = bytemuck::bytes_of(elem);
             let mut bytes_128 = [0u8; 16];
             bytes_128[..elem_size].copy_from_slice(&elem_bytes[..elem_size]);
 
             let bits_u128 = u128::from_le_bytes(bytes_128);
-            self.u32_scratch.push(bits_u128 as u32);
-            self.u32_scratch.push((bits_u128 >> 32) as u32);
-            self.u32_scratch.push((bits_u128 >> 64) as u32);
-            self.u32_scratch.push((bits_u128 >> 96) as u32);
+            dst[0] = bits_u128 as u32;
+            dst[1] = (bits_u128 >> 32) as u32;
+            dst[2] = (bits_u128 >> 64) as u32;
+            dst[3] = (bits_u128 >> 96) as u32;
         }
     }
 }

@@ -21,62 +21,81 @@ macro_rules! impl_binary_elem {
         unsafe impl bytemuck::Zeroable for $name {}
 
         impl $name {
+            #[inline(always)]
             pub const fn from_value(val: $value_type) -> Self {
                 Self($poly_type::new(val))
             }
 
+            #[inline(always)]
             fn mod_irreducible_wide(poly: $poly_double) -> Self {
-                // julia-like reduction using leading_zeros (lzcnt)
-                let mut p = poly.value();
-                let irr = $irreducible;
-                let n = $bitsize;
-
-                // use leading_zeros instead of loop - julia uses this (binarypoly.jl:146)
-                let total_bits = core::mem::size_of::<$value_double>() * 8;
-
-                loop {
-                    if p == 0 {
-                        break; // avoid underflow when p is zero
+                let p = poly.value() as u64;
+                let reduced = if $bitsize == 16 {
+                    // Branchless 2-step reduction mod x^16 + x^5 + x^3 + x^2 + 1 (0x1002D)
+                    let hi = p >> 16;
+                    let t = (hi << 5) ^ (hi << 3) ^ (hi << 2) ^ hi;
+                    let t_hi = t >> 16;
+                    let t2 = (t_hi << 5) ^ (t_hi << 3) ^ (t_hi << 2) ^ t_hi;
+                    p ^ t ^ t2
+                } else if $bitsize == 32 {
+                    // Branchless 2-step reduction mod x^32 + x^15 + x^9 + x^7 + x^4 + x^3 + 1
+                    let hi = p >> 32;
+                    let t = (hi << 15) ^ (hi << 9) ^ (hi << 7) ^ (hi << 4) ^ (hi << 3) ^ hi;
+                    let t_hi = t >> 32;
+                    let t2 = (t_hi << 15)
+                        ^ (t_hi << 9)
+                        ^ (t_hi << 7)
+                        ^ (t_hi << 4)
+                        ^ (t_hi << 3)
+                        ^ t_hi;
+                    p ^ t ^ t2
+                } else {
+                    let mut p = p;
+                    let irr = $irreducible as u64;
+                    let n = $bitsize;
+                    while p != 0 {
+                        let high_bit = 63 - p.leading_zeros() as usize;
+                        if high_bit < n {
+                            break;
+                        }
+                        p ^= irr << (high_bit - n);
                     }
+                    p
+                };
 
-                    let lz = p.leading_zeros() as usize;
-                    let high_bit = total_bits - lz - 1;
-
-                    if high_bit < n {
-                        break;
-                    }
-
-                    p ^= irr << (high_bit - n);
-                }
-
-                Self($poly_type::new(p as $value_type))
+                Self($poly_type::new(reduced as $value_type))
             }
         }
 
         impl BinaryFieldElement for $name {
             type Poly = $poly_type;
 
+            #[inline(always)]
             fn zero() -> Self {
                 Self($poly_type::zero())
             }
 
+            #[inline(always)]
             fn one() -> Self {
                 Self($poly_type::one())
             }
 
+            #[inline(always)]
             fn from_poly(poly: Self::Poly) -> Self {
                 // For from_poly, we assume the polynomial is already reduced
                 Self(poly)
             }
 
+            #[inline(always)]
             fn poly(&self) -> Self::Poly {
                 self.0
             }
 
+            #[inline(always)]
             fn add(&self, other: &Self) -> Self {
                 Self(self.0.add(&other.0))
             }
 
+            #[inline(always)]
             fn mul(&self, other: &Self) -> Self {
                 #[cfg(feature = "op-count")]
                 crate::op_count::bump_mul($bitsize);
@@ -89,13 +108,34 @@ macro_rules! impl_binary_elem {
                 Self::mod_irreducible_wide(prod_wide)
             }
 
+            #[inline]
             fn inv(&self) -> Self {
                 assert_ne!(self.0.value(), 0, "Cannot invert zero");
                 #[cfg(feature = "op-count")]
                 crate::op_count::bump_inv($bitsize);
 
-                // For binary fields, we can use Fermat's little theorem efficiently
-                // a^(2^n - 2) = a^(-1) in GF(2^n)
+                // Itoh-Tsujii addition chain for GF(2^16): a^(2^16 - 2)
+                // Uses 15 squarings + 6 multiplications (branchless) vs 15 sq + 14 mul.
+                if $bitsize == 16 {
+                    let a = *self;
+                    let x2 = a.mul(&a).mul(&a); // a^3
+                    let x4 = x2.mul(&x2); // a^6
+                    let x4 = x4.mul(&x4).mul(&x2); // a^15
+                    let mut t = x4;
+                    for _ in 0..4 {
+                        t = t.mul(&t);
+                    }
+                    let x8 = t.mul(&x4); // a^255
+                    let mut t = x8;
+                    for _ in 0..4 {
+                        t = t.mul(&t);
+                    }
+                    let x12 = t.mul(&x4); // a^4095
+                    let x14 = x12.mul(&x12); // a^8190
+                    let x14 = x14.mul(&x14).mul(&x2); // a^16383
+                    let x15 = x14.mul(&x14).mul(&a); // a^32767
+                    return x15.mul(&x15); // a^65534 = a^-1
+                }
 
                 // For small fields, use direct exponentiation
                 if $bitsize <= 16 {
@@ -140,7 +180,7 @@ macro_rules! impl_binary_elem {
 
             const BIT_WIDTH: usize = $bitsize;
 
-            #[inline]
+            #[inline(always)]
             fn from_uniform_u128(bits: u128) -> Self {
                 Self::from_value(bits as $value_type)
             }
@@ -165,6 +205,7 @@ macro_rules! impl_binary_elem {
         }
 
         impl From<$value_type> for $name {
+            #[inline(always)]
             fn from(val: $value_type) -> Self {
                 Self::from_value(val)
             }
@@ -213,6 +254,7 @@ unsafe impl bytemuck::Pod for BinaryElem128 {}
 unsafe impl bytemuck::Zeroable for BinaryElem128 {}
 
 impl BinaryElem128 {
+    #[inline(always)]
     pub const fn from_value(val: u128) -> Self {
         Self(BinaryPoly128::new(val))
     }
@@ -221,32 +263,39 @@ impl BinaryElem128 {
 impl BinaryFieldElement for BinaryElem128 {
     type Poly = BinaryPoly128;
 
+    #[inline(always)]
     fn zero() -> Self {
         Self(BinaryPoly128::zero())
     }
 
+    #[inline(always)]
     fn one() -> Self {
         Self(BinaryPoly128::one())
     }
 
+    #[inline(always)]
     fn from_poly(poly: Self::Poly) -> Self {
         Self(poly)
     }
 
+    #[inline(always)]
     fn poly(&self) -> Self::Poly {
         self.0
     }
 
+    #[inline(always)]
     fn add(&self, other: &Self) -> Self {
         Self(self.0.add(&other.0))
     }
 
+    #[inline(always)]
     fn mul(&self, other: &Self) -> Self {
         #[cfg(feature = "op-count")]
         crate::op_count::bump(&crate::op_count::MUL128);
         crate::simd::mul_gf128_fast(*self, *other)
     }
 
+    #[inline]
     fn inv(&self) -> Self {
         assert_ne!(self.0.value(), 0, "Cannot invert zero");
 
@@ -260,12 +309,12 @@ impl BinaryFieldElement for BinaryElem128 {
 
     const BIT_WIDTH: usize = 128;
 
-    #[inline]
+    #[inline(always)]
     fn from_uniform_u128(bits: u128) -> Self {
         Self::from_value(bits)
     }
 
-    #[inline]
+    #[inline(always)]
     fn from_bits(bits: u64) -> Self {
         Self::from_value(bits as u128)
     }
@@ -302,24 +351,23 @@ impl BinaryElem128 {
     /// In GF(2^128) with irreducible x^128 + x^7 + x^2 + x + 1,
     /// multiplying by x is just a left shift with conditional reduction.
     /// This is ~10x faster than general multiplication.
-    #[inline]
+    #[inline(always)]
     pub fn mul_by_x(&self) -> Self {
         let val = self.0.value();
 
         // Shift left by 1 (multiply by x in polynomial ring)
         let shifted = val << 1;
 
-        // If bit 128 would be set (overflow), reduce by the irreducible polynomial
-        // x^128 = x^7 + x^2 + x + 1 (mod irreducible)
-        // So we add 0x87 if the high bit was set
-        let overflow = (val >> 127) & 1;
-        let reduced = shifted ^ (overflow * 0x87);
+        // If bit 127 was set (overflow past x^127), reduce by x^7 + x^2 + x + 1 (0x87)
+        let mask = 0u128.wrapping_sub(val >> 127);
+        let reduced = shifted ^ (mask & 0x87);
 
         Self(BinaryPoly128::new(reduced))
     }
 }
 
 impl From<u128> for BinaryElem128 {
+    #[inline(always)]
     fn from(val: u128) -> Self {
         Self::from_value(val)
     }
@@ -347,6 +395,7 @@ unsafe impl bytemuck::Pod for BinaryElem64 {}
 unsafe impl bytemuck::Zeroable for BinaryElem64 {}
 
 impl BinaryElem64 {
+    #[inline(always)]
     pub const fn from_value(val: u64) -> Self {
         Self(BinaryPoly64::new(val))
     }
@@ -355,27 +404,33 @@ impl BinaryElem64 {
 impl BinaryFieldElement for BinaryElem64 {
     type Poly = BinaryPoly64;
 
+    #[inline(always)]
     fn zero() -> Self {
         Self(BinaryPoly64::zero())
     }
 
+    #[inline(always)]
     fn one() -> Self {
         Self(BinaryPoly64::one())
     }
 
+    #[inline(always)]
     fn from_poly(poly: Self::Poly) -> Self {
         // For now, no reduction for 64-bit field
         Self(poly)
     }
 
+    #[inline(always)]
     fn poly(&self) -> Self::Poly {
         self.0
     }
 
+    #[inline(always)]
     fn add(&self, other: &Self) -> Self {
         Self(self.0.add(&other.0))
     }
 
+    #[inline(always)]
     fn mul(&self, other: &Self) -> Self {
         Self(self.0.mul(&other.0))
     }
@@ -388,12 +443,12 @@ impl BinaryFieldElement for BinaryElem64 {
 
     const BIT_WIDTH: usize = 64;
 
-    #[inline]
+    #[inline(always)]
     fn from_uniform_u128(bits: u128) -> Self {
         Self::from_value(bits as u64)
     }
 
-    #[inline]
+    #[inline(always)]
     fn from_bits(bits: u64) -> Self {
         Self::from_value(bits)
     }

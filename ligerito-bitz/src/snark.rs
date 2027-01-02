@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::pcs::{BitzError, BitzMultiClaimProof, BitzPcs, PostCommitClaim};
-use crate::prime::{i128_to_mod, mod_add, mod_inv, mod_mul, mod_sub, sample_prime_below, FastMod64};
+use crate::prime::{i128_to_mod, mod_inv, mod_mul, sample_prime_below, FastMod64};
 
 /// Sparse row constraint over the `rows_f` witness variables of one SIMD lane:
 /// `(const_a + sum a_i * f[i]) * (const_b + sum b_j * f[j]) = (const_c + sum c_k * f[k])`.
@@ -112,47 +112,58 @@ fn eq_table_q_fast(r: &[u64], fm: &FastMod64) -> Vec<u64> {
     let mut cur = 1usize;
     for &rj_raw in r {
         let rj = fm.reduce_u64(rj_raw);
-        let one_m = fm.sub(1, rj);
-        for i in 0..cur {
-            let v = t[i];
-            t[i] = fm.mul(v, one_m);
-            t[cur + i] = fm.mul(v, rj);
+        let (lo, hi) = t[..2 * cur].split_at_mut(cur);
+        for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+            let v = *l;
+            let vr = fm.mul(v, rj);
+            *l = fm.sub(v, vr);
+            *h = vr;
         }
         cur *= 2;
     }
     t
 }
 
-fn eq_table_q(r: &[u64], q: u64) -> Vec<u64> {
-    eq_table_q_fast(r, &FastMod64::new(q))
-}
-
-fn eq_eval_q(x: &[u64], y: &[u64], q: u64) -> u64 {
+fn eq_eval_q_fast(x: &[u64], y: &[u64], fm: &FastMod64) -> u64 {
     let mut acc = 1u64;
-    for (&xi, &yi) in x.iter().zip(y.iter()) {
-        let t1 = mod_mul(xi, yi, q);
-        let t2 = mod_mul(mod_sub(1, xi, q), mod_sub(1, yi, q), q);
-        acc = mod_mul(acc, mod_add(t1, t2, q), q);
+    for (&xi_raw, &yi_raw) in x.iter().zip(y.iter()) {
+        let xi = fm.reduce_u64(xi_raw);
+        let yi = fm.reduce_u64(yi_raw);
+        let t1 = fm.mul(xi, yi);
+        let t2 = fm.mul(fm.sub(1, xi), fm.sub(1, yi));
+        acc = fm.mul(acc, fm.add(t1, t2));
     }
     acc
 }
 
-fn interp_deg3_q(evals: &[u64; 4], r: u64, q: u64) -> u64 {
-    let pts = [0u64, 1, 2, 3];
-    let mut out = 0u64;
-    for i in 0..4 {
-        let mut num = 1u64;
-        let mut den = 1u64;
-        for j in 0..4 {
-            if i != j {
-                num = mod_mul(num, mod_sub(r, pts[j], q), q);
-                den = mod_mul(den, mod_sub(pts[i], pts[j], q), q);
-            }
-        }
-        let inv = mod_inv(den, q).expect("distinct interpolation points");
-        out = mod_add(out, mod_mul(evals[i], mod_mul(num, inv, q), q), q);
-    }
-    out
+/// Precompute Lagrange denominators' inverses for interpolation points `[0, 1, 2, 3]` mod `q`:
+/// `[-6, 2, -2, 6]^-1 mod q`, using a single `mod_inv` call instead of 4 per round.
+fn precompute_deg3_invs(q: u64) -> [u64; 4] {
+    let inv6 = mod_inv(6, q).expect("distinct interpolation points");
+    let inv2 = mod_mul(3, inv6, q);
+    let neg_inv6 = if inv6 == 0 { 0 } else { q - inv6 };
+    let neg_inv2 = if inv2 == 0 { 0 } else { q - inv2 };
+    [neg_inv6, inv2, neg_inv2, inv6]
+}
+
+#[inline(always)]
+fn interp_deg3_q_with_invs(evals: &[u64; 4], r: u64, fm: &FastMod64, invs: &[u64; 4]) -> u64 {
+    let r0 = fm.reduce_u64(r);
+    let r1 = fm.sub(r0, 1 % fm.q);
+    let r2 = fm.sub(r0, 2 % fm.q);
+    let r3 = fm.sub(r0, 3 % fm.q);
+
+    let r01 = fm.mul(r0, r1);
+    let r23 = fm.mul(r2, r3);
+
+    let l0 = fm.mul(fm.mul(r1, r23), invs[0]);
+    let l1 = fm.mul(fm.mul(r0, r23), invs[1]);
+    let l2 = fm.mul(fm.mul(r01, r3), invs[2]);
+    let l3 = fm.mul(fm.mul(r01, r2), invs[3]);
+
+    let s0 = fm.add(fm.mul(evals[0], l0), fm.mul(evals[1], l1));
+    let s1 = fm.add(fm.mul(evals[2], l2), fm.mul(evals[3], l3));
+    fm.add(s0, s1)
 }
 
 #[inline(always)]
@@ -175,8 +186,8 @@ fn fold_q_into(src: &[u64], dst: &mut [u64], half: usize, r: u64, fm: &FastMod64
             });
         return;
     }
-    for i in 0..half {
-        dst[i] = fold_pair(src[2 * i], src[2 * i + 1], r, fm);
+    for (out, p) in dst[..half].iter_mut().zip(src[..2 * half].chunks_exact(2)) {
+        *out = fold_pair(p[0], p[1], r, fm);
     }
 }
 
@@ -472,11 +483,19 @@ fn fuse_lane_row(
 ) -> [u64; 3] {
     let cur_l = az_o.len();
     if er == 0 {
-        for i in 0..cur_l {
-            let k = 2 * i;
-            az_o[i] = fold_pair(az_i[k], az_i[k + 1], prev_r, fm);
-            bz_o[i] = fold_pair(bz_i[k], bz_i[k + 1], prev_r, fm);
-            cz_o[i] = fold_pair(cz_i[k], cz_i[k + 1], prev_r, fm);
+        for (((ao, bo), co), ((ap, bp), cp)) in az_o
+            .iter_mut()
+            .zip(bz_o.iter_mut())
+            .zip(cz_o.iter_mut())
+            .zip(
+                az_i.chunks_exact(2)
+                    .zip(bz_i.chunks_exact(2))
+                    .zip(cz_i.chunks_exact(2)),
+            )
+        {
+            *ao = fold_pair(ap[0], ap[1], prev_r, fm);
+            *bo = fold_pair(bp[0], bp[1], prev_r, fm);
+            *co = fold_pair(cp[0], cp[1], prev_r, fm);
         }
         return [0u64; 3];
     }
@@ -484,30 +503,40 @@ fn fuse_lane_row(
     let mut s0 = 0u128;
     let mut s2 = 0u128;
     let mut s3 = 0u128;
-    for p in 0..half_l {
-        let k = 4 * p;
-        let j = 2 * p;
-        let a0 = fold_pair(az_i[k], az_i[k + 1], prev_r, fm);
-        let a1 = fold_pair(az_i[k + 2], az_i[k + 3], prev_r, fm);
-        let b0 = fold_pair(bz_i[k], bz_i[k + 1], prev_r, fm);
-        let b1 = fold_pair(bz_i[k + 2], bz_i[k + 3], prev_r, fm);
-        let c0 = fold_pair(cz_i[k], cz_i[k + 1], prev_r, fm);
-        let c1 = fold_pair(cz_i[k + 2], cz_i[k + 3], prev_r, fm);
-        az_o[j] = a0;
-        az_o[j + 1] = a1;
-        bz_o[j] = b0;
-        bz_o[j + 1] = b1;
-        cz_o[j] = c0;
-        cz_o[j + 1] = c1;
+    for (((ao, bo), co), (((((ap, bp), cp), el), &e2), &e3)) in az_o
+        .chunks_exact_mut(2)
+        .zip(bz_o.chunks_exact_mut(2))
+        .zip(cz_o.chunks_exact_mut(2))
+        .zip(
+            az_i.chunks_exact(4)
+                .zip(bz_i.chunks_exact(4))
+                .zip(cz_i.chunks_exact(4))
+                .zip(eq_lane[..cur_l].chunks_exact(2))
+                .zip(e2_lane[..half_l].iter())
+                .zip(e3_lane[..half_l].iter()),
+        )
+    {
+        let a0 = fold_pair(ap[0], ap[1], prev_r, fm);
+        let a1 = fold_pair(ap[2], ap[3], prev_r, fm);
+        let b0 = fold_pair(bp[0], bp[1], prev_r, fm);
+        let b1 = fold_pair(bp[2], bp[3], prev_r, fm);
+        let c0 = fold_pair(cp[0], cp[1], prev_r, fm);
+        let c1 = fold_pair(cp[2], cp[3], prev_r, fm);
+        ao[0] = a0;
+        ao[1] = a1;
+        bo[0] = b0;
+        bo[1] = b1;
+        co[0] = c0;
+        co[1] = c1;
         let [p0, p2, p3] = eval_poly_pair(a0, a1, b0, b1, c0, c1, fm);
         if p0 != 0 {
-            acc_mul_u128(&mut s0, eq_lane[j], p0, fm);
+            acc_mul_u128(&mut s0, el[0], p0, fm);
         }
         if p2 != 0 {
-            acc_mul_u128(&mut s2, e2_lane[p], p2, fm);
+            acc_mul_u128(&mut s2, e2, p2, fm);
         }
         if p3 != 0 {
-            acc_mul_u128(&mut s3, e3_lane[p], p3, fm);
+            acc_mul_u128(&mut s3, e3, p3, fm);
         }
     }
     [
@@ -517,12 +546,27 @@ fn fuse_lane_row(
     ]
 }
 
-fn mle_slice_q(vals: &[u64], eq_lane: &[u64], q: u64) -> u64 {
-    let mut acc = 0u64;
+fn mle_slice_q_fast(vals: &[u64], eq_lane: &[u64], fm: &FastMod64) -> u64 {
+    let mut acc = 0u128;
     for (&v, &e) in vals.iter().zip(eq_lane.iter()) {
-        acc = mod_add(acc, mod_mul(v % q, e, q), q);
+        acc_mul_u128(&mut acc, fm.reduce_u64(v), e, fm);
     }
-    acc
+    fm.reduce_u128(acc)
+}
+
+/// Reusable scratch buffers shared across the two independent fingerprinting primes in dual-prime proving.
+#[derive(Default)]
+struct ZerocheckScratch {
+    az: Vec<u64>,
+    bz: Vec<u64>,
+    cz: Vec<u64>,
+    az_next: Vec<u64>,
+    bz_next: Vec<u64>,
+    cz_next: Vec<u64>,
+    eq_lane_next: Vec<u64>,
+    eq_row_next: Vec<u64>,
+    e2_lane: Vec<u64>,
+    e3_lane: Vec<u64>,
 }
 
 impl IntegerR1cs {
@@ -618,51 +662,67 @@ impl IntegerR1cs {
         b_val: u64,
         c_val: u64,
     ) -> PostCommitClaim {
-        let eta2 = mod_mul(eta, eta, q);
-        let eq_row = eq_table_q(r_row, q);
-        let eq_lane = eq_table_q(r_lane, q);
+        let fm = FastMod64::new(q);
+        let eta_r = fm.reduce_u64(eta);
+        let eta2 = fm.mul(eta_r, eta_r);
+        let eq_row = eq_table_q_fast(r_row, &fm);
+        let eq_lane = eq_table_q_fast(r_lane, &fm);
 
         let mut v1 = vec![0u64; self.rows_f];
         let mut const_a_eval = 0u64;
         let mut const_b_eval = 0u64;
         let mut const_c_eval = 0u64;
 
-        for (r, row) in self.rows.iter().enumerate() {
-            let er = eq_row[r];
-            const_a_eval = mod_add(const_a_eval, mod_mul(i128_to_mod(row.const_a, q), er, q), q);
-            const_b_eval = mod_add(const_b_eval, mod_mul(i128_to_mod(row.const_b, q), er, q), q);
-            const_c_eval = mod_add(const_c_eval, mod_mul(i128_to_mod(row.const_c, q), er, q), q);
+        for (row, &er) in self.rows.iter().zip(eq_row.iter()) {
+            if er == 0 {
+                continue;
+            }
+            if row.const_a != 0 {
+                const_a_eval = fm.add(const_a_eval, fm.mul(i128_to_mod(row.const_a, q), er));
+            }
+            if row.const_b != 0 {
+                const_b_eval = fm.add(const_b_eval, fm.mul(i128_to_mod(row.const_b, q), er));
+            }
+            if row.const_c != 0 {
+                const_c_eval = fm.add(const_c_eval, fm.mul(i128_to_mod(row.const_c, q), er));
+            }
             for &(var, coeff) in &row.a {
-                v1[var] = mod_add(v1[var], mod_mul(i128_to_mod(coeff, q), er, q), q);
+                v1[var] = fm.add(v1[var], fm.mul(i128_to_mod(coeff, q), er));
             }
-            for &(var, coeff) in &row.b {
-                let c = mod_mul(i128_to_mod(coeff, q), eta, q);
-                v1[var] = mod_add(v1[var], mod_mul(c, er, q), q);
+            if !row.b.is_empty() {
+                let er_eta = fm.mul(er, eta_r);
+                for &(var, coeff) in &row.b {
+                    v1[var] = fm.add(v1[var], fm.mul(i128_to_mod(coeff, q), er_eta));
+                }
             }
-            for &(var, coeff) in &row.c {
-                let c = mod_mul(i128_to_mod(coeff, q), eta2, q);
-                v1[var] = mod_add(v1[var], mod_mul(c, er, q), q);
+            if !row.c.is_empty() {
+                let er_eta2 = fm.mul(er, eta2);
+                for &(var, coeff) in &row.c {
+                    v1[var] = fm.add(v1[var], fm.mul(i128_to_mod(coeff, q), er_eta2));
+                }
             }
         }
         // Public bindings encode constraint `1 * f[var, c] = values[c]`:
         // row index = self.rows.len() + k.
-        for (k, pb) in self.public_bindings.iter().enumerate() {
-            let er = eq_row[self.rows.len() + k];
-            const_a_eval = mod_add(const_a_eval, er, q); // const_a = 1
-            let pub_eval = mle_slice_q(&pb.values, &eq_lane, q);
-            const_c_eval = mod_add(const_c_eval, mod_mul(pub_eval, er, q), q);
-            v1[pb.var] = mod_add(v1[pb.var], mod_mul(eta, er, q), q);
+        for (pb, &er) in self
+            .public_bindings
+            .iter()
+            .zip(&eq_row[self.rows.len()..])
+        {
+            if er == 0 {
+                continue;
+            }
+            const_a_eval = fm.add(const_a_eval, er); // const_a = 1
+            let pub_eval = mle_slice_q_fast(&pb.values, &eq_lane, &fm);
+            const_c_eval = fm.add(const_c_eval, fm.mul(pub_eval, er));
+            v1[pb.var] = fm.add(v1[pb.var], fm.mul(eta_r, er));
         }
 
         // Subtract public constant contributions from (a_val, b_val, c_val) before opening `f`.
-        let a_lin = mod_sub(a_val, const_a_eval, q);
-        let b_lin = mod_sub(b_val, const_b_eval, q);
-        let c_lin = mod_sub(c_val, const_c_eval, q);
-        let mu = mod_add(
-            a_lin,
-            mod_add(mod_mul(eta, b_lin, q), mod_mul(eta2, c_lin, q), q),
-            q,
-        );
+        let a_lin = fm.sub(fm.reduce_u64(a_val), const_a_eval);
+        let b_lin = fm.sub(fm.reduce_u64(b_val), const_b_eval);
+        let c_lin = fm.sub(fm.reduce_u64(c_val), const_c_eval);
+        let mu = fm.add(a_lin, fm.add(fm.mul(eta_r, b_lin), fm.mul(eta2, c_lin)));
         PostCommitClaim {
             q,
             v1,
@@ -677,6 +737,17 @@ impl IntegerR1cs {
         q: u64,
         fs: &mut PrimeFs,
     ) -> Result<(ZerocheckSubProof, PostCommitClaim), BitzError> {
+        let mut scratch = ZerocheckScratch::default();
+        self.prove_one_prime_with_scratch(f, q, fs, &mut scratch)
+    }
+
+    fn prove_one_prime_with_scratch(
+        &self,
+        f: &[u64],
+        q: u64,
+        fs: &mut PrimeFs,
+        scratch: &mut ZerocheckScratch,
+    ) -> Result<(ZerocheckSubProof, PostCommitClaim), BitzError> {
         let l2 = self.num_lanes;
         let m_c = self.padded_constraints();
         let log_c = m_c.trailing_zeros() as usize;
@@ -684,15 +755,22 @@ impl IntegerR1cs {
         let n_vars = log_l + log_c;
 
         let fm = FastMod64::new(q);
+        let invs = precompute_deg3_invs(q);
         let num_rows = self.rows.len();
         let active_c = num_rows + self.public_bindings.len();
         let total_len = m_c * l2;
         let init_len = (active_c * l2 + 1).min(total_len).max(1);
         let next_len = ((active_c * l2).div_ceil(2) + 1).min(total_len).max(1);
 
-        let mut az = vec![0u64; init_len];
-        let mut bz = vec![0u64; init_len];
-        let mut cz = vec![0u64; init_len];
+        let mut az = std::mem::take(&mut scratch.az);
+        let mut bz = std::mem::take(&mut scratch.bz);
+        let mut cz = std::mem::take(&mut scratch.cz);
+        az.clear();
+        az.resize(init_len, 0);
+        bz.clear();
+        bz.resize(init_len, 0);
+        cz.clear();
+        cz.resize(init_len, 0);
 
         // Sample `tau` from a local transcript copy so `fs` stays unmodified if witness checks fail.
         // Factored eq table: `eq(r, c) = eq_row[r] * eq_lane[c]` (LSBs = lane `c`, MSBs = row `r`).
@@ -702,16 +780,23 @@ impl IntegerR1cs {
         let mut eq_lane = eq_table_q_fast(&tau[..log_l], &fm);
         let mut eq_row = eq_table_q_fast(&tau[log_l..], &fm);
 
-        let mut e2_lane = vec![0u64; l2 / 2];
-        let mut e3_lane = vec![0u64; l2 / 2];
+        let mut e2_lane = std::mem::take(&mut scratch.e2_lane);
+        let mut e3_lane = std::mem::take(&mut scratch.e3_lane);
+        e2_lane.clear();
+        e2_lane.resize(l2 / 2, 0);
+        e3_lane.clear();
+        e3_lane.resize(l2 / 2, 0);
         if log_l > 0 {
-            for p in 0..(l2 / 2) {
-                let e0 = eq_lane[2 * p];
-                let e1 = eq_lane[2 * p + 1];
+            for (ep, (e2_out, e3_out)) in eq_lane
+                .chunks_exact(2)
+                .zip(e2_lane.iter_mut().zip(e3_lane.iter_mut()))
+            {
+                let e0 = ep[0];
+                let e1 = ep[1];
                 let de = fm.sub(e1, e0);
                 let e2 = fm.add(e1, de);
-                e2_lane[p] = e2;
-                e3_lane[p] = fm.add(e2, de);
+                *e2_out = e2;
+                *e3_out = fm.add(e2, de);
             }
         }
 
@@ -872,18 +957,26 @@ impl IntegerR1cs {
                 return Err(BitzError::InvalidParams("invalid public binding".into()));
             }
             let r = num_rows + k;
-            for c in 0..l2 {
-                let got = fm.reduce_u64(f[pb.var * l2 + c]);
-                let exp = fm.reduce_u64(pb.values[c]);
+            let row_start = r * l2;
+            let f_start = pb.var * l2;
+            for (c, (((az_o, bz_o), cz_o), (&fv, &pv))) in az[row_start..row_start + l2]
+                .iter_mut()
+                .zip(&mut bz[row_start..row_start + l2])
+                .zip(&mut cz[row_start..row_start + l2])
+                .zip(f[f_start..f_start + l2].iter().zip(&pb.values))
+                .enumerate()
+            {
+                let got = fm.reduce_u64(fv);
+                let exp = fm.reduce_u64(pv);
                 if got != exp {
                     return Err(BitzError::InvalidParams(format!(
                         "public binding var {} unsatisfied in lane {c}: got {got}, expected {exp}",
                         pb.var
                     )));
                 }
-                az[r * l2 + c] = 1;
-                bz[r * l2 + c] = got;
-                cz[r * l2 + c] = exp;
+                *az_o = 1;
+                *bz_o = got;
+                *cz_o = exp;
             }
         }
 
@@ -893,11 +986,21 @@ impl IntegerR1cs {
         let mut r_pts = Vec::with_capacity(n_vars);
 
         let mut active_len = active_c * l2;
-        let mut az_next = vec![0u64; next_len];
-        let mut bz_next = vec![0u64; next_len];
-        let mut cz_next = vec![0u64; next_len];
-        let mut eq_lane_next = vec![0u64; l2 / 2];
-        let mut eq_row_next = vec![0u64; m_c / 2];
+        let mut az_next = std::mem::take(&mut scratch.az_next);
+        let mut bz_next = std::mem::take(&mut scratch.bz_next);
+        let mut cz_next = std::mem::take(&mut scratch.cz_next);
+        let mut eq_lane_next = std::mem::take(&mut scratch.eq_lane_next);
+        let mut eq_row_next = std::mem::take(&mut scratch.eq_row_next);
+        az_next.clear();
+        az_next.resize(next_len, 0);
+        bz_next.clear();
+        bz_next.resize(next_len, 0);
+        cz_next.clear();
+        cz_next.resize(next_len, 0);
+        eq_lane_next.clear();
+        eq_lane_next.resize(l2 / 2, 0);
+        eq_row_next.clear();
+        eq_row_next.resize(m_c / 2, 0);
         let mut cur_len = total_len;
         let mut prev_r = 0u64;
 
@@ -920,13 +1023,16 @@ impl IntegerR1cs {
                     let cur_l = l2 >> round;
                     let half_l = cur_l / 2;
                     let prev_l = cur_l * 2;
-                    for p in 0..half_l {
-                        let e0 = eq_lane[2 * p];
-                        let e1 = eq_lane[2 * p + 1];
+                    for (ep, (e2_out, e3_out)) in eq_lane[..cur_l]
+                        .chunks_exact(2)
+                        .zip(e2_lane[..half_l].iter_mut().zip(e3_lane[..half_l].iter_mut()))
+                    {
+                        let e0 = ep[0];
+                        let e1 = ep[1];
                         let de = fm.sub(e1, e0);
                         let e2 = fm.add(e1, de);
-                        e2_lane[p] = e2;
-                        e3_lane[p] = fm.add(e2, de);
+                        *e2_out = e2;
+                        *e3_out = fm.add(e2, de);
                     }
                     let total_out = active_c * cur_l;
                     let total_in = active_c * prev_l;
@@ -1149,23 +1255,32 @@ impl IntegerR1cs {
                     let mut s0 = 0u128;
                     let mut s2 = 0u128;
                     let mut s3 = 0u128;
-                    for i in 0..full_pairs {
-                        let k = 4 * i;
-                        let j = 2 * i;
-                        let a0 = fold_pair(az_in[k], az_in[k + 1], prev_r, &fm);
-                        let a1 = fold_pair(az_in[k + 2], az_in[k + 3], prev_r, &fm);
-                        let b0 = fold_pair(bz_in[k], bz_in[k + 1], prev_r, &fm);
-                        let b1 = fold_pair(bz_in[k + 2], bz_in[k + 3], prev_r, &fm);
-                        let c0 = fold_pair(cz_in[k], cz_in[k + 1], prev_r, &fm);
-                        let c1 = fold_pair(cz_in[k + 2], cz_in[k + 3], prev_r, &fm);
-                        az_out[j] = a0;
-                        az_out[j + 1] = a1;
-                        bz_out[j] = b0;
-                        bz_out[j + 1] = b1;
-                        cz_out[j] = c0;
-                        cz_out[j + 1] = c1;
-                        let e0 = eq_row[j];
-                        let e1 = eq_row[j + 1];
+                    for (((ao, bo), co), (((ap, bp), cp), ep)) in az_out[..2 * full_pairs]
+                        .chunks_exact_mut(2)
+                        .zip(bz_out[..2 * full_pairs].chunks_exact_mut(2))
+                        .zip(cz_out[..2 * full_pairs].chunks_exact_mut(2))
+                        .zip(
+                            az_in[..4 * full_pairs]
+                                .chunks_exact(4)
+                                .zip(bz_in[..4 * full_pairs].chunks_exact(4))
+                                .zip(cz_in[..4 * full_pairs].chunks_exact(4))
+                                .zip(eq_row[..2 * full_pairs].chunks_exact(2)),
+                        )
+                    {
+                        let a0 = fold_pair(ap[0], ap[1], prev_r, &fm);
+                        let a1 = fold_pair(ap[2], ap[3], prev_r, &fm);
+                        let b0 = fold_pair(bp[0], bp[1], prev_r, &fm);
+                        let b1 = fold_pair(bp[2], bp[3], prev_r, &fm);
+                        let c0 = fold_pair(cp[0], cp[1], prev_r, &fm);
+                        let c1 = fold_pair(cp[2], cp[3], prev_r, &fm);
+                        ao[0] = a0;
+                        ao[1] = a1;
+                        bo[0] = b0;
+                        bo[1] = b1;
+                        co[0] = c0;
+                        co[1] = c1;
+                        let e0 = ep[0];
+                        let e1 = ep[1];
                         let de = fm.sub(e1, e0);
                         let e2 = fm.add(e1, de);
                         let e3 = fm.add(e2, de);
@@ -1285,7 +1400,7 @@ impl IntegerR1cs {
                 fs.absorb(b"sc-round", &ev.to_le_bytes());
             }
             let rj = fs.challenge_u64(q);
-            claim = interp_deg3_q(&evals, rj, q);
+            claim = interp_deg3_q_with_invs(&evals, rj, &fm, &invs);
             rounds.push(evals);
             r_pts.push(rj);
             prev_r = rj;
@@ -1323,6 +1438,17 @@ impl IntegerR1cs {
                 fold_pair(cz[0], cz[1], prev_r, &fm),
             )
         };
+        scratch.az = az;
+        scratch.bz = bz;
+        scratch.cz = cz;
+        scratch.az_next = az_next;
+        scratch.bz_next = bz_next;
+        scratch.cz_next = cz_next;
+        scratch.eq_lane_next = eq_lane_next;
+        scratch.eq_row_next = eq_row_next;
+        scratch.e2_lane = e2_lane;
+        scratch.e3_lane = e3_lane;
+
         fs.absorb(b"a-val", &a_val.to_le_bytes());
         fs.absorb(b"b-val", &b_val.to_le_bytes());
         fs.absorb(b"c-val", &c_val.to_le_bytes());
@@ -1365,6 +1491,8 @@ impl IntegerR1cs {
         if sp.a_val >= expected_q || sp.b_val >= expected_q || sp.c_val >= expected_q {
             return None;
         }
+        let fm = FastMod64::new(expected_q);
+        let invs = precompute_deg3_invs(expected_q);
         fs.absorb(b"prime-q", &expected_q.to_le_bytes());
         let tau: Vec<u64> = (0..n_vars).map(|_| fs.challenge_u64(expected_q)).collect();
         let mut claim = 0u64;
@@ -1373,20 +1501,19 @@ impl IntegerR1cs {
             if evals.iter().any(|&ev| ev >= expected_q) {
                 return None;
             }
-            if mod_add(evals[0], evals[1], expected_q) != claim {
+            if fm.add(evals[0], evals[1]) != claim {
                 return None;
             }
             for &ev in evals {
                 fs.absorb(b"sc-round", &ev.to_le_bytes());
             }
             let rj = fs.challenge_u64(expected_q);
-            claim = interp_deg3_q(evals, rj, expected_q);
+            claim = interp_deg3_q_with_invs(evals, rj, &fm, &invs);
             r_pts.push(rj);
         }
-        let expected = mod_mul(
-            eq_eval_q(&tau, &r_pts, expected_q),
-            mod_sub(mod_mul(sp.a_val, sp.b_val, expected_q), sp.c_val, expected_q),
-            expected_q,
+        let expected = fm.mul(
+            eq_eval_q_fast(&tau, &r_pts, &fm),
+            fm.sub(fm.mul(sp.a_val, sp.b_val), sp.c_val),
         );
         if expected != claim {
             return None;
@@ -1440,8 +1567,9 @@ impl IntegerR1cs {
                 fs.absorb(b"ctx", context);
                 fs.absorb(b"instance", &inst_digest);
                 let (q1, q2) = self.derive_dual_primes(root, context, &inst_digest, l1);
-                let (sp1, cl1) = self.prove_one_prime(f, q1, &mut fs)?;
-                let (sp2, cl2) = self.prove_one_prime(f, q2, &mut fs)?;
+                let mut scratch = ZerocheckScratch::default();
+                let (sp1, cl1) = self.prove_one_prime_with_scratch(f, q1, &mut fs, &mut scratch)?;
+                let (sp2, cl2) = self.prove_one_prime_with_scratch(f, q2, &mut fs, &mut scratch)?;
                 // Bind prime-field transcript state into Ligerito's Fiat-Shamir before ring-switch!
                 lig_fs.absorb_bytes(b"bitz-r1cs-dual-fs", &fs.state);
                 Ok((vec![cl1, cl2], [sp1, sp2]))
@@ -1489,8 +1617,11 @@ impl IntegerR1cs {
                     fs.absorb(b"ctx", context);
                     fs.absorb(b"instance", &inst_digest);
                     let (q1, q2) = self.derive_dual_primes(root, context, &inst_digest, l1);
-                    let (sp1, cl1) = self.prove_one_prime(f, q1, &mut fs)?;
-                    let (sp2, cl2) = self.prove_one_prime(f, q2, &mut fs)?;
+                    let mut scratch = ZerocheckScratch::default();
+                    let (sp1, cl1) =
+                        self.prove_one_prime_with_scratch(f, q1, &mut fs, &mut scratch)?;
+                    let (sp2, cl2) =
+                        self.prove_one_prime_with_scratch(f, q2, &mut fs, &mut scratch)?;
                     lig_fs.absorb_bytes(b"bitz-r1cs-dual-fs", &fs.state);
                     Ok((vec![cl1, cl2], [sp1, sp2]))
                 },

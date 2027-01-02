@@ -125,8 +125,8 @@ fn decompose(x: F) -> [u32; 4] {
     [c as u32, (c >> 32) as u32, (c >> 64) as u32, (c >> 96) as u32]
 }
 
-fn recompose(t: [u32; 4]) -> F {
-    let b = beta();
+#[inline]
+fn recompose_with_basis(t: [u32; 4], b: &[F; 4]) -> F {
     (0..4).fold(F::zero(), |acc, j| {
         acc.add(&F::from(T::from(t[j])).mul(&b[j]))
     })
@@ -158,17 +158,17 @@ fn random_nonzero_f(rng: &mut (impl RngCore + CryptoRng)) -> F {
 // ---------------------------------------------------------------- sumcheck helpers
 
 fn eq_table(r: &[F]) -> Vec<F> {
-    let mut t = vec![F::one()];
+    let mut t = Vec::with_capacity(1usize << r.len());
+    t.push(F::one());
     for &rj in r {
         let one_minus = F::one().add(&rj);
-        let mut n = Vec::with_capacity(t.len() * 2);
-        for &e in &t {
-            n.push(e.mul(&one_minus));
+        let len = t.len();
+        t.resize(len * 2, F::zero());
+        for i in 0..len {
+            let e = t[i];
+            t[i] = e.mul(&one_minus);
+            t[len + i] = e.mul(&rj);
         }
-        for &e in &t {
-            n.push(e.mul(&rj));
-        }
-        t = n;
     }
     t
 }
@@ -210,6 +210,14 @@ fn eval_mask_poly(c: [F; 3], x: F) -> F {
 }
 
 fn absorb_f(fs: &mut FiatShamir, label: &[u8], xs: &[F]) {
+    if xs.len() <= 4 {
+        let mut buf = [0u8; 64];
+        for (i, x) in xs.iter().enumerate() {
+            buf[i * 16..(i + 1) * 16].copy_from_slice(&val(*x).to_le_bytes());
+        }
+        fs.absorb_bytes(label, &buf[..xs.len() * 16]);
+        return;
+    }
     let mut b = Vec::with_capacity(16 * xs.len());
     for x in xs {
         b.extend_from_slice(&val(*x).to_le_bytes());
@@ -466,7 +474,12 @@ fn build_cm_claims(
     let b = beta();
     let mut claims = Vec::with_capacity(5);
     for m_idx in 0..3 {
-        let mut weights = Vec::new();
+        let nz = w[m_idx][var_start..var_end]
+            .iter()
+            .filter(|&&val| val != F::zero())
+            .count();
+        let extra = if cm.zk.is_some() { 8 } else { 0 };
+        let mut weights = Vec::with_capacity(4 * nz + extra);
         for y in var_start..var_end {
             if w[m_idx][y] != F::zero() {
                 let k = y - var_start;
@@ -557,22 +570,17 @@ fn pack_witness(
                 4 * cm.eval_groups * dc
                     + 4 * (wit.len() + BLIND_VARS_PER_CM + 3 * mask_polys),
             );
-            for _ in 0..cm.eval_groups {
-                let mut rows = [
-                    Vec::with_capacity(dc),
-                    Vec::with_capacity(dc),
-                    Vec::with_capacity(dc),
-                    Vec::with_capacity(dc),
-                ];
-                for _ in 0..dc {
+            let b = beta();
+            let eval_limbs = 4 * cm.eval_groups * dc;
+            limbs.resize(eval_limbs, T::zero());
+            for g in 0..cm.eval_groups {
+                let base = g * 4 * dc;
+                for col in 0..dc {
                     let t = [rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()];
-                    eval_u.push(recompose(t));
+                    eval_u.push(recompose_with_basis(t, &b));
                     for j in 0..4 {
-                        rows[j].push(T::from(t[j]));
+                        limbs[base + j * dc + col] = T::from(t[j]);
                     }
-                }
-                for row in rows {
-                    limbs.extend_from_slice(&row);
                 }
             }
             for &x in wit {
@@ -787,11 +795,19 @@ where
                             let (a0, a1) = (ta[2 * i], ta[2 * i + 1]);
                             let (b0, b1) = (tb[2 * i], tb[2 * i + 1]);
                             let (c0, c1) = (tc[2 * i], tc[2 * i + 1]);
-                            for (k, &t) in pts.iter().enumerate() {
-                                let lerp = |u0: F, u1: F| u0.add(&t.mul(&u1.add(&u0)));
-                                let term = lerp(e0, e1)
-                                    .mul(&lerp(a0, a1).mul(&lerp(b0, b1)).add(&lerp(c0, c1)));
-                                g[k] = g[k].add(&term);
+                            g[0] = g[0].add(&e0.mul(&a0.mul(&b0).add(&c0)));
+                            g[1] = g[1].add(&e1.mul(&a1.mul(&b1).add(&c1)));
+                            let de = e1.add(&e0);
+                            let da = a1.add(&a0);
+                            let db = b1.add(&b0);
+                            let dc = c1.add(&c0);
+                            for k in 2..4 {
+                                let t = pts[k];
+                                let et = e0.add(&t.mul(&de));
+                                let at = a0.add(&t.mul(&da));
+                                let bt = b0.add(&t.mul(&db));
+                                let ct = c0.add(&t.mul(&dc));
+                                g[k] = g[k].add(&et.mul(&at.mul(&bt).add(&ct)));
                             }
                         }
                         if hvzk {
@@ -812,10 +828,12 @@ where
                                 .add(&eval_mask_poly(mask_coeffs[j], rj));
                         }
                         let fold = |buf: &mut Vec<F>| {
-                            let next: Vec<F> = (0..half)
-                                .map(|i| buf[2 * i].add(&rj.mul(&buf[2 * i + 1].add(&buf[2 * i]))))
-                                .collect();
-                            *buf = next;
+                            for i in 0..half {
+                                let u0 = buf[2 * i];
+                                let u1 = buf[2 * i + 1];
+                                buf[i] = u0.add(&rj.mul(&u1.add(&u0)));
+                            }
+                            buf.truncate(half);
                         };
                         fold(&mut te);
                         fold(&mut ta);

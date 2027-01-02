@@ -38,6 +38,8 @@ pub struct WebGpuBitzPcs {
     /// Persistent reusable GPU buffer for packed `nib16` nibbles shared across claims
     /// and reused across commitments/openings (`STORAGE | COPY_DST`).
     nib16_scratch: Mutex<Option<(Arc<wgpu::Buffer>, u64)>>,
+    /// Reusable CPU scratch buffer for odd-length / big-endian `nib16` packing.
+    nib16_cpu_scratch: Mutex<Vec<u32>>,
 }
 
 impl WebGpuBitzPcs {
@@ -67,6 +69,7 @@ impl WebGpuBitzPcs {
             ligerito,
             gkr,
             nib16_scratch: Mutex::new(None),
+            nib16_cpu_scratch: Mutex::new(Vec::new()),
         }
     }
 
@@ -80,6 +83,7 @@ impl WebGpuBitzPcs {
         gpu: &GpuDevice,
         gkr: &WebGpuGkrProver,
         scratch: &Mutex<Option<(Arc<wgpu::Buffer>, u64)>>,
+        cpu_scratch: &Mutex<Vec<u32>>,
         nib16: &[u16],
     ) -> Result<Arc<wgpu::Buffer>, BitzError> {
         let word_count = nib16.len().div_ceil(2).max(1);
@@ -139,9 +143,18 @@ impl WebGpuBitzPcs {
                 .write_buffer(&buf, 0, bytemuck::cast_slice::<u16, u8>(nib16));
             return Ok(buf);
         }
-        let mut packed = vec![0u32; word_count];
-        for (i, &w) in nib16.iter().enumerate() {
-            packed[i >> 1] |= (w as u32) << ((i & 1) * 16);
+        let mut packed = cpu_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        packed.clear();
+        packed.reserve(word_count);
+        let mut chunks = nib16.chunks_exact(2);
+        for c in &mut chunks {
+            packed.push((c[0] as u32) | ((c[1] as u32) << 16));
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            packed.push(last as u32);
+        }
+        if packed.is_empty() {
+            packed.push(0);
         }
         gpu.queue
             .write_buffer(&buf, 0, bytemuck::cast_slice(&packed));
@@ -275,6 +288,7 @@ impl WebGpuBitzPcs {
         let gpu = &self.gpu;
         let gkr = &self.gkr;
         let nib16_scratch = &self.nib16_scratch;
+        let nib16_cpu_scratch = &self.nib16_cpu_scratch;
         let bits_arc = Arc::clone(&bits);
 
         let _p_core = prof::start("gpu: ligerito prove (commit+sumcheck+open+claims)");
@@ -316,13 +330,20 @@ impl WebGpuBitzPcs {
                     {
                         match nib16.as_deref() {
                             Some(n) => {
-                                Some(Self::acquire_nib16_gpu(gpu, gkr, nib16_scratch, n).map_err(
-                                    |e| {
+                                Some(
+                                    Self::acquire_nib16_gpu(
+                                        gpu,
+                                        gkr,
+                                        nib16_scratch,
+                                        nib16_cpu_scratch,
+                                        n,
+                                    )
+                                    .map_err(|e| {
                                         ligerito::LigeritoError::InvalidConfig(format!(
                                             "gpu gkr nib16 upload: {e}"
                                         ))
-                                    },
-                                )?)
+                                    })?,
+                                )
                             }
                             None => None,
                         }
@@ -334,6 +355,7 @@ impl WebGpuBitzPcs {
                         Vec::with_capacity(claims.len() + extra_claims.len());
                     let mut openings: Vec<BitzClaimOpening> = Vec::with_capacity(claims.len());
                     let mut mu_buf = Vec::with_capacity(if claims.is_empty() { 0 } else { l2 * 16 });
+                    let mut g_mu: Vec<F> = Vec::with_capacity(if claims.is_empty() { 0 } else { l2 });
                     let active_rows = rows_f * bits_per_elem;
 
                     for cl in &claims {
@@ -351,10 +373,9 @@ impl WebGpuBitzPcs {
                             let ui = u1[i] as u128;
                             if ui != 0 {
                                 let row = &bits_ref[i * l2..(i + 1) * l2];
-                                for j in 0..l2 {
-                                    if row[j] & 1 == 1 {
-                                        acc[j] += ui;
-                                    }
+                                for (a, &bit) in acc.iter_mut().zip(row.iter()) {
+                                    let mask = ((bit & 1) as u128).wrapping_neg();
+                                    *a += ui & mask;
                                 }
                             }
                             acc
@@ -367,8 +388,8 @@ impl WebGpuBitzPcs {
                                 .reduce(
                                     || vec![0u128; l2],
                                     |mut a, b| {
-                                        for j in 0..l2 {
-                                            a[j] += b[j];
+                                        for (dst, &src) in a.iter_mut().zip(b.iter()) {
+                                            *dst += src;
                                         }
                                         a
                                     },
@@ -379,29 +400,29 @@ impl WebGpuBitzPcs {
                         #[cfg(not(feature = "parallel"))]
                         let col_mu = (0..active_rows).fold(vec![0u128; l2], fold_mu_row);
 
+                        let q = cl.q;
+                        let q_u128 = q as u128;
                         let mut check_mu = 0u64;
-                        for j in 0..l2 {
-                            let s_mod = (col_mu[j] % (cl.q as u128)) as u64;
-                            check_mu =
-                                mod_add(check_mu, mod_mul(s_mod, cl.v2[j] % cl.q, cl.q), cl.q);
+                        mu_buf.clear();
+                        for (&m, &v2j) in col_mu.iter().zip(cl.v2.iter()) {
+                            let s_mod = (m % q_u128) as u64;
+                            check_mu = mod_add(check_mu, mod_mul(s_mod, v2j % q, q), q);
+                            mu_buf.extend_from_slice(&m.to_le_bytes());
                         }
-                        if check_mu != cl.mu % cl.q {
+                        if check_mu != cl.mu % q {
                             return Err(ligerito::LigeritoError::InvalidProof);
                         }
 
+                        g_mu.clear();
                         #[cfg(feature = "parallel")]
-                        let g_mu: Vec<F> = if l2 >= 128 {
-                            col_mu.par_iter().map(|&m| pow_g(m)).collect()
+                        if l2 >= 128 {
+                            col_mu.par_iter().map(|&m| pow_g(m)).collect_into_vec(&mut g_mu);
                         } else {
-                            col_mu.iter().map(|&m| pow_g(m)).collect()
-                        };
-                        #[cfg(not(feature = "parallel"))]
-                        let g_mu: Vec<F> = col_mu.iter().map(|&m| pow_g(m)).collect();
-
-                        mu_buf.clear();
-                        for &m in &col_mu {
-                            mu_buf.extend_from_slice(&m.to_le_bytes());
+                            g_mu.extend(col_mu.iter().map(|&m| pow_g(m)));
                         }
+                        #[cfg(not(feature = "parallel"))]
+                        g_mu.extend(col_mu.iter().map(|&m| pow_g(m)));
+
                         fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
 
                         let (gkr_proof, red) = gkr

@@ -12,19 +12,19 @@ pub fn evaluate_lagrange_basis<F: BinaryFieldElement>(rs: &[F]) -> Vec<F> {
     }
 
     let one = F::one();
-    let mut current_layer = vec![one.add(&rs[0]), rs[0]];
+    let total = 1usize << rs.len();
+    let mut current_layer = vec![F::zero(); total];
+    current_layer[0] = one.add(&rs[0]);
+    current_layer[1] = rs[0];
     let mut len = 2;
 
-    for i in 1..rs.len() {
-        let mut next_layer = Vec::with_capacity(2 * len);
-        let ri_plus_one = one.add(&rs[i]);
-
-        for j in 0..len {
-            next_layer.push(current_layer[j].mul(&ri_plus_one));
-            next_layer.push(current_layer[j].mul(&rs[i]));
+    for &ri in &rs[1..] {
+        let ri_plus_one = one.add(&ri);
+        for j in (0..len).rev() {
+            let val = current_layer[j];
+            current_layer[2 * j] = val.mul(&ri_plus_one);
+            current_layer[2 * j + 1] = val.mul(&ri);
         }
-
-        current_layer = next_layer;
         len *= 2;
     }
 
@@ -111,8 +111,9 @@ pub fn evaluate_scaled_basis_inplace<F: BinaryFieldElement, U: BinaryFieldElemen
     for j in 0..k {
         let half = 1 << j;
         let s = U::from(sks_x[j]);
-        for i in 0..half {
-            basis[half + i] = basis[i].mul(&s);
+        let (lo, hi) = basis.split_at_mut(half);
+        for (lo_i, hi_i) in lo.iter().zip(hi[..half].iter_mut()) {
+            *hi_i = lo_i.mul(&s);
         }
     }
 }
@@ -142,7 +143,11 @@ pub fn partial_eval_multilinear<F: BinaryFieldElement>(poly: &mut Vec<F>, evals:
         for i in 0..n {
             let p0 = poly[2 * i];
             let p1 = poly[2 * i + 1];
-            poly[i] = p0.add(&e.mul(&p1.add(&p0)));
+            poly[i] = if p0 == p1 {
+                p0
+            } else {
+                p0.add(&e.mul(&p1.add(&p0)))
+            };
         }
     }
 
@@ -156,9 +161,11 @@ pub fn eq_table_lsb<F: BinaryFieldElement>(rho: &[F]) -> Vec<F> {
     for (j, &r) in rho.iter().enumerate() {
         let half = 1 << j;
         let one_r = F::one().add(&r);
-        for i in 0..half {
-            e[half + i] = e[i].mul(&r);
-            e[i] = e[i].mul(&one_r);
+        let (lo, hi) = e.split_at_mut(half);
+        for (lo_i, hi_i) in lo.iter_mut().zip(hi[..half].iter_mut()) {
+            let v = *lo_i;
+            *hi_i = v.mul(&r);
+            *lo_i = v.mul(&one_r);
         }
     }
     e
@@ -174,11 +181,35 @@ where
 {
     let n = 1usize << rho.len();
     assert_eq!(poly.len() % n, 0);
-    let eq = eq_table_lsb(rho);
+    let mut stack_eq = [U::zero(); 256];
+    let heap_eq: Vec<U>;
+    let eq: &[U] = if rho.len() <= 8 {
+        stack_eq[0] = U::one();
+        for (j, &r) in rho.iter().enumerate() {
+            let half = 1 << j;
+            let one_r = U::one().add(&r);
+            let (lo, hi) = stack_eq.split_at_mut(half);
+            for (lo_i, hi_i) in lo.iter_mut().zip(hi[..half].iter_mut()) {
+                let v = *lo_i;
+                *hi_i = v.mul(&r);
+                *lo_i = v.mul(&one_r);
+            }
+        }
+        &stack_eq[..n]
+    } else {
+        heap_eq = eq_table_lsb(rho);
+        &heap_eq
+    };
+    let zero_t = T::zero();
+    let zero_u = U::zero();
     let row = |r: &[T]| {
-        r.iter()
-            .zip(&eq)
-            .fold(U::zero(), |acc, (&t, e)| acc.add(&U::from(t).mul(e)))
+        r.iter().zip(eq).fold(zero_u, |acc, (&t, &e)| {
+            if t == zero_t || e == zero_u {
+                acc
+            } else {
+                acc.add(&U::from(t).mul(&e))
+            }
+        })
     };
     #[cfg(feature = "parallel")]
     {
@@ -325,13 +356,10 @@ pub fn hash_row<F: BinaryFieldElement>(row: &[F]) -> merkle_tree::Hash {
     // Hash row length for domain separation
     hasher.update((row.len() as u32).to_le_bytes());
 
-    // Hash each element
-    let elem_size = core::mem::size_of::<F>();
-    for elem in row.iter() {
-        let bytes =
-            unsafe { core::slice::from_raw_parts(elem as *const F as *const u8, elem_size) };
-        hasher.update(bytes);
-    }
+    // Hash the contiguous row bytes in a single update call
+    let bytes =
+        unsafe { core::slice::from_raw_parts(row.as_ptr() as *const u8, core::mem::size_of_val(row)) };
+    hasher.update(bytes);
 
     hasher.finalize().into()
 }

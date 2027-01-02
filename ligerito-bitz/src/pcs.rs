@@ -235,8 +235,7 @@ pub fn bitify_matrix(
     let limit = 1u64 << bits_per_elem;
     let mut bits = vec![0u8; l1 * l2];
     let chunk_size = bits_per_elem * l2;
-    let fill_row = |(r, dst): (usize, &mut [u8])| -> Result<(), BitzError> {
-        let src = &f[r * l2..(r + 1) * l2];
+    let fill_row = |(src, dst): (&[u64], &mut [u8])| -> Result<(), BitzError> {
         let mut or_all = 0u64;
         for &v in src {
             or_all |= v;
@@ -278,17 +277,16 @@ pub fn bitify_matrix(
     };
     #[cfg(feature = "parallel")]
     if rows_f * l2 >= 4096 {
-        bits[..rows_f * chunk_size]
-            .par_chunks_mut(chunk_size)
-            .enumerate()
+        f.par_chunks_exact(l2)
+            .zip(bits[..rows_f * chunk_size].par_chunks_exact_mut(chunk_size))
             .try_for_each(fill_row)?;
         return Ok(bits);
     }
-    for (r, dst) in bits[..rows_f * chunk_size]
-        .chunks_mut(chunk_size)
-        .enumerate()
+    for pair in f
+        .chunks_exact(l2)
+        .zip(bits[..rows_f * chunk_size].chunks_exact_mut(chunk_size))
     {
-        fill_row((r, dst))?;
+        fill_row(pair)?;
     }
     Ok(bits)
 }
@@ -300,19 +298,22 @@ pub fn expand_u1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64) -> Vec<u64
     if bits_per_elem == 0 || v1.is_empty() {
         return u1;
     }
+    let active = v1.len() * bits_per_elem;
     let q128 = q as u128;
-    for (r, &vr) in v1.iter().enumerate() {
+    for (&vr, dst) in v1
+        .iter()
+        .zip(u1[..active].chunks_exact_mut(bits_per_elem))
+    {
         let mut u = if vr < q { vr } else { vr % q };
-        let base = r * bits_per_elem;
-        u1[base] = u;
-        for b in 1..bits_per_elem {
+        dst[0] = u;
+        for slot in &mut dst[1..bits_per_elem] {
             let doubled = (u as u128) << 1;
             u = if doubled >= q128 {
                 (doubled - q128) as u64
             } else {
                 doubled as u64
             };
-            u1[base + b] = u;
+            *slot = u;
         }
     }
     u1
@@ -341,8 +342,7 @@ fn fill_y_from_v1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64, y: &mut V
     // Exact because `ord(g) = 2^128 - 1 = u128::MAX`, so `g^{u128::MAX - q} = g^{-q}`.
     let g_neg_q = pow_g(u128::MAX - q128);
 
-    let fill_row = |(r, dst): (usize, &mut [F])| {
-        let vr = v1[r];
+    let fill_row = |(&vr, dst): (&u64, &mut [F])| {
         let mut u = if vr < q { vr } else { vr % q };
         let mut cur_y = pow_g(u as u128);
         dst[0] = cur_y;
@@ -361,14 +361,13 @@ fn fill_y_from_v1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64, y: &mut V
 
     #[cfg(feature = "parallel")]
     if v1.len() >= 64 {
-        y[..active]
-            .par_chunks_mut(bits_per_elem)
-            .enumerate()
+        v1.par_iter()
+            .zip(y[..active].par_chunks_exact_mut(bits_per_elem))
             .for_each(fill_row);
         return;
     }
-    for (r, dst) in y[..active].chunks_mut(bits_per_elem).enumerate() {
-        fill_row((r, dst));
+    for pair in v1.iter().zip(y[..active].chunks_exact_mut(bits_per_elem)) {
+        fill_row(pair);
     }
 }
 
@@ -425,8 +424,7 @@ fn fill_u1_and_y_from_v1(
     // Exact because `ord(g) = 2^128 - 1 = u128::MAX`, so `g^{u128::MAX - q} = g^{-q}`.
     let g_neg_q = pow_g(u128::MAX - q128);
 
-    let fill_row = |(r, (dst_u, dst_y)): (usize, (&mut [u64], &mut [F]))| {
-        let vr = v1[r];
+    let fill_row = |(&vr, (dst_u, dst_y)): (&u64, (&mut [u64], &mut [F]))| {
         let mut u = if vr < q { vr } else { vr % q };
         let mut cur_y = pow_g(u as u128);
         dst_u[0] = u;
@@ -450,19 +448,21 @@ fn fill_u1_and_y_from_v1(
 
     #[cfg(feature = "parallel")]
     if v1.len() >= 64 {
-        u1[..active]
-            .par_chunks_mut(bits_per_elem)
-            .zip(y[..active].par_chunks_mut(bits_per_elem))
-            .enumerate()
+        v1.par_iter()
+            .zip(
+                u1[..active]
+                    .par_chunks_exact_mut(bits_per_elem)
+                    .zip(y[..active].par_chunks_exact_mut(bits_per_elem)),
+            )
             .for_each(fill_row);
         return;
     }
-    for (r, pair) in u1[..active]
-        .chunks_mut(bits_per_elem)
-        .zip(y[..active].chunks_mut(bits_per_elem))
-        .enumerate()
-    {
-        fill_row((r, pair));
+    for pair in v1.iter().zip(
+        u1[..active]
+            .chunks_exact_mut(bits_per_elem)
+            .zip(y[..active].chunks_exact_mut(bits_per_elem)),
+    ) {
+        fill_row(pair);
     }
 }
 
@@ -737,14 +737,17 @@ impl BitzPcs {
                             .par_chunks_mut(chunk_cols)
                             .zip(g_mu_buf.par_chunks_mut(chunk_cols))
                             .zip(mu_buf.par_chunks_mut(chunk_cols * 16))
+                            .zip(cl.v2.par_chunks(chunk_cols))
                             .enumerate()
-                            .map(|(chunk_idx, ((mu_chunk, g_chunk), bytes_chunk))| {
+                            .map(|(chunk_idx, (((mu_chunk, g_chunk), bytes_chunk), v2_chunk))| {
                                 let c0 = chunk_idx * chunk_cols;
                                 let cw = mu_chunk.len();
-                                for (i, &ui) in u1_buf[..active_rows].iter().enumerate() {
+                                for (&ui, row_full) in u1_buf[..active_rows]
+                                    .iter()
+                                    .zip(bits[..active_rows * l2].chunks_exact(l2))
+                                {
                                     if ui != 0 {
-                                        let row_start = i * l2 + c0;
-                                        let row = &bits[row_start..row_start + cw];
+                                        let row = &row_full[c0..c0 + cw];
                                         for (a, &b) in mu_chunk.iter_mut().zip(row) {
                                             let mask = 0u64.wrapping_sub((b & 1) as u64);
                                             *a += (ui & mask) as u128;
@@ -752,16 +755,17 @@ impl BitzPcs {
                                     }
                                 }
                                 let mut local_check = 0u64;
-                                for k in 0..cw {
-                                    let m = mu_chunk[k];
+                                for (((&m, g_out), byte_out), &v2j) in mu_chunk
+                                    .iter()
+                                    .zip(g_chunk.iter_mut())
+                                    .zip(bytes_chunk.chunks_exact_mut(16))
+                                    .zip(v2_chunk.iter())
+                                {
                                     let s_mod = fm.reduce_u128(m);
-                                    local_check = fm.add(
-                                        local_check,
-                                        fm.mul(s_mod, fm.reduce_u64(cl.v2[c0 + k])),
-                                    );
-                                    g_chunk[k] = pow_g(m);
-                                    bytes_chunk[k * 16..(k + 1) * 16]
-                                        .copy_from_slice(&m.to_le_bytes());
+                                    local_check =
+                                        fm.add(local_check, fm.mul(s_mod, fm.reduce_u64(v2j)));
+                                    *g_out = pow_g(m);
+                                    byte_out.copy_from_slice(&m.to_le_bytes());
                                 }
                                 local_check
                             })
@@ -796,9 +800,11 @@ impl BitzPcs {
                                     },
                                 );
                         } else {
-                            for (i, &ui) in u1_buf[..active_rows].iter().enumerate() {
+                            for (&ui, row) in u1_buf[..active_rows]
+                                .iter()
+                                .zip(bits[..active_rows * l2].chunks_exact(l2))
+                            {
                                 if ui != 0 {
-                                    let row = &bits[i * l2..(i + 1) * l2];
                                     for (a, &b) in col_mu.iter_mut().zip(row) {
                                         let mask = 0u64.wrapping_sub((b & 1) as u64);
                                         *a += (ui & mask) as u128;
@@ -809,20 +815,26 @@ impl BitzPcs {
                         drop(p);
                         let _p_g = prof::start("claim: check_mu + pow_g(col_mu)");
                         let mut local_check = 0u64;
-                        for (j, &m) in col_mu.iter().enumerate() {
+                        for (((&m, g_out), byte_out), &v2j) in col_mu
+                            .iter()
+                            .zip(g_mu_buf.iter_mut())
+                            .zip(mu_buf.chunks_exact_mut(16))
+                            .zip(cl.v2.iter())
+                        {
                             let s_mod = fm.reduce_u128(m);
-                            local_check =
-                                fm.add(local_check, fm.mul(s_mod, fm.reduce_u64(cl.v2[j])));
-                            g_mu_buf[j] = pow_g(m);
-                            mu_buf[j * 16..(j + 1) * 16].copy_from_slice(&m.to_le_bytes());
+                            local_check = fm.add(local_check, fm.mul(s_mod, fm.reduce_u64(v2j)));
+                            *g_out = pow_g(m);
+                            byte_out.copy_from_slice(&m.to_le_bytes());
                         }
                         local_check
                     };
                     #[cfg(not(feature = "parallel"))]
                     let check_mu = {
-                        for (i, &ui) in u1_buf[..active_rows].iter().enumerate() {
+                        for (&ui, row) in u1_buf[..active_rows]
+                            .iter()
+                            .zip(bits[..active_rows * l2].chunks_exact(l2))
+                        {
                             if ui != 0 {
-                                let row = &bits[i * l2..(i + 1) * l2];
                                 for (a, &b) in col_mu.iter_mut().zip(row) {
                                     let mask = 0u64.wrapping_sub((b & 1) as u64);
                                     *a += (ui & mask) as u128;
@@ -832,12 +844,16 @@ impl BitzPcs {
                         drop(p);
                         let _p_g = prof::start("claim: check_mu + pow_g(col_mu)");
                         let mut local_check = 0u64;
-                        for (j, &m) in col_mu.iter().enumerate() {
+                        for (((&m, g_out), byte_out), &v2j) in col_mu
+                            .iter()
+                            .zip(g_mu_buf.iter_mut())
+                            .zip(mu_buf.chunks_exact_mut(16))
+                            .zip(cl.v2.iter())
+                        {
                             let s_mod = fm.reduce_u128(m);
-                            local_check =
-                                fm.add(local_check, fm.mul(s_mod, fm.reduce_u64(cl.v2[j])));
-                            g_mu_buf[j] = pow_g(m);
-                            mu_buf[j * 16..(j + 1) * 16].copy_from_slice(&m.to_le_bytes());
+                            local_check = fm.add(local_check, fm.mul(s_mod, fm.reduce_u64(v2j)));
+                            *g_out = pow_g(m);
+                            byte_out.copy_from_slice(&m.to_le_bytes());
                         }
                         local_check
                     };
@@ -1072,15 +1088,80 @@ impl BitzPcs {
                     let fm = FastMod64::new(cl.q);
                     let max_col_mu = ((cl.q - 1) as u128) * (l1 as u128);
                     mu_buf.resize(proof.l2 * 16, 0);
-                    let mut outer = 0u64;
-                    for (j, &mj) in op.col_mu.iter().enumerate() {
-                        if mj > max_col_mu {
-                            return None;
+                    g_mu_buf.resize(proof.l2, F::zero());
+                    #[cfg(feature = "parallel")]
+                    let outer: u64 = if proof.l2 >= 128 {
+                        const VERIFY_CHUNK: usize = 64;
+                        op.col_mu
+                            .par_chunks(VERIFY_CHUNK)
+                            .zip(cl.v2.par_chunks(VERIFY_CHUNK))
+                            .zip(g_mu_buf.par_chunks_mut(VERIFY_CHUNK))
+                            .zip(mu_buf.par_chunks_mut(VERIFY_CHUNK * 16))
+                            .try_fold(
+                                || 0u64,
+                                |mut local_outer, (((mu_c, v2_c), g_c), bytes_c)| {
+                                    for (((&mj, &v2j), g_out), byte_out) in mu_c
+                                        .iter()
+                                        .zip(v2_c.iter())
+                                        .zip(g_c.iter_mut())
+                                        .zip(bytes_c.chunks_exact_mut(16))
+                                    {
+                                        if mj > max_col_mu {
+                                            return None;
+                                        }
+                                        let mj_mod = fm.reduce_u128(mj);
+                                        local_outer = fm.add(
+                                            local_outer,
+                                            fm.mul(mj_mod, fm.reduce_u64(v2j)),
+                                        );
+                                        *g_out = pow_g(mj);
+                                        byte_out.copy_from_slice(&mj.to_le_bytes());
+                                    }
+                                    Some(local_outer)
+                                },
+                            )
+                            .try_reduce(|| 0u64, |a, b| Some(fm.add(a, b)))?
+                    } else {
+                        let mut local_outer = 0u64;
+                        for (((&mj, &v2j), g_out), byte_out) in op
+                            .col_mu
+                            .iter()
+                            .zip(cl.v2.iter())
+                            .zip(g_mu_buf.iter_mut())
+                            .zip(mu_buf.chunks_exact_mut(16))
+                        {
+                            if mj > max_col_mu {
+                                return None;
+                            }
+                            let mj_mod = fm.reduce_u128(mj);
+                            local_outer =
+                                fm.add(local_outer, fm.mul(mj_mod, fm.reduce_u64(v2j)));
+                            *g_out = pow_g(mj);
+                            byte_out.copy_from_slice(&mj.to_le_bytes());
                         }
-                        let mj_mod = fm.reduce_u128(mj);
-                        outer = fm.add(outer, fm.mul(mj_mod, fm.reduce_u64(cl.v2[j])));
-                        mu_buf[j * 16..(j + 1) * 16].copy_from_slice(&mj.to_le_bytes());
-                    }
+                        local_outer
+                    };
+                    #[cfg(not(feature = "parallel"))]
+                    let outer: u64 = {
+                        let mut local_outer = 0u64;
+                        for (((&mj, &v2j), g_out), byte_out) in op
+                            .col_mu
+                            .iter()
+                            .zip(cl.v2.iter())
+                            .zip(g_mu_buf.iter_mut())
+                            .zip(mu_buf.chunks_exact_mut(16))
+                        {
+                            if mj > max_col_mu {
+                                return None;
+                            }
+                            let mj_mod = fm.reduce_u128(mj);
+                            local_outer =
+                                fm.add(local_outer, fm.mul(mj_mod, fm.reduce_u64(v2j)));
+                            *g_out = pow_g(mj);
+                            byte_out.copy_from_slice(&mj.to_le_bytes());
+                        }
+                        local_outer
+                    };
                     if outer != fm.reduce_u64(cl.mu) {
                         return None;
                     }
@@ -1094,22 +1175,6 @@ impl BitzPcs {
                     );
 
                     fill_y_from_v1(&cl.v1, proof.bits_per_elem, l1, cl.q, &mut y_buf);
-                    g_mu_buf.resize(proof.l2, F::zero());
-                    #[cfg(feature = "parallel")]
-                    if proof.l2 >= 128 {
-                        op.col_mu
-                            .par_iter()
-                            .zip(g_mu_buf.par_iter_mut())
-                            .for_each(|(&m, out)| *out = pow_g(m));
-                    } else {
-                        for (&m, out) in op.col_mu.iter().zip(g_mu_buf.iter_mut()) {
-                            *out = pow_g(m);
-                        }
-                    }
-                    #[cfg(not(feature = "parallel"))]
-                    for (&m, out) in op.col_mu.iter().zip(g_mu_buf.iter_mut()) {
-                        *out = pow_g(m);
-                    }
 
                     fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
                     let red = verify_batched_grand_product(&op.gkr, &y_buf, &g_mu_buf, fs)?;
@@ -1290,10 +1355,8 @@ pub fn eval_poly_mod(poly: &[u64], alpha: u64, q: u64) -> u64 {
     let fm = FastMod64::new(q);
     let alpha_r = fm.reduce_u64(alpha);
     let mut acc = 0u64;
-    let mut p = 1u64;
-    for &c in poly {
-        acc = fm.add(acc, fm.mul(fm.reduce_u64(c), p));
-        p = fm.mul(p, alpha_r);
+    for &c in poly.iter().rev() {
+        acc = fm.add(fm.mul(acc, alpha_r), fm.reduce_u64(c));
     }
     acc
 }
@@ -1309,14 +1372,17 @@ pub fn negacyclic_mul_mod(a: &[u64], b: &[u64], q: u64) -> Vec<u64> {
     let mut out = vec![0u64; n];
     for (i, &ai_raw) in a.iter().enumerate() {
         let ai = fm.reduce_u64(ai_raw);
-        let split = n - i;
-        for (j, &bj_raw) in b[..split].iter().enumerate() {
-            let prod = fm.mul(ai, fm.reduce_u64(bj_raw));
-            out[i + j] = fm.add(out[i + j], prod);
+        if ai == 0 {
+            continue;
         }
-        for (k, &bj_raw) in b[split..].iter().enumerate() {
+        let split = n - i;
+        for (dst, &bj_raw) in out[i..].iter_mut().zip(&b[..split]) {
             let prod = fm.mul(ai, fm.reduce_u64(bj_raw));
-            out[k] = fm.sub(out[k], prod);
+            *dst = fm.add(*dst, prod);
+        }
+        for (dst, &bj_raw) in out[..i].iter_mut().zip(&b[split..]) {
+            let prod = fm.mul(ai, fm.reduce_u64(bj_raw));
+            *dst = fm.sub(*dst, prod);
         }
     }
     out

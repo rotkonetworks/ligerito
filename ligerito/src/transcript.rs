@@ -313,8 +313,8 @@ impl Blake3Transcript {
 
     #[inline]
     fn compress_block(&mut self, len: usize, extra_flags: u32) {
-        for b in &mut self.buf[len..] {
-            *b = 0;
+        if len < 64 {
+            self.buf[len..].fill(0);
         }
         let words = b3_words_64(&self.buf);
         let flags = if self.block_counter == 0 {
@@ -331,7 +331,7 @@ impl Blake3Transcript {
     /// Absorb raw bytes into the BLAKE3 sponge.
     #[inline]
     pub fn observe_bytes(&mut self, mut data: &[u8]) {
-        while !data.is_empty() {
+        if self.buf_len > 0 && !data.is_empty() {
             let space = 64 - self.buf_len;
             let take = space.min(data.len());
             self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
@@ -340,6 +340,24 @@ impl Blake3Transcript {
             if self.buf_len == 64 {
                 self.compress_block(64, 0);
             }
+        }
+        while data.len() >= 64 {
+            let (block, rest) = data.split_at(64);
+            let block_arr: &[u8; 64] = block.try_into().expect("slice length is 64");
+            let words = b3_words_64(block_arr);
+            let flags = if self.block_counter == 0 {
+                B3_FLAG_CHUNK_START
+            } else {
+                0
+            };
+            let st = b3_compress(&self.cv, &words, self.block_counter, 64, flags);
+            self.cv = [st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]];
+            self.block_counter += 1;
+            data = rest;
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
         }
     }
 
@@ -350,9 +368,10 @@ impl Blake3Transcript {
 
     /// Ratchet the sponge state into a domain-separated 32-byte chaining value for squeezing.
     fn ratchet_cv(&mut self) -> [u32; 8] {
-        let mut tmp_buf = [0u8; 64];
-        tmp_buf[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
-        let words = b3_words_64(&tmp_buf);
+        if self.buf_len < 64 {
+            self.buf[self.buf_len..].fill(0);
+        }
+        let words = b3_words_64(&self.buf);
         let st = b3_compress(
             &self.cv,
             &words,
@@ -627,14 +646,18 @@ impl Sha256Transcript {
         transcript
     }
 
+    #[inline]
+    fn squeeze_block(&mut self) -> [u8; 32] {
+        self.hasher.update(self.counter.to_le_bytes());
+        self.counter += 1;
+        self.hasher.clone().finalize().into()
+    }
+
     /// Squeeze deterministic bytes from the transcript.
     /// Uses pure SHA256 expansion - no external RNG dependencies.
     /// This ensures identical output on native, WASM, and all platforms.
     fn squeeze_bytes(&mut self, count: usize) -> Vec<u8> {
-        self.hasher.update(self.counter.to_le_bytes());
-        self.counter += 1;
-
-        let digest = self.hasher.clone().finalize();
+        let digest = self.squeeze_block();
 
         if count <= 32 {
             digest[..count].to_vec()
@@ -644,9 +667,7 @@ impl Sha256Transcript {
             result.extend_from_slice(&digest[..]);
 
             while result.len() < count {
-                self.hasher.update(self.counter.to_le_bytes());
-                self.counter += 1;
-                let digest = self.hasher.clone().finalize();
+                let digest = self.squeeze_block();
                 let needed = count - result.len();
                 result.extend_from_slice(&digest[..needed.min(32)]);
             }
@@ -696,16 +717,21 @@ impl Transcript for Sha256Transcript {
     }
 
     fn get_challenge<F: BinaryFieldElement>(&mut self) -> F {
+        let n = core::mem::size_of::<F>();
+        if n <= 32 {
+            let block = self.squeeze_block();
+            return elem_from_le_bytes(&block[..n]);
+        }
         // Use deterministic squeeze_bytes for cross-platform compatibility
-        let bytes = self.squeeze_bytes(core::mem::size_of::<F>());
+        let bytes = self.squeeze_bytes(n);
         elem_from_le_bytes(&bytes)
     }
 
     fn get_query(&mut self, max: usize) -> usize {
-        // Use deterministic squeeze_bytes for cross-platform compatibility
-        let bytes = self.squeeze_bytes(8);
+        // Use deterministic stack-allocated squeeze_block for cross-platform compatibility
+        let block = self.squeeze_block();
         let value = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
         ]);
 
         if self.julia_compatible {
@@ -784,24 +810,60 @@ impl Blake2bTranscript {
 
     /// Absorb data into the transcript state
     fn absorb(&mut self, label: &[u8], data: &[u8]) {
-        let mut input = Vec::with_capacity(self.state.len() + label.len() + 8 + data.len());
-        input.extend_from_slice(&self.state);
-        input.extend_from_slice(label);
-        input.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        input.extend_from_slice(data);
-        self.state = Self::hash(&input);
+        #[cfg(feature = "std")]
+        {
+            use blake2::digest::consts::U32;
+            use blake2::{Blake2b, Digest};
+            type Blake2b256 = Blake2b<U32>;
+            let mut hasher = Blake2b256::new();
+            hasher.update(&self.state);
+            hasher.update(label);
+            hasher.update((data.len() as u64).to_le_bytes());
+            hasher.update(data);
+            let hash = hasher.finalize();
+            self.state.copy_from_slice(&hash);
+        }
+
+        #[cfg(not(feature = "std"))]
+        {
+            let mut input = Vec::with_capacity(self.state.len() + label.len() + 8 + data.len());
+            input.extend_from_slice(&self.state);
+            input.extend_from_slice(label);
+            input.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            input.extend_from_slice(data);
+            self.state = Self::hash(&input);
+        }
     }
 
     /// Squeeze challenge bytes from the transcript
     fn squeeze(&mut self, label: &[u8]) -> [u8; 32] {
-        let mut input = Vec::with_capacity(self.state.len() + 9 + label.len() + 4);
-        input.extend_from_slice(&self.state);
-        input.extend_from_slice(b"challenge");
-        input.extend_from_slice(label);
-        input.extend_from_slice(&self.counter.to_le_bytes());
-        self.counter += 1;
-        self.state = Self::hash(&input);
-        self.state
+        #[cfg(feature = "std")]
+        {
+            use blake2::digest::consts::U32;
+            use blake2::{Blake2b, Digest};
+            type Blake2b256 = Blake2b<U32>;
+            let mut hasher = Blake2b256::new();
+            hasher.update(&self.state);
+            hasher.update(b"challenge");
+            hasher.update(label);
+            hasher.update(self.counter.to_le_bytes());
+            self.counter += 1;
+            let hash = hasher.finalize();
+            self.state.copy_from_slice(&hash);
+            self.state
+        }
+
+        #[cfg(not(feature = "std"))]
+        {
+            let mut input = Vec::with_capacity(self.state.len() + 9 + label.len() + 4);
+            input.extend_from_slice(&self.state);
+            input.extend_from_slice(b"challenge");
+            input.extend_from_slice(label);
+            input.extend_from_slice(&self.counter.to_le_bytes());
+            self.counter += 1;
+            self.state = Self::hash(&input);
+            self.state
+        }
     }
 }
 

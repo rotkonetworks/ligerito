@@ -194,7 +194,11 @@ fn build_row_w_table(g_pows: &[F; 128]) -> [[F; 256]; 16] {
 /// Evaluate `sum_{m=0..128} gamma^m * bit_m(x)` via 16 byte lookups and a 4-deep XOR tree.
 #[inline(always)]
 fn eval_row_w(row_w_tbl: &[[F; 256]; 16], x: F) -> F {
-    let b = val(x).to_le_bytes();
+    let v = val(x);
+    if v == 0 {
+        return F::zero();
+    }
+    let b = v.to_le_bytes();
     let t0 = row_w_tbl[0][b[0] as usize].add(&row_w_tbl[1][b[1] as usize]);
     let t1 = row_w_tbl[2][b[2] as usize].add(&row_w_tbl[3][b[3] as usize]);
     let t2 = row_w_tbl[4][b[4] as usize].add(&row_w_tbl[5][b[5] as usize]);
@@ -235,9 +239,10 @@ pub fn ring_switch_claim(
     }
     let mut a_pows = Vec::with_capacity(cols_packed);
     let mut cur_a = F::one();
-    for _ in 0..cols_packed {
-        a_pows.push(cur_a);
+    a_pows.push(cur_a);
+    for _ in 1..cols_packed {
         cur_a = cur_a.mul(&alpha);
+        a_pows.push(cur_a);
     }
 
     let row_w_tbl = build_row_w_table(&g_pows);
@@ -257,17 +262,13 @@ pub fn ring_switch_claim(
         out
     } else {
         let mut out = Vec::with_capacity(l1);
-        for &zi in z {
-            out.push(eval_row_w(&row_w_tbl, zi));
-        }
+        out.extend(z.iter().map(|&zi| eval_row_w(&row_w_tbl, zi)));
         out
     };
     #[cfg(not(feature = "parallel"))]
     let row_w: Vec<F> = {
         let mut out = Vec::with_capacity(l1);
-        for &zi in z {
-            out.push(eval_row_w(&row_w_tbl, zi));
-        }
+        out.extend(z.iter().map(|&zi| eval_row_w(&row_w_tbl, zi)));
         out
     };
 
@@ -277,19 +278,13 @@ pub fn ring_switch_claim(
     //     = sum_{b=0..32} lift(e_b) * eval_row_w(&row_w_tbl, c[32*k + b])
     // Reusing `row_w_tbl` reduces per-column GF(2^128) muls from 129 to <= 32 (31 for k == 0).
     let lb = lifted_basis();
-    let compute_col_val = |k: usize, ak: F| -> F {
-        let col_c = &c[k * 32..(k + 1) * 32];
-        let mut inner = if val(col_c[0]) != 0 {
-            eval_row_w(&row_w_tbl, col_c[0])
-        } else {
-            F::zero()
-        };
-        for b in 1..32 {
-            let cb = col_c[b];
+    let compute_col_val = |k: usize, ak: F, col_c: &[F]| -> F {
+        let mut inner = eval_row_w(&row_w_tbl, col_c[0]);
+        for (&cb, &lbb) in col_c[1..].iter().zip(&lb[1..]) {
             if val(cb) != 0 {
                 let w = eval_row_w(&row_w_tbl, cb);
                 if val(w) != 0 {
-                    inner = inner.add(&w.mul(&lb[b]));
+                    inner = inner.add(&w.mul(&lbb));
                 }
             }
         }
@@ -306,20 +301,27 @@ pub fn ring_switch_claim(
     let value: F = if cols_packed >= 32 {
         a_pows
             .par_iter()
+            .zip(c.par_chunks_exact(32))
             .enumerate()
-            .map(|(k, &ak)| compute_col_val(k, ak))
+            .map(|(k, (&ak, col_c))| compute_col_val(k, ak, col_c))
             .reduce(F::zero, |acc, x| acc.add(&x))
     } else {
         a_pows
             .iter()
+            .zip(c.chunks_exact(32))
             .enumerate()
-            .fold(F::zero(), |acc, (k, &ak)| acc.add(&compute_col_val(k, ak)))
+            .fold(F::zero(), |acc, (k, (&ak, col_c))| {
+                acc.add(&compute_col_val(k, ak, col_c))
+            })
     };
     #[cfg(not(feature = "parallel"))]
     let value: F = a_pows
         .iter()
+        .zip(c.chunks_exact(32))
         .enumerate()
-        .fold(F::zero(), |acc, (k, &ak)| acc.add(&compute_col_val(k, ak)));
+        .fold(F::zero(), |acc, (k, (&ak, col_c))| {
+            acc.add(&compute_col_val(k, ak, col_c))
+        });
 
     LinearClaim::outer_product(row_w, a_pows, value)
 }

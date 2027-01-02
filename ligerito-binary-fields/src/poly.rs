@@ -18,26 +18,32 @@ macro_rules! impl_binary_poly {
         unsafe impl bytemuck::Zeroable for $name {}
 
         impl $name {
+            #[inline(always)]
             pub const fn new(val: $value_type) -> Self {
                 Self(val)
             }
 
+            #[inline(always)]
             pub fn value(&self) -> $value_type {
                 self.0
             }
 
+            #[inline(always)]
             pub fn shl(&self, n: u32) -> Self {
                 Self(self.0 << n)
             }
 
+            #[inline(always)]
             pub fn shr(&self, n: u32) -> Self {
                 Self(self.0 >> n)
             }
 
+            #[inline(always)]
             pub fn leading_zeros(&self) -> u32 {
                 self.0.leading_zeros()
             }
 
+            #[inline(always)]
             #[allow(dead_code)]
             pub fn split(&self) -> (Self, Self) {
                 let half_bits = core::mem::size_of::<$value_type>() * 4;
@@ -51,37 +57,45 @@ macro_rules! impl_binary_poly {
         impl BinaryPolynomial for $name {
             type Value = $value_type;
 
+            #[inline(always)]
             fn zero() -> Self {
                 Self(0)
             }
 
+            #[inline(always)]
             fn one() -> Self {
                 Self(1)
             }
 
+            #[inline(always)]
             fn from_value(val: u64) -> Self {
                 Self(val as $value_type)
             }
 
+            #[inline(always)]
             fn value(&self) -> Self::Value {
                 self.0
             }
 
+            #[inline(always)]
             fn add(&self, other: &Self) -> Self {
                 Self(self.0 ^ other.0)
             }
 
+            #[inline(always)]
             fn mul(&self, other: &Self) -> Self {
-                // constant-time carryless multiplication
+                // constant-time carryless multiplication using incremental shifts
+                // (avoids per-iteration variable shifts on scalar/WASM32 targets)
                 let mut result = 0 as $value_type;
-                let a = self.0;
-                let b = other.0;
+                let mut a = self.0;
+                let mut b = other.0;
                 let bits = core::mem::size_of::<$value_type>() * 8;
 
-                for i in 0..bits {
-                    // constant-time conditional xor
-                    let mask = (0 as $value_type).wrapping_sub((b >> i) & 1);
-                    result ^= a.wrapping_shl(i as u32) & mask;
+                for _ in 0..bits {
+                    let mask = (0 as $value_type).wrapping_sub(b & 1);
+                    result ^= a & mask;
+                    a <<= 1;
+                    b >>= 1;
                 }
 
                 Self(result)
@@ -115,6 +129,7 @@ macro_rules! impl_binary_poly {
         }
 
         impl From<$value_type> for $name {
+            #[inline(always)]
             fn from(val: $value_type) -> Self {
                 Self(val)
             }
@@ -141,26 +156,32 @@ unsafe impl bytemuck::Pod for BinaryPoly64 {}
 unsafe impl bytemuck::Zeroable for BinaryPoly64 {}
 
 impl BinaryPoly64 {
+    #[inline(always)]
     pub const fn new(val: u64) -> Self {
         Self(val)
     }
 
+    #[inline(always)]
     pub fn value(&self) -> u64 {
         self.0
     }
 
+    #[inline(always)]
     pub fn shl(&self, n: u32) -> Self {
         Self(self.0 << n)
     }
 
+    #[inline(always)]
     pub fn shr(&self, n: u32) -> Self {
         Self(self.0 >> n)
     }
 
+    #[inline(always)]
     pub fn leading_zeros(&self) -> u32 {
         self.0.leading_zeros()
     }
 
+    #[inline(always)]
     pub fn split(&self) -> (BinaryPoly32, BinaryPoly32) {
         let lo = BinaryPoly32::new(self.0 as u32);
         let hi = BinaryPoly32::new((self.0 >> 32) as u32);
@@ -171,26 +192,32 @@ impl BinaryPoly64 {
 impl BinaryPolynomial for BinaryPoly64 {
     type Value = u64;
 
+    #[inline(always)]
     fn zero() -> Self {
         Self(0)
     }
 
+    #[inline(always)]
     fn one() -> Self {
         Self(1)
     }
 
+    #[inline(always)]
     fn from_value(val: u64) -> Self {
         Self(val)
     }
 
+    #[inline(always)]
     fn value(&self) -> Self::Value {
         self.0
     }
 
+    #[inline(always)]
     fn add(&self, other: &Self) -> Self {
         Self(self.0 ^ other.0)
     }
 
+    #[inline(always)]
     fn mul(&self, other: &Self) -> Self {
         use crate::simd::carryless_mul_64;
         carryless_mul_64(*self, *other).truncate_to_64()
@@ -221,6 +248,7 @@ impl BinaryPolynomial for BinaryPoly64 {
 }
 
 impl From<u64> for BinaryPoly64 {
+    #[inline(always)]
     fn from(val: u64) -> Self {
         Self(val)
     }
@@ -241,29 +269,35 @@ unsafe impl bytemuck::Pod for BinaryPoly128 {}
 unsafe impl bytemuck::Zeroable for BinaryPoly128 {}
 
 impl BinaryPoly128 {
+    #[inline(always)]
     pub const fn new(val: u128) -> Self {
         Self(val)
     }
 
+    #[inline(always)]
     pub fn value(&self) -> u128 {
         self.0
     }
 
+    #[inline(always)]
     pub fn truncate_to_64(&self) -> BinaryPoly64 {
         BinaryPoly64::new(self.0 as u64)
     }
 
+    #[inline(always)]
     pub fn split(&self) -> (BinaryPoly64, BinaryPoly64) {
         let lo = BinaryPoly64::new(self.0 as u64);
         let hi = BinaryPoly64::new((self.0 >> 64) as u64);
         (hi, lo)
     }
 
+    #[inline(always)]
     pub fn leading_zeros(&self) -> u32 {
         self.0.leading_zeros()
     }
 
     // full 128x128 -> 256 bit multiplication
+    #[inline(always)]
     pub fn mul_full(&self, other: &Self) -> BinaryPoly256 {
         use crate::simd::carryless_mul_128_full;
         carryless_mul_128_full(*self, *other)
@@ -273,26 +307,32 @@ impl BinaryPoly128 {
 impl BinaryPolynomial for BinaryPoly128 {
     type Value = u128;
 
+    #[inline(always)]
     fn zero() -> Self {
         Self(0)
     }
 
+    #[inline(always)]
     fn one() -> Self {
         Self(1)
     }
 
+    #[inline(always)]
     fn from_value(val: u64) -> Self {
         Self(val as u128)
     }
 
+    #[inline(always)]
     fn value(&self) -> Self::Value {
         self.0
     }
 
+    #[inline(always)]
     fn add(&self, other: &Self) -> Self {
         Self(self.0 ^ other.0)
     }
 
+    #[inline(always)]
     fn mul(&self, other: &Self) -> Self {
         use crate::simd::carryless_mul_128;
         carryless_mul_128(*self, *other)
@@ -323,6 +363,7 @@ impl BinaryPolynomial for BinaryPoly128 {
 }
 
 impl From<u128> for BinaryPoly128 {
+    #[inline(always)]
     fn from(val: u128) -> Self {
         Self(val)
     }

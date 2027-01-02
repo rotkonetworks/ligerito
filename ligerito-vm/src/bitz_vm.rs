@@ -545,6 +545,14 @@ fn select_queries(
 }
 
 fn absorb_f(fs: &mut FiatShamir, label: &[u8], xs: &[F]) {
+    if xs.len() <= 4 {
+        let mut buf = [0u8; 64];
+        for (i, x) in xs.iter().enumerate() {
+            buf[i * 16..(i + 1) * 16].copy_from_slice(&val(*x).to_le_bytes());
+        }
+        fs.absorb_bytes(label, &buf[..xs.len() * 16]);
+        return;
+    }
     let mut b = Vec::with_capacity(16 * xs.len());
     for x in xs {
         b.extend_from_slice(&val(*x).to_le_bytes());
@@ -3078,18 +3086,18 @@ fn build_cm2_elems(
     let mut e = vec![F::zero(); lay.num_f_elems];
 
     // Interface copies from cm_1 (monomial-basis lift).
-    let get_if = |slot: usize, t: usize| fe(f_int[if_col(slot) * l2 + t] as u128);
     for slot in 0..NUM_IF {
-        for t in 0..l2 {
-            e[lay.if_off + slot * l2 + t] = get_if(slot, t);
+        let src = &f_int[if_col(slot) * l2..][..l2];
+        let dst = &mut e[lay.if_off + slot * l2..][..l2];
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d = fe(s as u128);
         }
     }
+    let get_if = |slot: usize, t: usize| fe(f_int[if_col(slot) * l2 + t] as u128);
 
     // Default unused padded slots to 1.
-    for k in 0..m {
-        e[lay.ws_f_off + k] = F::one();
-        e[lay.rs_f_off + k] = F::one();
-    }
+    e[lay.ws_f_off..lay.ws_f_off + m].fill(F::one());
+    e[lay.rs_f_off..lay.rs_f_off + m].fill(F::one());
 
     // 1. State handoff.
     e[lay.ws_f_off + lay.st_off] = fp_state(
@@ -4218,13 +4226,12 @@ pub fn prove_vm_bitz_with_rate_profiled(
                                 b_pows[i] = b_pows[i - 1].mul(&batch_if);
                             }
                             let p = prof::start("cm2: interface claims+weights");
-                            let mut if_col_claims = Vec::with_capacity(l2);
-                            for t in 0..l2 {
-                                let mut acc = F::zero();
-                                for s in 0..NUM_IF {
-                                    acc = acc.add(&b_pows[s].mul(&e[lay.if_off + s * l2 + t]));
+                            let mut if_col_claims = vec![F::zero(); l2];
+                            for (s, &bp) in b_pows.iter().enumerate() {
+                                let src = &e[lay.if_off + s * l2..][..l2];
+                                for (acc, &val_f) in if_col_claims.iter_mut().zip(src.iter()) {
+                                    *acc = acc.add(&bp.mul(&val_f));
                                 }
-                                if_col_claims.push(acc);
                             }
                             absorb_f(fs2, b"bitz-vm-if-cc", &if_col_claims);
                             let r_if_lane: Vec<F> = (0..r2).map(|_| chal(fs2)).collect();
@@ -4628,13 +4635,12 @@ pub async fn prove_vm_bitz_with_rate_webgpu_profiled_async(
                             for i in 1..NUM_IF {
                                 b_pows[i] = b_pows[i - 1].mul(&batch_if);
                             }
-                            let mut if_col_claims = Vec::with_capacity(l2);
-                            for t in 0..l2 {
-                                let mut acc = F::zero();
-                                for s in 0..NUM_IF {
-                                    acc = acc.add(&b_pows[s].mul(&e[lay_ref.if_off + s * l2 + t]));
+                            let mut if_col_claims = vec![F::zero(); l2];
+                            for (s, &bp) in b_pows.iter().enumerate() {
+                                let src = &e[lay_ref.if_off + s * l2..][..l2];
+                                for (acc, &val_f) in if_col_claims.iter_mut().zip(src.iter()) {
+                                    *acc = acc.add(&bp.mul(&val_f));
                                 }
-                                if_col_claims.push(acc);
                             }
                             absorb_f(&mut fs2, b"bitz-vm-if-cc", &if_col_claims);
                             let r_if_lane: Vec<F> = (0..r2).map(|_| chal(&mut fs2)).collect();

@@ -24,6 +24,14 @@ fn layer_0<F: BinaryFieldElement>(layer: &mut [F], beta: F, k: usize) -> F {
     F::one()
 }
 
+/// L1 cache-blocking thresholds (elements per subtree block).
+/// Sized so the working slice fits comfortably inside a 32 KiB L1D cache.
+const L1_BLOCK_ELEMS_GENERIC: usize = 1024;
+#[cfg(feature = "hardware-accel")]
+const L1_BLOCK_ELEMS_GF32: usize = 4096; // 4096 * 4B = 16 KiB
+#[cfg(feature = "hardware-accel")]
+const L1_BLOCK_ELEMS_GF128: usize = 1024; // 1024 * 16B = 16 KiB
+
 /// Layer i update: Compute next s values in-place (halves effective layer), return s_at_root
 fn layer_i<F: BinaryFieldElement>(layer: &mut [F], layer_len: usize, s_prev_at_root: F) -> F {
     let s_at_root = next_s(layer[1].add(&layer[0]), s_prev_at_root);
@@ -32,6 +40,105 @@ fn layer_i<F: BinaryFieldElement>(layer: &mut [F], layer_len: usize, s_prev_at_r
         layer[i] = next_s(s_prev, s_prev_at_root);
     }
     s_at_root
+}
+
+/// Fused 2-stage additive FFT butterfly for a 4-element slice at heap index `base_idx`.
+#[inline(always)]
+fn fft_butterfly_4<F: BinaryFieldElement>(v: &mut [F], twiddles: &[F], base_idx: usize) {
+    let t0 = twiddles[base_idx - 1];
+    let tw_bottom = &twiddles[2 * base_idx - 1..2 * base_idx + 1];
+    let t1 = tw_bottom[0];
+    let t2 = tw_bottom[1];
+
+    let mut v0 = v[0];
+    let mut v1 = v[1];
+    let mut v2 = v[2];
+    let mut v3 = v[3];
+
+    // Stage 0: butterfly ([v0, v1], [v2, v3]) with t0
+    v0 = v0.add(&t0.mul(&v2));
+    v2 = v2.add(&v0);
+    v1 = v1.add(&t0.mul(&v3));
+    v3 = v3.add(&v1);
+
+    // Stage 1: butterfly (v0, v1) with t1 and (v2, v3) with t2
+    v0 = v0.add(&t1.mul(&v1));
+    v1 = v1.add(&v0);
+    v2 = v2.add(&t2.mul(&v3));
+    v3 = v3.add(&v2);
+
+    v[0] = v0;
+    v[1] = v1;
+    v[2] = v2;
+    v[3] = v3;
+}
+
+/// L1 cache-blocked iterative top-down additive FFT for power-of-two `v.len() >= 4`.
+/// Fuses the bottom two stages (`chunk_len == 4` and `2`) in registers to avoid
+/// extra memory passes and recursion overhead.
+#[inline]
+fn fft_twiddles_block_generic<F: BinaryFieldElement>(
+    v: &mut [F],
+    twiddles: &[F],
+    base_idx: usize,
+) {
+    let n = v.len();
+    let log_n = n.trailing_zeros() as usize;
+
+    // Outer stages within the L1 block down to chunk_len == 8
+    for s in 0..log_n.saturating_sub(2) {
+        let groups = 1usize << s;
+        let chunk_len = n >> s;
+        let half = chunk_len >> 1;
+        let tw_start = (base_idx << s) - 1;
+        let tw_stage = &twiddles[tw_start..tw_start + groups];
+
+        for (chunk, &lambda) in v.chunks_exact_mut(chunk_len).zip(tw_stage.iter()) {
+            let (u, w) = chunk.split_at_mut(half);
+            for (u_i, w_i) in u.iter_mut().zip(w.iter_mut()) {
+                let lambda_w = lambda.mul(w_i);
+                *u_i = u_i.add(&lambda_w);
+                *w_i = w_i.add(u_i);
+            }
+        }
+    }
+
+    // Fused bottom 2 stages (chunk_len == 4 and chunk_len == 2)
+    let num_quads = n >> 2;
+    let s_quad = log_n - 2;
+    let tw_quad_start = (base_idx << s_quad) - 1;
+    let tw_pair_start = (base_idx << (s_quad + 1)) - 1;
+    let tw_quad = &twiddles[tw_quad_start..tw_quad_start + num_quads];
+    let tw_pair = &twiddles[tw_pair_start..tw_pair_start + (num_quads << 1)];
+
+    for ((chunk, &t0), pair_tw) in v
+        .chunks_exact_mut(4)
+        .zip(tw_quad.iter())
+        .zip(tw_pair.chunks_exact(2))
+    {
+        let t1 = pair_tw[0];
+        let t2 = pair_tw[1];
+
+        let mut v0 = chunk[0];
+        let mut v1 = chunk[1];
+        let mut v2 = chunk[2];
+        let mut v3 = chunk[3];
+
+        v0 = v0.add(&t0.mul(&v2));
+        v2 = v2.add(&v0);
+        v1 = v1.add(&t0.mul(&v3));
+        v3 = v3.add(&v1);
+
+        v0 = v0.add(&t1.mul(&v1));
+        v1 = v1.add(&v0);
+        v2 = v2.add(&t2.mul(&v3));
+        v3 = v3.add(&v2);
+
+        chunk[0] = v0;
+        chunk[1] = v1;
+        chunk[2] = v2;
+        chunk[3] = v3;
+    }
 }
 
 /// Compute twiddle factors for binary FFT
@@ -138,6 +245,57 @@ impl<S: ligerito_binary_fields::simd::BinarySimd> ligerito_binary_fields::simd::
                 v[1] = v[1].add(&u0);
                 return;
             }
+            if len == 4 {
+                fft_butterfly_4(v, twiddles, idx);
+                return;
+            }
+            if len <= L1_BLOCK_ELEMS_GF32 && len.is_power_of_two() {
+                let log_n = len.trailing_zeros() as usize;
+                for s in 0..log_n - 2 {
+                    let groups = 1usize << s;
+                    let chunk_len = len >> s;
+                    let half = chunk_len >> 1;
+                    let tw_start = (idx << s) - 1;
+                    let tw_stage = &twiddles[tw_start..tw_start + groups];
+
+                    for (chunk, &lambda) in v.chunks_exact_mut(chunk_len).zip(tw_stage.iter()) {
+                        let (u, w) = chunk.split_at_mut(half);
+                        simd.fft_butterfly_gf32(u, w, lambda);
+                    }
+                }
+                // Fused bottom 2 stages in registers
+                let num_quads = len >> 2;
+                let s_quad = log_n - 2;
+                let tw_quad_start = (idx << s_quad) - 1;
+                let tw_pair_start = (idx << (s_quad + 1)) - 1;
+                let tw_quad = &twiddles[tw_quad_start..tw_quad_start + num_quads];
+                let tw_pair = &twiddles[tw_pair_start..tw_pair_start + (num_quads << 1)];
+                for ((chunk, &t0), pair_tw) in v
+                    .chunks_exact_mut(4)
+                    .zip(tw_quad.iter())
+                    .zip(tw_pair.chunks_exact(2))
+                {
+                    let t1 = pair_tw[0];
+                    let t2 = pair_tw[1];
+                    let mut v0 = chunk[0];
+                    let mut v1 = chunk[1];
+                    let mut v2 = chunk[2];
+                    let mut v3 = chunk[3];
+                    v0 = v0.add(&t0.mul(&v2));
+                    v2 = v2.add(&v0);
+                    v1 = v1.add(&t0.mul(&v3));
+                    v3 = v3.add(&v1);
+                    v0 = v0.add(&t1.mul(&v1));
+                    v1 = v1.add(&v0);
+                    v2 = v2.add(&t2.mul(&v3));
+                    v3 = v3.add(&v2);
+                    chunk[0] = v0;
+                    chunk[1] = v1;
+                    chunk[2] = v2;
+                    chunk[3] = v3;
+                }
+                return;
+            }
             let mid = len / 2;
             let (u, w) = v.split_at_mut(mid);
             simd.fft_butterfly_gf32(u, w, twiddles[idx - 1]);
@@ -179,6 +337,57 @@ impl<S: ligerito_binary_fields::simd::BinarySimd> ligerito_binary_fields::simd::
                 let u0 = v[0].add(&lambda.mul(&v[1]));
                 v[0] = u0;
                 v[1] = v[1].add(&u0);
+                return;
+            }
+            if len == 4 {
+                fft_butterfly_4(v, twiddles, idx);
+                return;
+            }
+            if len <= L1_BLOCK_ELEMS_GF128 && len.is_power_of_two() {
+                let log_n = len.trailing_zeros() as usize;
+                for s in 0..log_n - 2 {
+                    let groups = 1usize << s;
+                    let chunk_len = len >> s;
+                    let half = chunk_len >> 1;
+                    let tw_start = (idx << s) - 1;
+                    let tw_stage = &twiddles[tw_start..tw_start + groups];
+
+                    for (chunk, &lambda) in v.chunks_exact_mut(chunk_len).zip(tw_stage.iter()) {
+                        let (u, w) = chunk.split_at_mut(half);
+                        simd.fft_butterfly_gf128(u, w, lambda);
+                    }
+                }
+                // Fused bottom 2 stages in registers
+                let num_quads = len >> 2;
+                let s_quad = log_n - 2;
+                let tw_quad_start = (idx << s_quad) - 1;
+                let tw_pair_start = (idx << (s_quad + 1)) - 1;
+                let tw_quad = &twiddles[tw_quad_start..tw_quad_start + num_quads];
+                let tw_pair = &twiddles[tw_pair_start..tw_pair_start + (num_quads << 1)];
+                for ((chunk, &t0), pair_tw) in v
+                    .chunks_exact_mut(4)
+                    .zip(tw_quad.iter())
+                    .zip(tw_pair.chunks_exact(2))
+                {
+                    let t1 = pair_tw[0];
+                    let t2 = pair_tw[1];
+                    let mut v0 = chunk[0];
+                    let mut v1 = chunk[1];
+                    let mut v2 = chunk[2];
+                    let mut v3 = chunk[3];
+                    v0 = v0.add(&t0.mul(&v2));
+                    v2 = v2.add(&v0);
+                    v1 = v1.add(&t0.mul(&v3));
+                    v3 = v3.add(&v1);
+                    v0 = v0.add(&t1.mul(&v1));
+                    v1 = v1.add(&v0);
+                    v2 = v2.add(&t2.mul(&v3));
+                    v3 = v3.add(&v2);
+                    chunk[0] = v0;
+                    chunk[1] = v1;
+                    chunk[2] = v2;
+                    chunk[3] = v3;
+                }
                 return;
             }
             let mid = len / 2;
@@ -231,6 +440,16 @@ fn fft_twiddles<F: BinaryFieldElement + 'static>(v: &mut [F], twiddles: &[F], id
         let u0 = v[0].add(&lambda.mul(&v[1]));
         v[0] = u0;
         v[1] = v[1].add(&u0);
+        return;
+    }
+
+    if len == 4 {
+        fft_butterfly_4(v, twiddles, idx);
+        return;
+    }
+
+    if len <= L1_BLOCK_ELEMS_GENERIC && len.is_power_of_two() {
+        fft_twiddles_block_generic(v, twiddles, idx);
         return;
     }
 
@@ -319,6 +538,104 @@ fn ifft_mul<F: BinaryFieldElement>(v: &mut [F], lambda: F) {
     }
 }
 
+/// Fused 2-stage additive IFFT butterfly for a 4-element slice at heap index `base_idx`.
+#[inline(always)]
+fn ifft_butterfly_4<F: BinaryFieldElement>(v: &mut [F], twiddles: &[F], base_idx: usize) {
+    let t0 = twiddles[base_idx - 1];
+    let tw_bottom = &twiddles[2 * base_idx - 1..2 * base_idx + 1];
+    let t1 = tw_bottom[0];
+    let t2 = tw_bottom[1];
+
+    let mut v0 = v[0];
+    let mut v1 = v[1];
+    let mut v2 = v[2];
+    let mut v3 = v[3];
+
+    // Stage 1 (bottom): (v0, v1) with t1, (v2, v3) with t2
+    v1 = v1.add(&v0);
+    v0 = v0.add(&t1.mul(&v1));
+    v3 = v3.add(&v2);
+    v2 = v2.add(&t2.mul(&v3));
+
+    // Stage 0 (top): ([v0, v1], [v2, v3]) with t0
+    v2 = v2.add(&v0);
+    v0 = v0.add(&t0.mul(&v2));
+    v3 = v3.add(&v1);
+    v1 = v1.add(&t0.mul(&v3));
+
+    v[0] = v0;
+    v[1] = v1;
+    v[2] = v2;
+    v[3] = v3;
+}
+
+/// L1 cache-blocked iterative bottom-up additive IFFT for power-of-two `v.len() >= 4`.
+/// Fuses the bottom two stages (`chunk_len == 2` and `4`) in registers.
+#[inline]
+fn ifft_twiddles_block_generic<F: BinaryFieldElement>(
+    v: &mut [F],
+    twiddles: &[F],
+    base_idx: usize,
+) {
+    let n = v.len();
+    let log_n = n.trailing_zeros() as usize;
+
+    // Fused bottom 2 stages (chunk_len == 2 then chunk_len == 4)
+    let num_quads = n >> 2;
+    let s_quad = log_n - 2;
+    let tw_quad_start = (base_idx << s_quad) - 1;
+    let tw_pair_start = (base_idx << (s_quad + 1)) - 1;
+    let tw_quad = &twiddles[tw_quad_start..tw_quad_start + num_quads];
+    let tw_pair = &twiddles[tw_pair_start..tw_pair_start + (num_quads << 1)];
+
+    for ((chunk, &t0), pair_tw) in v
+        .chunks_exact_mut(4)
+        .zip(tw_quad.iter())
+        .zip(tw_pair.chunks_exact(2))
+    {
+        let t1 = pair_tw[0];
+        let t2 = pair_tw[1];
+
+        let mut v0 = chunk[0];
+        let mut v1 = chunk[1];
+        let mut v2 = chunk[2];
+        let mut v3 = chunk[3];
+
+        v1 = v1.add(&v0);
+        v0 = v0.add(&t1.mul(&v1));
+        v3 = v3.add(&v2);
+        v2 = v2.add(&t2.mul(&v3));
+
+        v2 = v2.add(&v0);
+        v0 = v0.add(&t0.mul(&v2));
+        v3 = v3.add(&v1);
+        v1 = v1.add(&t0.mul(&v3));
+
+        chunk[0] = v0;
+        chunk[1] = v1;
+        chunk[2] = v2;
+        chunk[3] = v3;
+    }
+
+    // Remaining outer stages within the L1 block (chunk_len == 8..=n)
+    for s in (0..s_quad).rev() {
+        let groups = 1usize << s;
+        let chunk_len = n >> s;
+        let half = chunk_len >> 1;
+        let tw_start = (base_idx << s) - 1;
+        let tw_stage = &twiddles[tw_start..tw_start + groups];
+
+        for (chunk, &lambda) in v.chunks_exact_mut(chunk_len).zip(tw_stage.iter()) {
+            let (lo, hi) = chunk.split_at_mut(half);
+            for (lo_i, hi_i) in lo.iter_mut().zip(hi.iter_mut()) {
+                *hi_i = hi_i.add(lo_i);
+                let lambda_hi = lambda.mul(hi_i);
+                *lo_i = lo_i.add(&lambda_hi);
+            }
+        }
+    }
+}
+
 /// In-place recursive IFFT step with twiddles, idx starts at 1
 fn ifft_twiddles<F: BinaryFieldElement>(v: &mut [F], twiddles: &[F], idx: usize) {
     let len = v.len();
@@ -330,6 +647,14 @@ fn ifft_twiddles<F: BinaryFieldElement>(v: &mut [F], twiddles: &[F], idx: usize)
         let hi0 = v[1].add(&v[0]);
         v[1] = hi0;
         v[0] = v[0].add(&lambda.mul(&hi0));
+        return;
+    }
+    if len == 4 {
+        ifft_butterfly_4(v, twiddles, idx);
+        return;
+    }
+    if len <= L1_BLOCK_ELEMS_GENERIC && len.is_power_of_two() {
+        ifft_twiddles_block_generic(v, twiddles, idx);
         return;
     }
 

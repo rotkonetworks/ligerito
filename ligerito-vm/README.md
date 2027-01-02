@@ -2,6 +2,11 @@
 
 Sound binary-field (`GF(2^128)`) RV32I zkVM over `ligerito` with native weighted gas metering, provable `OutOfGas` halting, and `Fast` / `Hvzk` proving modes under `AdmissionPolicy::Release128`.
 
+## Live Demo
+
+- **Live Demo:** https://ligerito.rotko.net/zkdoom/ — real 1993 DOOM compiled to RV32I, proving frames in-browser with WebGPU + WASM-threads `ligerito-vm` + BLAKE3 WOTS+C.
+- **Repository:** https://github.com/rotkonetworks/zkdoom
+
 ## Supported ISA & Gas Schedule
 
 - **37 RV32I opcodes** (1 cycle per instruction): full ALU, shifts, comparisons, branches, `LUI`, `JAL`, `JALR`, word/halfword/byte loads & stores (`LW`, `LH`, `LHU`, `LB`, `LBU`, `SW`, `SH`, `SB`), and `Halt`.
