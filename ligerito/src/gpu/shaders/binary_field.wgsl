@@ -7,6 +7,12 @@ struct BinaryField128 {
     data: vec4<u32>
 }
 
+// Unreduced 256-bit polynomial product in GF(2)[x]
+struct U256 {
+    lo: vec4<u32>,
+    hi: vec4<u32>,
+}
+
 // Constants
 const ZERO: vec4<u32> = vec4<u32>(0u, 0u, 0u, 0u);
 const ONE: vec4<u32> = vec4<u32>(1u, 0u, 0u, 0u);
@@ -90,10 +96,9 @@ fn carryless_mul_64(a: vec2<u32>, b: vec2<u32>) -> vec4<u32> {
     return vec4<u32>(result_lo, result_mi, result_hi, result_top);
 }
 
-// GF(2^128) multiplication with FULL reduction (consensus-critical!)
+// Unreduced 128x128 -> 256-bit carryless multiplication in GF(2)[x].
 // Branchless 3-way Karatsuba over carryless_mul_64 (27 branchless carryless_mul_16 total).
-// Irreducible: x^128 + x^7 + x^2 + x + 1 (0b10000111)
-fn gf128_mul(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
+fn gf128_mul_raw(a: vec4<u32>, b: vec4<u32>) -> U256 {
     let a_lo = vec2<u32>(a.x, a.y);  // bits 0-63
     let a_hi = vec2<u32>(a.z, a.w);  // bits 64-127
     let b_lo = vec2<u32>(b.x, b.y);
@@ -106,6 +111,16 @@ fn gf128_mul(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
     // Combine into 256-bit result: z0 + (z1 << 64) + (z2 << 128)
     let low = vec4<u32>(z0.x, z0.y, z0.z ^ z1.x, z0.w ^ z1.y);
     let high = vec4<u32>(z2.x ^ z1.z, z2.y ^ z1.w, z2.z, z2.w);
+
+    return U256(low, high);
+}
+
+// Reduce a 256-bit polynomial product modulo x^128 + x^7 + x^2 + x + 1 (0b10000111).
+// Strictly linear over GF(2) XOR, so multiple unreduced products can be XOR-accumulated
+// and reduced once.
+fn gf128_reduce_256(p: U256) -> vec4<u32> {
+    let low = p.lo;
+    let high = p.hi;
 
     let tmp_0 = high;
     let tmp_127 = vec4<u32>(high.w >> 31u, 0u, 0u, 0u);
@@ -149,6 +164,13 @@ fn gf128_mul(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
     );
 
     return result;
+}
+
+// GF(2^128) multiplication with FULL reduction (consensus-critical!)
+// Branchless 3-way Karatsuba over carryless_mul_64 (27 branchless carryless_mul_16 total).
+// Irreducible: x^128 + x^7 + x^2 + x + 1 (0b10000111)
+fn gf128_mul(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
+    return gf128_reduce_256(gf128_mul_raw(a, b));
 }
 
 //

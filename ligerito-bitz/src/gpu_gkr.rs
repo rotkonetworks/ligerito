@@ -40,6 +40,7 @@ const GKR_MATERIALIZE_T16_BODY: &str = include_str!("shaders/gkr_materialize_t16
 const GKR_EVAL_B_ROUND_BODY: &str = include_str!("shaders/gkr_eval_b_round.wgsl");
 const GKR_FOLD_B_ROWS_BODY: &str = include_str!("shaders/gkr_fold_b_rows.wgsl");
 const GKR_FOLD_AND_EVAL_B_BODY: &str = include_str!("shaders/gkr_fold_and_eval_b.wgsl");
+const GKR_MAT_AND_EVAL_B_BODY: &str = include_str!("shaders/gkr_mat_and_eval_b.wgsl");
 const GKR_BUILD_LAYERS_BODY: &str = include_str!("shaders/gkr_build_layers.wgsl");
 const GKR_REDUCE_PAIRS_SHADER: &str = include_str!("shaders/gkr_reduce_pairs.wgsl");
 
@@ -160,6 +161,24 @@ unsafe impl Zeroable for FoldAndEvalBParams {}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct MatAndEvalBParams {
+    l2: u32,
+    mat_rows: u32,
+    eval_rows: u32,
+    grid_x: u32,
+    mode: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    one_m: [u32; 4],
+    r_fold: [u32; 4],
+}
+
+unsafe impl Pod for MatAndEvalBParams {}
+unsafe impl Zeroable for MatAndEvalBParams {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct BuildLayerParams {
     l2: u32,
     active_rows: u32,
@@ -228,6 +247,8 @@ pub struct WebGpuGkrProver {
     bgl_fold_b: wgpu::BindGroupLayout,
     pipe_fold_and_eval_b: wgpu::ComputePipeline,
     bgl_fold_and_eval_b: wgpu::BindGroupLayout,
+    pipe_mat_and_eval_b: wgpu::ComputePipeline,
+    bgl_mat_and_eval_b: wgpu::BindGroupLayout,
     pipe_build_layer_start: wgpu::ComputePipeline,
     bgl_build_layer_start: wgpu::BindGroupLayout,
     pipe_reduce_layer: wgpu::ComputePipeline,
@@ -263,6 +284,8 @@ impl WebGpuGkrProver {
         let (pipe_fold_b, bgl_fold_b) = build_fold_b_pipeline(&gpu.device);
         let (pipe_fold_and_eval_b, bgl_fold_and_eval_b) =
             build_fold_and_eval_b_pipeline(&gpu.device);
+        let (pipe_mat_and_eval_b, bgl_mat_and_eval_b) =
+            build_mat_and_eval_b_pipeline(&gpu.device);
         let (pipe_build_layer_start, bgl_build_layer_start, pipe_reduce_layer, bgl_reduce_layer) =
             build_layers_pipelines(&gpu.device);
         let (pipe_reduce, bgl_reduce) = build_reduce_pipeline(&gpu.device);
@@ -288,6 +311,8 @@ impl WebGpuGkrProver {
             bgl_fold_b,
             pipe_fold_and_eval_b,
             bgl_fold_and_eval_b,
+            pipe_mat_and_eval_b,
+            bgl_mat_and_eval_b,
             pipe_build_layer_start,
             bgl_build_layer_start,
             pipe_reduce_layer,
@@ -315,6 +340,8 @@ impl WebGpuGkrProver {
         let (pipe_fold_b, bgl_fold_b) = build_fold_b_pipeline(&device);
         let (pipe_fold_and_eval_b, bgl_fold_and_eval_b) =
             build_fold_and_eval_b_pipeline(&device);
+        let (pipe_mat_and_eval_b, bgl_mat_and_eval_b) =
+            build_mat_and_eval_b_pipeline(&device);
         let (pipe_build_layer_start, bgl_build_layer_start, pipe_reduce_layer, bgl_reduce_layer) =
             build_layers_pipelines(&device);
         let (pipe_reduce, bgl_reduce) = build_reduce_pipeline(&device);
@@ -344,6 +371,8 @@ impl WebGpuGkrProver {
             bgl_fold_b,
             pipe_fold_and_eval_b,
             bgl_fold_and_eval_b,
+            pipe_mat_and_eval_b,
+            bgl_mat_and_eval_b,
             pipe_build_layer_start,
             bgl_build_layer_start,
             pipe_reduce_layer,
@@ -1924,6 +1953,76 @@ impl WebGpuGkrProver {
         (params_buf, bg)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn encode_mat_and_eval_b(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        nib16_buf: &wgpu::Buffer,
+        t_p0_buf: &wgpu::Buffer,
+        t_p1_buf: &wgpu::Buffer,
+        p0_out: &wgpu::Buffer,
+        p1_out: &wgpu::Buffer,
+        eq_c_buf: &wgpu::Buffer,
+        eq_b_buf: &wgpu::Buffer,
+        out_buf: &wgpu::Buffer,
+        l2: usize,
+        mat_rows: usize,
+        eval_rows: usize,
+        mode: u32,
+        r_fold: F,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let (grid_x, grid_y) = dispatch_2d(eval_rows);
+        let one_m = F::one().add(&r_fold);
+        let params = MatAndEvalBParams {
+            l2: l2 as u32,
+            mat_rows: mat_rows as u32,
+            eval_rows: eval_rows as u32,
+            grid_x,
+            mode,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+            one_m: f_to_u32x4(one_m),
+            r_fold: f_to_u32x4(r_fold),
+        };
+        let params_buf = self
+            .handle
+            .device()
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gkr_mat_and_eval_b_params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bg = self
+            .handle
+            .device()
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gkr_mat_and_eval_b_bg"),
+                layout: &self.bgl_mat_and_eval_b,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: nib16_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: t_p0_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: t_p1_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: p0_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: p1_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: eq_c_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: eq_b_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: out_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: params_buf.as_entire_binding() },
+                ],
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gkr_mat_and_eval_b_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipe_mat_and_eval_b);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(grid_x, grid_y, 1);
+        }
+        (params_buf, bg)
+    }
+
     async fn build_bucketed_layers_gpu(
         &self,
         nib16_buf: &wgpu::Buffer,
@@ -2229,30 +2328,23 @@ impl WebGpuGkrProver {
             let mut keep_alive = Vec::new();
             if pending_mat {
                 let mat_rows = ((active_cur + 1) & !1).min(rem_rows);
-                keep_alive.push(self.encode_materialize_t16(
+                keep_alive.push(self.encode_mat_and_eval_b(
                     &mut encoder,
                     nib16_buf,
                     t_p0_buf,
                     t_p1_buf,
                     p0_a,
                     p1_a,
-                    l2,
-                    mat_rows,
-                    mode,
-                    r_mat,
-                ));
-                pending_mat = false;
-                keep_alive.push(self.encode_eval_b_round(
-                    &mut encoder,
-                    p0_a,
-                    p1_a,
                     eq_c_buf,
                     &eq_b_buf,
                     &out_buf,
                     l2,
+                    mat_rows,
                     active_next,
-                    1,
+                    mode,
+                    r_mat,
                 ));
+                pending_mat = false;
             } else if let Some((fold_rows, fold_even, fold_r)) = pending_fold.take() {
                 keep_alive.push(self.encode_fold_and_eval_b(
                     &mut encoder,
@@ -2947,6 +3039,44 @@ fn build_fold_and_eval_b_pipeline(
         layout: Some(&layout),
         module: &module,
         entry_point: Some("gkr_fold_and_eval_b"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (pipeline, bgl)
+}
+
+fn build_mat_and_eval_b_pipeline(
+    device: &wgpu::Device,
+) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    let source = format!("{BINARY_FIELD_SHADER}\n\n{GKR_MAT_AND_EVAL_B_BODY}");
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gkr_mat_and_eval_b"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gkr_mat_and_eval_b_bgl"),
+        entries: &[
+            storage_ro(0),
+            storage_ro(1),
+            storage_ro(2),
+            storage_rw(3),
+            storage_rw(4),
+            storage_ro(5),
+            storage_ro(6),
+            storage_rw(7),
+            uniform_entry(8),
+        ],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("gkr_mat_and_eval_b_layout"),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("gkr_mat_and_eval_b_pipe"),
+        layout: Some(&layout),
+        module: &module,
+        entry_point: Some("gkr_mat_and_eval_b"),
         compilation_options: Default::default(),
         cache: None,
     });

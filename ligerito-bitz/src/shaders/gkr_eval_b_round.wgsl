@@ -42,8 +42,8 @@ fn gkr_eval_b_round(
     let rb0 = ((2u * br) * s + off1) * l2;
     let rb1 = ((2u * br + 1u) * s + off1) * l2;
 
-    var acc0 = vec4<u32>(0u);
-    var acc2 = vec4<u32>(0u);
+    var acc0 = U256(ZERO, ZERO);
+    var acc2 = U256(ZERO, ZERO);
     var c = lid;
     while (c < l2) {
         let ec = eq_c[c];
@@ -51,12 +51,18 @@ fn gkr_eval_b_round(
         let a1 = p0[ra1 + c];
         let b0 = p1[rb0 + c];
         let b1 = p1[rb1 + c];
-        acc0 ^= gf128_mul(gf128_mul(ec, a0), b0);
-        acc2 ^= gf128_mul(gf128_mul(ec, a0 ^ a1), b0 ^ b1);
+        let da = a0 ^ a1;
+        let db = b0 ^ b1;
+        let p0 = gf128_mul_raw(gf128_mul(ec, a0), b0);
+        acc0.lo ^= p0.lo;
+        acc0.hi ^= p0.hi;
+        let p2 = gf128_mul_raw(gf128_mul(ec, da), db);
+        acc2.lo ^= p2.lo;
+        acc2.hi ^= p2.hi;
         c += 128u;
     }
-    sh_s0[lid] = acc0;
-    sh_s2[lid] = acc2;
+    sh_s0[lid] = gf128_reduce_256(acc0);
+    sh_s2[lid] = gf128_reduce_256(acc2);
     workgroupBarrier();
 
     var step: u32 = 64u;
