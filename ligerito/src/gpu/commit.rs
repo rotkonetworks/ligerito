@@ -19,13 +19,12 @@
 use core::any::TypeId;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use binary_fields::{BinaryElem128, BinaryElem32, BinaryFieldElement};
 use bytemuck::{Pod, Zeroable};
 use merkle_tree::{BatchedMerkleProof, Hash, MerkleRoot};
 use reed_solomon::ReedSolomon;
-use wgpu::util::DeviceExt;
 use wgpu::{
     BindGroupLayout, Buffer, BufferDescriptor, BufferUsages, ComputePipeline, PipelineLayoutDescriptor,
 };
@@ -496,6 +495,227 @@ impl CommitPipelines {
     }
 }
 
+/// Growable pool of transient staging, uniform, and small upload/gather buffers
+/// reused across commitments and query openings to avoid per-proof WebGPU buffer
+/// creation/destruction IPC overhead.
+///
+/// Lock discipline: callers acquire a cloned `Arc<Buffer>` synchronously and drop
+/// the [`Mutex`] guard immediately—never across `.await` points.
+#[derive(Default)]
+struct CommitScratchPool {
+    root_staging: Option<Arc<Buffer>>,
+    rows_staging: Option<(Arc<Buffer>, u64)>,
+    gather_idx_gpu: Option<(Arc<Buffer>, u64)>,
+    gather_out_gpu: Option<(Arc<Buffer>, u64)>,
+    gather_staging: Option<(Arc<Buffer>, u64)>,
+    pis_buf: Option<(Arc<Buffer>, u64)>,
+    twiddles_buf: Option<(Arc<Buffer>, u64)>,
+    uniforms: Vec<(Arc<Buffer>, u64)>,
+}
+
+impl CommitScratchPool {
+    fn storage_buffer_limit(gpu: &GpuDevice) -> u64 {
+        (gpu.limits.max_storage_buffer_binding_size() as u64).min(gpu.limits.max_buffer_size())
+    }
+
+    fn acquire_root_staging(pool: &Mutex<Self>, device: &wgpu::Device) -> Arc<Buffer> {
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buf) = guard.root_staging.as_ref() {
+            return Arc::clone(buf);
+        }
+        let buf = Arc::new(device.create_buffer(&BufferDescriptor {
+            label: Some("ligerito_root_staging"),
+            size: HASH_BYTES as u64,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        guard.root_staging = Some(Arc::clone(&buf));
+        buf
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_slot(
+        device: &wgpu::Device,
+        limit: u64,
+        slot: &mut Option<(Arc<Buffer>, u64)>,
+        min_bytes: u64,
+        min_floor: u64,
+        align_mask: u64,
+        usage: BufferUsages,
+        label: &'static str,
+    ) -> Arc<Buffer> {
+        let min_bytes = min_bytes.max(min_floor);
+        if let Some((buf, cap)) = slot.as_ref() {
+            if *cap >= min_bytes {
+                return Arc::clone(buf);
+            }
+        }
+        let prev_cap = slot.as_ref().map_or(0, |(_, c)| *c);
+        let mut alloc_bytes = min_bytes
+            .max(prev_cap.saturating_mul(2))
+            .checked_next_power_of_two()
+            .unwrap_or(limit);
+        if alloc_bytes > limit {
+            alloc_bytes = if limit >= min_bytes {
+                (limit & !align_mask).max(min_bytes)
+            } else {
+                min_bytes
+            };
+        }
+        let buf = Arc::new(device.create_buffer(&BufferDescriptor {
+            label: Some(label),
+            size: alloc_bytes,
+            usage,
+            mapped_at_creation: false,
+        }));
+        *slot = Some((Arc::clone(&buf), alloc_bytes));
+        buf
+    }
+
+    fn acquire_pis(pool: &Mutex<Self>, gpu: &GpuDevice, bytes: &[u8]) -> Arc<Buffer> {
+        let limit = Self::storage_buffer_limit(gpu);
+        let buf = {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            Self::acquire_slot(
+                &gpu.device,
+                limit,
+                &mut guard.pis_buf,
+                bytes.len() as u64,
+                16,
+                3,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                "ligerito_rs_pis",
+            )
+        };
+        if !bytes.is_empty() {
+            gpu.queue.write_buffer(&buf, 0, bytes);
+        }
+        buf
+    }
+
+    fn acquire_twiddles(pool: &Mutex<Self>, gpu: &GpuDevice, bytes: &[u8]) -> Arc<Buffer> {
+        let limit = Self::storage_buffer_limit(gpu);
+        let buf = {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            Self::acquire_slot(
+                &gpu.device,
+                limit,
+                &mut guard.twiddles_buf,
+                bytes.len() as u64,
+                16,
+                3,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                "ligerito_rs_twiddles",
+            )
+        };
+        if !bytes.is_empty() {
+            gpu.queue.write_buffer(&buf, 0, bytes);
+        }
+        buf
+    }
+
+    fn acquire_rows_staging(pool: &Mutex<Self>, gpu: &GpuDevice, min_bytes: u64) -> Arc<Buffer> {
+        let limit = gpu.limits.max_buffer_size();
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        Self::acquire_slot(
+            &gpu.device,
+            limit,
+            &mut guard.rows_staging,
+            min_bytes,
+            64,
+            3,
+            BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            "ligerito_opened_rows_staging",
+        )
+    }
+
+    fn acquire_gather_idx(pool: &Mutex<Self>, gpu: &GpuDevice, bytes: &[u8]) -> Arc<Buffer> {
+        let limit = Self::storage_buffer_limit(gpu);
+        let buf = {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            Self::acquire_slot(
+                &gpu.device,
+                limit,
+                &mut guard.gather_idx_gpu,
+                bytes.len() as u64,
+                16,
+                3,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                "ligerito_sibling_indices",
+            )
+        };
+        if !bytes.is_empty() {
+            gpu.queue.write_buffer(&buf, 0, bytes);
+        }
+        buf
+    }
+
+    fn acquire_gather_out(pool: &Mutex<Self>, gpu: &GpuDevice, min_bytes: u64) -> Arc<Buffer> {
+        let limit = Self::storage_buffer_limit(gpu);
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        Self::acquire_slot(
+            &gpu.device,
+            limit,
+            &mut guard.gather_out_gpu,
+            min_bytes,
+            32,
+            31,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            "ligerito_gathered_siblings",
+        )
+    }
+
+    fn acquire_gather_staging(pool: &Mutex<Self>, gpu: &GpuDevice, min_bytes: u64) -> Arc<Buffer> {
+        let limit = gpu.limits.max_buffer_size();
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        Self::acquire_slot(
+            &gpu.device,
+            limit,
+            &mut guard.gather_staging,
+            min_bytes,
+            32,
+            31,
+            BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            "ligerito_siblings_staging",
+        )
+    }
+
+    fn acquire_uniform(pool: &Mutex<Self>, gpu: &GpuDevice, slot: usize, bytes: &[u8]) -> Arc<Buffer> {
+        let min_bytes = (bytes.len() as u64).max(16);
+        let buf = {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            if slot < guard.uniforms.len() && guard.uniforms[slot].1 >= min_bytes {
+                Arc::clone(&guard.uniforms[slot].0)
+            } else {
+                let alloc_bytes = min_bytes.next_power_of_two().max(64);
+                let new_buf = Arc::new(gpu.device.create_buffer(&BufferDescriptor {
+                    label: Some("ligerito_commit_scratch_uniform"),
+                    size: alloc_bytes,
+                    usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                if slot < guard.uniforms.len() {
+                    guard.uniforms[slot] = (Arc::clone(&new_buf), alloc_bytes);
+                } else {
+                    while guard.uniforms.len() < slot {
+                        let filler = Arc::new(gpu.device.create_buffer(&BufferDescriptor {
+                            label: Some("ligerito_commit_scratch_uniform"),
+                            size: 64,
+                            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }));
+                        guard.uniforms.push((filler, 64));
+                    }
+                    guard.uniforms.push((Arc::clone(&new_buf), alloc_bytes));
+                }
+                new_buf
+            }
+        };
+        gpu.queue.write_buffer(&buf, 0, bytes);
+        buf
+    }
+}
+
 /// Resident WebGPU Ligero commitment backend.
 ///
 /// Compiles WGSL compute pipelines once at initialization and executes the full
@@ -504,6 +724,7 @@ impl CommitPipelines {
 pub struct WebGpuCommitBackend {
     gpu: Arc<GpuDevice>,
     pipelines: Arc<CommitPipelines>,
+    scratch: Arc<Mutex<CommitScratchPool>>,
 }
 
 /// GPU-resident Ligero commitment handle.
@@ -515,8 +736,9 @@ pub struct WebGpuCommitBackend {
 pub struct GpuCommitment<F: BinaryFieldElement + Pod + 'static> {
     gpu: Arc<GpuDevice>,
     pipelines: Arc<CommitPipelines>,
-    matrix_buf: Buffer,
-    merkle_buf: Buffer,
+    scratch: Arc<Mutex<CommitScratchPool>>,
+    matrix_buf: Arc<Buffer>,
+    merkle_buf: Arc<Buffer>,
     root: MerkleRoot,
     num_rows: usize,
     num_cols: usize,
@@ -534,7 +756,12 @@ impl WebGpuCommitBackend {
     /// Build a commit backend around an already-initialized [`GpuDevice`].
     pub fn from_device(gpu: Arc<GpuDevice>) -> Self {
         let pipelines = Arc::new(CommitPipelines::compile(&gpu.device));
-        Self { gpu, pipelines }
+        let scratch = Arc::new(Mutex::new(CommitScratchPool::default()));
+        Self {
+            gpu,
+            pipelines,
+            scratch,
+        }
     }
 
     /// Synchronous native constructor (blocks on [`Self::new_async`]).
@@ -617,45 +844,35 @@ impl WebGpuCommitBackend {
 
         // Allocate resident encoded matrix (WebGPU guarantees zero-initialization,
         // so parity rows `m..block` start at zero without uploading zeros).
-        let matrix_buf = self.gpu.device.create_buffer(&BufferDescriptor {
+        let matrix_buf = Arc::new(self.gpu.device.create_buffer(&BufferDescriptor {
             label: Some("ligerito_encoded_matrix"),
             size: plan.matrix_bytes,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
             mapped_at_creation: false,
-        });
+        }));
         if let Some(bytes) = host_bytes {
             self.gpu.queue.write_buffer(&matrix_buf, 0, bytes);
         }
 
         // Allocate resident complete Merkle tree buffer (`2 * block - 1` nodes × 32 bytes).
-        let merkle_buf = self.gpu.device.create_buffer(&BufferDescriptor {
+        let merkle_buf = Arc::new(self.gpu.device.create_buffer(&BufferDescriptor {
             label: Some("ligerito_merkle_tree"),
             size: plan.merkle_bytes,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
             mapped_at_creation: false,
-        });
+        }));
 
-        // Upload `rs.pis[0..m]` (small: `m` elements).
-        let pis_buf = self
-            .gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ligerito_rs_pis"),
-                contents: bytemuck::cast_slice(&rs.pis[..m]),
-                usage: BufferUsages::STORAGE,
-            });
+        // Upload `rs.pis[0..m]` (small: `m` elements) into pooled scratch buffer.
+        let pis_buf =
+            CommitScratchPool::acquire_pis(&self.scratch, &self.gpu, bytemuck::cast_slice(&rs.pis[..m]));
 
-        // Upload `rs.twiddles[0..block - 1]` when `log_block > 0`.
+        // Upload `rs.twiddles[0..block - 1]` when `log_block > 0` into pooled scratch buffer.
         let twiddles_buf = if log_block > 0 {
-            Some(
-                self.gpu
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("ligerito_rs_twiddles"),
-                        contents: bytemuck::cast_slice(&rs.twiddles),
-                        usage: BufferUsages::STORAGE,
-                    }),
-            )
+            Some(CommitScratchPool::acquire_twiddles(
+                &self.scratch,
+                &self.gpu,
+                bytemuck::cast_slice(&rs.twiddles),
+            ))
         } else {
             None
         };
@@ -691,14 +908,10 @@ impl WebGpuCommitBackend {
                 .copy_from_slice(bytemuck::bytes_of(&p));
         }
 
+        // Distinct uniform slots (0, 1, 2) ensure passes in the same CommandEncoder
+        // never overwrite each other's uniform buffer before `queue.submit`.
         let rs_params_buf =
-            self.gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("ligerito_rs_params"),
-                    contents: &rs_params_bytes,
-                    usage: BufferUsages::UNIFORM,
-                });
+            CommitScratchPool::acquire_uniform(&self.scratch, &self.gpu, 0, &rs_params_bytes);
 
         // Pack `HashRowParams` and all `MerkleLevelParams` (at least 1 slot for depth == 0).
         let hash_params = HashRowParams {
@@ -707,14 +920,12 @@ impl WebGpuCommitBackend {
             row_words: (n as u32) * field.words_per_elem(),
             _pad: 0,
         };
-        let hash_params_buf =
-            self.gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("ligerito_hash_row_params"),
-                    contents: bytemuck::bytes_of(&hash_params),
-                    usage: BufferUsages::UNIFORM,
-                });
+        let hash_params_buf = CommitScratchPool::acquire_uniform(
+            &self.scratch,
+            &self.gpu,
+            1,
+            bytemuck::bytes_of(&hash_params),
+        );
 
         let merkle_level_slots = log_block.max(1);
         let merkle_stride = self
@@ -738,13 +949,7 @@ impl WebGpuCommitBackend {
         }
 
         let merkle_params_buf =
-            self.gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("ligerito_merkle_level_params"),
-                    contents: &merkle_params_bytes,
-                    usage: BufferUsages::UNIFORM,
-                });
+            CommitScratchPool::acquire_uniform(&self.scratch, &self.gpu, 2, &merkle_params_bytes);
 
         let rs_param_size = NonZeroU64::new(core::mem::size_of::<RsParams>() as u64);
         let pi_bind_group = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -762,7 +967,7 @@ impl WebGpuCommitBackend {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &rs_params_buf,
+                        buffer: &*rs_params_buf,
                         offset: 0,
                         size: rs_param_size,
                     }),
@@ -786,7 +991,7 @@ impl WebGpuCommitBackend {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &rs_params_buf,
+                            buffer: &*rs_params_buf,
                             offset: 0,
                             size: rs_param_size,
                         }),
@@ -795,6 +1000,7 @@ impl WebGpuCommitBackend {
             })
         });
 
+        let hash_param_size = NonZeroU64::new(core::mem::size_of::<HashRowParams>() as u64);
         let merkle_param_size = NonZeroU64::new(core::mem::size_of::<MerkleLevelParams>() as u64);
         let merkle_bind_group = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ligerito_merkle_bg"),
@@ -810,12 +1016,16 @@ impl WebGpuCommitBackend {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: hash_params_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &*hash_params_buf,
+                        offset: 0,
+                        size: hash_param_size,
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &merkle_params_buf,
+                        buffer: &*merkle_params_buf,
                         offset: 0,
                         size: merkle_param_size,
                     }),
@@ -823,13 +1033,9 @@ impl WebGpuCommitBackend {
             ],
         });
 
-        // 32-byte staging buffer for the Merkle root ONLY.
-        let root_staging = self.gpu.device.create_buffer(&BufferDescriptor {
-            label: Some("ligerito_root_staging"),
-            size: HASH_BYTES as u64,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        // 32-byte pooled staging buffer for the Merkle root ONLY.
+        let root_staging =
+            CommitScratchPool::acquire_root_staging(&self.scratch, &self.gpu.device);
 
         let (pi_pipeline, fft_pipeline) = match field {
             FieldKind::Gf32 => (&self.pipelines.pi_scale_gf32, &self.pipelines.fft_pass_gf32),
@@ -927,6 +1133,7 @@ impl WebGpuCommitBackend {
         Ok(GpuCommitment {
             gpu: Arc::clone(&self.gpu),
             pipelines: Arc::clone(&self.pipelines),
+            scratch: Arc::clone(&self.scratch),
             matrix_buf,
             merkle_buf,
             root: MerkleRoot {
@@ -974,12 +1181,8 @@ impl<F: BinaryFieldElement + Pod + 'static> GpuCommitment<F> {
 
         let row_bytes = (self.num_cols as u64) * (self.elem_bytes as u64);
         let total_rows_bytes = (queries.len() as u64) * row_bytes;
-        let rows_staging = self.gpu.device.create_buffer(&BufferDescriptor {
-            label: Some("ligerito_opened_rows_staging"),
-            size: total_rows_bytes,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let rows_staging =
+            CommitScratchPool::acquire_rows_staging(&self.scratch, &self.gpu, total_rows_bytes);
 
         let mut encoder = self
             .gpu
@@ -1004,41 +1207,29 @@ impl<F: BinaryFieldElement + Pod + 'static> GpuCommitment<F> {
             let count = sibling_indices.len();
             let out_bytes = (count as u64) * (HASH_BYTES as u64);
 
-            let idx_buf = self
-                .gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("ligerito_sibling_indices"),
-                    contents: bytemuck::cast_slice(&sibling_indices),
-                    usage: BufferUsages::STORAGE,
-                });
-            let out_gpu = self.gpu.device.create_buffer(&BufferDescriptor {
-                label: Some("ligerito_gathered_siblings"),
-                size: out_bytes,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
+            let idx_buf = CommitScratchPool::acquire_gather_idx(
+                &self.scratch,
+                &self.gpu,
+                bytemuck::cast_slice(&sibling_indices),
+            );
+            let out_gpu =
+                CommitScratchPool::acquire_gather_out(&self.scratch, &self.gpu, out_bytes);
             let params = GatherParams {
                 count: count as u32,
                 _pad0: 0,
                 _pad1: 0,
                 _pad2: 0,
             };
-            let params_buf = self
-                .gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("ligerito_gather_params"),
-                    contents: bytemuck::bytes_of(&params),
-                    usage: BufferUsages::UNIFORM,
-                });
-            let staging = self.gpu.device.create_buffer(&BufferDescriptor {
-                label: Some("ligerito_siblings_staging"),
-                size: out_bytes,
-                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let params_buf = CommitScratchPool::acquire_uniform(
+                &self.scratch,
+                &self.gpu,
+                3,
+                bytemuck::bytes_of(&params),
+            );
+            let staging =
+                CommitScratchPool::acquire_gather_staging(&self.scratch, &self.gpu, out_bytes);
 
+            let gather_param_size = NonZeroU64::new(core::mem::size_of::<GatherParams>() as u64);
             let bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ligerito_gather_bg"),
                 layout: &self.pipelines.gather_layout,
@@ -1057,7 +1248,11 @@ impl<F: BinaryFieldElement + Pod + 'static> GpuCommitment<F> {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: params_buf.as_entire_binding(),
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &*params_buf,
+                            offset: 0,
+                            size: gather_param_size,
+                        }),
                     },
                 ],
             });
