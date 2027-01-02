@@ -1,58 +1,621 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+use core::any::Any;
 
 use crate::{
     eval_proof::{absorb_claims, absorb_linear_claims, EvalClaim, LinearClaim, LinearClaimForm},
-    sumcheck_polys::{eval_round_poly, precompute_alpha_powers, tensorized_dot_product},
+    sumcheck_polys::{eval_round_poly, precompute_alpha_powers},
     transcript::{FiatShamir, Transcript, QUERY_GRIND_DOMAIN},
-    utils::{eval_sk_at_vks, hash_row},
+    utils::{eq_table_lsb, eval_sk_at_vks, hash_row},
     FinalizedLigeritoProof, VerifierConfig,
 };
-use binary_fields::BinaryFieldElement;
+use binary_fields::{
+    simd::{carryless_mul_128_full, reduce_gf128},
+    BinaryElem128, BinaryFieldElement, BinaryPoly128, BinaryPoly256,
+};
 use merkle_tree::{BatchedMerkleProof, Hash, MerkleRoot};
 
 use crate::security::LOG_INV_RATE;
 
-/// `s_j(x)` for `j < k` (see `utils::evaluate_scaled_basis_inplace`).
-fn subspace_evals<F: BinaryFieldElement>(x: F, k: usize, sks_vks: &[F]) -> Vec<F> {
+#[inline(always)]
+fn u_to_gf128<U: 'static>(x: U) -> BinaryElem128 {
+    *(&x as &dyn Any)
+        .downcast_ref::<BinaryElem128>()
+        .expect("u_to_gf128 called with non-BinaryElem128")
+}
+
+#[inline(always)]
+fn gf128_to_u<U: Copy + 'static>(x: BinaryElem128) -> U {
+    *(&x as &dyn Any)
+        .downcast_ref::<U>()
+        .expect("gf128_to_u called with non-BinaryElem128")
+}
+
+#[inline(always)]
+fn as_gf128_slice<U: 'static>(v: &Vec<U>) -> Option<&[BinaryElem128]> {
+    (v as &dyn Any)
+        .downcast_ref::<Vec<BinaryElem128>>()
+        .map(Vec::as_slice)
+}
+
+#[inline(always)]
+fn as_gf128_mut_slice<U: 'static>(v: &mut Vec<U>) -> Option<&mut [BinaryElem128]> {
+    (v as &mut dyn Any)
+        .downcast_mut::<Vec<BinaryElem128>>()
+        .map(Vec::as_mut_slice)
+}
+
+/// Unreduced 256-bit GF(2^128) dot product `⟨a, b⟩` with a single final `reduce_gf128`.
+#[inline]
+fn dot_gf128_unreduced(a: &[BinaryElem128], b: &[BinaryElem128]) -> BinaryElem128 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc_hi = 0u128;
+    let mut acc_lo = 0u128;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xv = x.poly().value();
+        if xv == 0 {
+            continue;
+        }
+        let yv = y.poly().value();
+        if yv == 0 {
+            continue;
+        }
+        let (hi, lo) =
+            carryless_mul_128_full(BinaryPoly128::new(xv), BinaryPoly128::new(yv)).split();
+        acc_hi ^= hi.value();
+        acc_lo ^= lo.value();
+    }
+    BinaryElem128::from_poly(reduce_gf128(BinaryPoly256::from_parts(acc_hi, acc_lo)))
+}
+
+/// `⟨row, eq⟩` where `eq = eq_table_lsb(challenges)`.
+/// Uses deferred GF(2^128) reduction (`BinaryPoly256`) when `U == BinaryElem128`,
+/// with zero per-row heap allocations.
+#[inline]
+fn dot_row_with_eq<F, U>(row: &[F], eq: &[U], eq128: Option<&[BinaryElem128]>) -> U
+where
+    F: BinaryFieldElement,
+    U: BinaryFieldElement + From<F> + 'static,
+{
+    debug_assert_eq!(row.len(), eq.len());
+    if let Some(eq128) = eq128 {
+        let zero_f = F::zero();
+        let mut acc_hi = 0u128;
+        let mut acc_lo = 0u128;
+        for (&x, &y) in row.iter().zip(eq128.iter()) {
+            if x == zero_f {
+                continue;
+            }
+            let yv = y.poly().value();
+            if yv == 0 {
+                continue;
+            }
+            let xv = u_to_gf128(U::from(x)).poly().value();
+            let (hi, lo) =
+                carryless_mul_128_full(BinaryPoly128::new(xv), BinaryPoly128::new(yv)).split();
+            acc_hi ^= hi.value();
+            acc_lo ^= lo.value();
+        }
+        return gf128_to_u(BinaryElem128::from_poly(reduce_gf128(
+            BinaryPoly256::from_parts(acc_hi, acc_lo),
+        )));
+    }
+    let zero_f = F::zero();
+    let zero_u = U::zero();
+    let mut acc = zero_u;
+    for (&x, &y) in row.iter().zip(eq.iter()) {
+        if x != zero_f && y != zero_u {
+            acc = acc.add(&U::from(x).mul(&y));
+        }
+    }
+    acc
+}
+
+/// Write `dst[i] = scalar * src[i]` using `axpy_gf128` when `U == BinaryElem128`.
+#[inline]
+fn scale_into<U: BinaryFieldElement + 'static>(src: &Vec<U>, scalar: U, dst: &mut Vec<U>) {
+    dst.clear();
+    dst.resize(src.len(), U::zero());
+    if scalar == U::zero() {
+        return;
+    }
+    if let (Some(src128), Some(dst128)) = (as_gf128_slice(src), as_gf128_mut_slice(dst)) {
+        binary_fields::axpy_gf128(dst128, src128, u_to_gf128(scalar));
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        if s != U::zero() {
+            *d = scalar.mul(&s);
+        }
+    }
+}
+
+/// Accumulate `entries: &[(idx, weight)]` into `acc[idx >> shift] += weight * eq_scaled[idx & mask]`
+/// using a 1-row unreduced `BinaryPoly256` run accumulator to defer `reduce_gf128`.
+#[inline]
+fn accumulate_sparse_gf128(
+    acc: &mut [BinaryElem128],
+    entries: &[(usize, BinaryElem128)],
+    eq_scaled: &[BinaryElem128],
+    shift: usize,
+    mask: usize,
+) {
+    let mut cur_row = usize::MAX;
+    let mut acc_hi = 0u128;
+    let mut acc_lo = 0u128;
+    for &(idx, w) in entries {
+        let wv = w.poly().value();
+        if wv == 0 {
+            continue;
+        }
+        let ev = eq_scaled[idx & mask].poly().value();
+        if ev == 0 {
+            continue;
+        }
+        let row_idx = idx >> shift;
+        if row_idx != cur_row {
+            if cur_row != usize::MAX && (acc_hi != 0 || acc_lo != 0) {
+                let reduced = BinaryElem128::from_poly(reduce_gf128(BinaryPoly256::from_parts(
+                    acc_hi, acc_lo,
+                )));
+                acc[cur_row] = acc[cur_row].add(&reduced);
+            }
+            cur_row = row_idx;
+            acc_hi = 0;
+            acc_lo = 0;
+        }
+        let (hi, lo) =
+            carryless_mul_128_full(BinaryPoly128::new(wv), BinaryPoly128::new(ev)).split();
+        acc_hi ^= hi.value();
+        acc_lo ^= lo.value();
+    }
+    if cur_row != usize::MAX && (acc_hi != 0 || acc_lo != 0) {
+        let reduced =
+            BinaryElem128::from_poly(reduce_gf128(BinaryPoly256::from_parts(acc_hi, acc_lo)));
+        acc[cur_row] = acc[cur_row].add(&reduced);
+    }
+}
+
+/// Accumulate sparse `(idx, weight)` entries into `row_acc[idx >> shift] += weight * eq_scaled[idx & mask]`.
+fn accumulate_sparse_entries<U: BinaryFieldElement + Send + Sync + 'static>(
+    row_acc: &mut Vec<U>,
+    entries: &Vec<(usize, U)>,
+    eq_scaled: &Vec<U>,
+    shift: usize,
+    mask: usize,
+) {
+    #[cfg(feature = "parallel")]
+    let num_rows = row_acc.len();
+    if let (Some(acc128), Some(entries128), Some(eq128)) = (
+        as_gf128_mut_slice(row_acc),
+        (entries as &dyn Any)
+            .downcast_ref::<Vec<(usize, BinaryElem128)>>()
+            .map(Vec::as_slice),
+        as_gf128_slice(eq_scaled),
+    ) {
+        #[cfg(feature = "parallel")]
+        if entries128.len() >= 16_384 {
+            use rayon::prelude::*;
+            let local_acc = entries128
+                .par_chunks(16_384)
+                .fold(
+                    || vec![BinaryElem128::zero(); num_rows],
+                    |mut acc, chunk| {
+                        accumulate_sparse_gf128(&mut acc, chunk, eq128, shift, mask);
+                        acc
+                    },
+                )
+                .reduce(
+                    || vec![BinaryElem128::zero(); num_rows],
+                    |mut a_acc, b_acc| {
+                        for (dst, src) in a_acc.iter_mut().zip(b_acc.iter()) {
+                            *dst = dst.add(src);
+                        }
+                        a_acc
+                    },
+                );
+            for (dst, src) in acc128.iter_mut().zip(local_acc.iter()) {
+                *dst = dst.add(src);
+            }
+            return;
+        }
+        accumulate_sparse_gf128(acc128, entries128, eq128, shift, mask);
+        return;
+    }
+
+    #[cfg(feature = "parallel")]
+    if entries.len() >= 16_384 {
+        use rayon::prelude::*;
+        let local_acc = entries
+            .par_chunks(16_384)
+            .fold(
+                || vec![U::zero(); num_rows],
+                |mut acc, chunk| {
+                    for &(idx, w) in chunk {
+                        if w == U::zero() {
+                            continue;
+                        }
+                        let row_idx = idx >> shift;
+                        acc[row_idx] = acc[row_idx].add(&w.mul(&eq_scaled[idx & mask]));
+                    }
+                    acc
+                },
+            )
+            .reduce(
+                || vec![U::zero(); num_rows],
+                |mut a_acc, b_acc| {
+                    for (dst, src) in a_acc.iter_mut().zip(b_acc.iter()) {
+                        *dst = dst.add(src);
+                    }
+                    a_acc
+                },
+            );
+        for (dst, src) in row_acc.iter_mut().zip(local_acc.iter()) {
+            *dst = dst.add(src);
+        }
+        return;
+    }
+
+    for &(idx, w) in entries {
+        if w == U::zero() {
+            continue;
+        }
+        let row_idx = idx >> shift;
+        row_acc[row_idx] = row_acc[row_idx].add(&w.mul(&eq_scaled[idx & mask]));
+    }
+}
+
+/// Fill `out[e] = Σ_{d=0..4} (a * basis[d]) * eq_col_lsb[4*e + d]` reusing `out`'s allocation,
+/// with unreduced `BinaryPoly256` per element when `U == BinaryElem128`.
+/// Returns `false` if all `a * basis[d]` entries are zero.
+#[inline]
+fn fill_eq_elem_scaled<U: BinaryFieldElement + 'static>(
+    eq_col_lsb: &Vec<U>,
+    a: U,
+    basis: &[U; 4],
+    elem_width: usize,
+    out: &mut Vec<U>,
+) -> bool {
+    let zero = U::zero();
+    let basis_a = [
+        if basis[0] == zero { zero } else { a.mul(&basis[0]) },
+        if basis[1] == zero { zero } else { a.mul(&basis[1]) },
+        if basis[2] == zero { zero } else { a.mul(&basis[2]) },
+        if basis[3] == zero { zero } else { a.mul(&basis[3]) },
+    ];
+    if basis_a.iter().all(|&b| b == zero) {
+        return false;
+    }
+    out.clear();
+    out.resize(elem_width, zero);
+    if let (Some(eq128), Some(out128)) = (as_gf128_slice(eq_col_lsb), as_gf128_mut_slice(out)) {
+        let b128 = [
+            u_to_gf128(basis_a[0]).poly().value(),
+            u_to_gf128(basis_a[1]).poly().value(),
+            u_to_gf128(basis_a[2]).poly().value(),
+            u_to_gf128(basis_a[3]).poly().value(),
+        ];
+        for e in 0..elem_width {
+            let base = 4 * e;
+            let mut acc_hi = 0u128;
+            let mut acc_lo = 0u128;
+            for d in 0..4 {
+                let bv = b128[d];
+                if bv == 0 {
+                    continue;
+                }
+                let ev = eq128[base + d].poly().value();
+                if ev == 0 {
+                    continue;
+                }
+                let (hi, lo) =
+                    carryless_mul_128_full(BinaryPoly128::new(bv), BinaryPoly128::new(ev)).split();
+                acc_hi ^= hi.value();
+                acc_lo ^= lo.value();
+            }
+            out128[e] =
+                BinaryElem128::from_poly(reduce_gf128(BinaryPoly256::from_parts(acc_hi, acc_lo)));
+        }
+        return true;
+    }
+    for e in 0..elem_width {
+        let base = 4 * e;
+        let mut acc = zero;
+        for d in 0..4 {
+            if basis_a[d] != zero {
+                acc = acc.add(&basis_a[d].mul(&eq_col_lsb[base + d]));
+            }
+        }
+        out[e] = acc;
+    }
+    true
+}
+
+/// Accumulate `row_acc[base_row + i * blocks + b] += row_w[i] * ⟨col_w[b*width..(b+1)*width], eq[..width]⟩`
+/// reusing `dot_scratch` and using unreduced `BinaryPoly256` + `axpy_gf128` for GF(2^128).
+fn accumulate_outer_wide<U: BinaryFieldElement + 'static>(
+    row_acc: &mut Vec<U>,
+    base_row: usize,
+    row_w: &Vec<U>,
+    col_w: &Vec<U>,
+    eq: &Vec<U>,
+    width: usize,
+    dot_scratch: &mut Vec<U>,
+) {
+    let blocks = col_w.len() / width;
+    dot_scratch.clear();
+    dot_scratch.resize(blocks, U::zero());
+
+    if let (Some(col128), Some(eq128), Some(row128), Some(acc128), Some(dot128)) = (
+        as_gf128_slice(col_w),
+        as_gf128_slice(eq),
+        as_gf128_slice(row_w),
+        as_gf128_mut_slice(row_acc),
+        as_gf128_mut_slice(dot_scratch),
+    ) {
+        let eq_slice = &eq128[..width];
+        for b in 0..blocks {
+            let off = b * width;
+            dot128[b] = dot_gf128_unreduced(&col128[off..off + width], eq_slice);
+        }
+        let zero = BinaryElem128::zero();
+        for (i, &rw) in row128.iter().enumerate() {
+            if rw == zero {
+                continue;
+            }
+            let dst_row = base_row + i * blocks;
+            binary_fields::axpy_gf128(
+                &mut acc128[dst_row..dst_row + blocks],
+                &dot128[..blocks],
+                rw,
+            );
+        }
+        return;
+    }
+
+    for b in 0..blocks {
+        let mut d = U::zero();
+        let off = b * width;
+        for col in 0..width {
+            d = d.add(&col_w[off + col].mul(&eq[col]));
+        }
+        dot_scratch[b] = d;
+    }
+    for (i, &rw) in row_w.iter().enumerate() {
+        if rw == U::zero() {
+            continue;
+        }
+        let dst_row = base_row + i * blocks;
+        for b in 0..blocks {
+            row_acc[dst_row + b] = row_acc[dst_row + b].add(&rw.mul(&dot_scratch[b]));
+        }
+    }
+}
+
+/// Accumulate `row_acc[base_row + i / rpl] += row_w[i] * ⟨col_w[..cols], eq[(i % rpl)*cols ..]⟩`
+/// reusing `dot_scratch` and using unreduced `BinaryPoly256` for GF(2^128).
+fn accumulate_outer_narrow<U: BinaryFieldElement + 'static>(
+    row_acc: &mut Vec<U>,
+    base_row: usize,
+    row_w: &Vec<U>,
+    col_w: &Vec<U>,
+    eq: &Vec<U>,
+    width: usize,
+    dot_scratch: &mut Vec<U>,
+) {
+    let cols = col_w.len();
+    let rpl = width / cols;
+    dot_scratch.clear();
+    dot_scratch.resize(rpl, U::zero());
+
+    if let (Some(col128), Some(eq128), Some(row128), Some(acc128), Some(dot128)) = (
+        as_gf128_slice(col_w),
+        as_gf128_slice(eq),
+        as_gf128_slice(row_w),
+        as_gf128_mut_slice(row_acc),
+        as_gf128_mut_slice(dot_scratch),
+    ) {
+        for r in 0..rpl {
+            let off = r * cols;
+            dot128[r] = dot_gf128_unreduced(col128, &eq128[off..off + cols]);
+        }
+        for (chunk_idx, chunk) in row128.chunks(rpl).enumerate() {
+            let d = dot_gf128_unreduced(chunk, &dot128[..chunk.len()]);
+            if d != BinaryElem128::zero() {
+                let dst_row = base_row + chunk_idx;
+                acc128[dst_row] = acc128[dst_row].add(&d);
+            }
+        }
+        return;
+    }
+
+    for r in 0..rpl {
+        let mut d = U::zero();
+        let off = r * cols;
+        for col in 0..cols {
+            d = d.add(&col_w[col].mul(&eq[off + col]));
+        }
+        dot_scratch[r] = d;
+    }
+    for (i, &rw) in row_w.iter().enumerate() {
+        if rw == U::zero() {
+            continue;
+        }
+        let dst_row = base_row + i / rpl;
+        let sd = dot_scratch[i % rpl];
+        row_acc[dst_row] = row_acc[dst_row].add(&rw.mul(&sd));
+    }
+}
+
+/// `s_j(x)` for `j < k` (see `utils::evaluate_scaled_basis_inplace`), writing into `out`.
+#[cfg(not(feature = "prover"))]
+fn subspace_evals_into<F: BinaryFieldElement>(x: F, k: usize, sks_vks: &[F], out: &mut Vec<F>) {
+    out.clear();
+    if k > 0 {
+        if out.capacity() < k {
+            out.reserve(k);
+        }
+        let mut p = x;
+        out.push(p);
+        for j in 1..k {
+            p = p.mul(&p).add(&sks_vks[j - 1].mul(&p));
+            out.push(p);
+        }
+    }
+}
+
+/// `s_j(x)` for `j < k`, lifted directly into `U` with a single allocation.
+fn subspace_evals_lifted<F, U>(x: F, k: usize, sks_vks: &[F]) -> Vec<U>
+where
+    F: BinaryFieldElement,
+    U: BinaryFieldElement + From<F>,
+{
     let mut s = Vec::with_capacity(k);
     if k > 0 {
-        s.push(x);
+        let mut p = x;
+        s.push(U::from(p));
         for j in 1..k {
-            let p = s[j - 1];
-            s.push(p.mul(&p).add(&sks_vks[j - 1].mul(&p)));
+            p = p.mul(&p).add(&sks_vks[j - 1].mul(&p));
+            s.push(U::from(p));
         }
     }
     s
 }
 
 /// `⟨y, ⊗_j (1, a_j)⟩` with `a_0` on the lsb of the index.
-/// Uses a single scratch buffer (or stack fold) with zero per-level heap churn.
-fn tensor_inner<U: BinaryFieldElement>(y: &[U], a: &[U]) -> U {
+/// Reuses `scratch` to avoid per-call heap allocations.
+fn tensor_inner_with_scratch<U: BinaryFieldElement>(
+    y: &[U],
+    a: &[U],
+    scratch: &mut Vec<U>,
+) -> U {
     debug_assert_eq!(y.len(), 1 << a.len());
     if a.is_empty() {
         return y[0];
     }
     let half = y.len() / 2;
     let a0 = a[0];
+    let zero = U::zero();
     if half == 1 {
-        return y[0].add(&a0.mul(&y[1]));
+        return if a0 == zero || y[1] == zero {
+            y[0]
+        } else {
+            y[0].add(&a0.mul(&y[1]))
+        };
     }
-    let mut cur = Vec::with_capacity(half);
-    for p in y.chunks_exact(2) {
-        cur.push(p[0].add(&a0.mul(&p[1])));
+    scratch.clear();
+    if scratch.capacity() < half {
+        scratch.reserve(half);
+    }
+    if a0 == zero {
+        for p in y.chunks_exact(2) {
+            scratch.push(p[0]);
+        }
+    } else {
+        for p in y.chunks_exact(2) {
+            let v1 = p[1];
+            scratch.push(if v1 == zero {
+                p[0]
+            } else {
+                p[0].add(&a0.mul(&v1))
+            });
+        }
     }
     let mut len = half;
     for &aj in &a[1..] {
         let next = len / 2;
-        for i in 0..next {
-            let v0 = cur[2 * i];
-            let v1 = cur[2 * i + 1];
-            cur[i] = v0.add(&aj.mul(&v1));
+        if aj == zero {
+            for i in 0..next {
+                scratch[i] = scratch[2 * i];
+            }
+        } else {
+            for i in 0..next {
+                let v0 = scratch[2 * i];
+                let v1 = scratch[2 * i + 1];
+                scratch[i] = if v1 == zero {
+                    v0
+                } else {
+                    v0.add(&aj.mul(&v1))
+                };
+            }
         }
         len = next;
     }
-    cur[0]
+    scratch[0]
+}
+
+/// Check every opened row of the final commitment against `yr`:
+/// `⟨row_q, eq(rs)⟩ == Enc(yr)[q] == ⟨yr, ⊗_j (1, s_j(ω_q))⟩`.
+fn verify_final_rows<U>(
+    yr: &[U],
+    opened_rows: &[Vec<U>],
+    queries: &[usize],
+    rs: &[U],
+    log_dim: usize,
+    log_rows: usize,
+    sks_vks_u: &[U],
+) -> bool
+where
+    U: BinaryFieldElement + Send + Sync + 'static,
+{
+    let eq_rs = eq_table_lsb(rs);
+    let eq128 = as_gf128_slice(&eq_rs);
+
+    #[cfg(feature = "prover")]
+    {
+        let _ = (log_dim, sks_vks_u);
+        let mut encoded_yr = vec![U::zero(); 1usize << log_rows];
+        encoded_yr[..yr.len()].copy_from_slice(yr);
+        let rs_code = reed_solomon::reed_solomon::<U>(yr.len(), encoded_yr.len());
+        reed_solomon::encode_non_systematic_with_parallel(
+            &rs_code,
+            &mut encoded_yr,
+            cfg!(feature = "parallel"),
+        );
+        let row_ok = |(&q, row): (&usize, &Vec<U>)| {
+            dot_row_with_eq(row, &eq_rs, eq128) == encoded_yr[q]
+        };
+        #[cfg(feature = "parallel")]
+        if opened_rows.len() >= 16 {
+            use rayon::prelude::*;
+            return queries.par_iter().zip(opened_rows.par_iter()).all(row_ok);
+        }
+        queries.iter().zip(opened_rows).all(row_ok)
+    }
+
+    #[cfg(not(feature = "prover"))]
+    {
+        let _ = log_rows;
+        let scratch_cap = yr.len() / 2;
+        #[cfg(feature = "parallel")]
+        if opened_rows.len() >= 16 {
+            use rayon::prelude::*;
+            return queries
+                .par_iter()
+                .zip(opened_rows.par_iter())
+                .try_for_each_init(
+                    || (Vec::with_capacity(log_dim), Vec::with_capacity(scratch_cap)),
+                    |(a_buf, fold_buf), (&q, row)| {
+                        subspace_evals_into(U::from_bits(q as u64), log_dim, sks_vks_u, a_buf);
+                        if dot_row_with_eq(row, &eq_rs, eq128)
+                            == tensor_inner_with_scratch(yr, a_buf, fold_buf)
+                        {
+                            Ok(())
+                        } else {
+                            Err(())
+                        }
+                    },
+                )
+                .is_ok();
+        }
+        let mut a_buf = Vec::with_capacity(log_dim);
+        let mut fold_buf = Vec::with_capacity(scratch_cap);
+        queries.iter().zip(opened_rows).all(|(&q, row)| {
+            subspace_evals_into(U::from_bits(q as u64), log_dim, sks_vks_u, &mut a_buf);
+            dot_row_with_eq(row, &eq_rs, eq128)
+                == tensor_inner_with_scratch(yr, &a_buf, &mut fold_buf)
+        })
+    }
 }
 
 /// The verifier's running batched basis `B`, kept factored instead of as a
@@ -69,58 +632,54 @@ struct FactoredBasis<U> {
 
 impl<U: BinaryFieldElement> FactoredBasis<U> {
     /// Add `scale · Σ_k α^k · G[q_k]` for a code with message length `2^log_m`
-    /// over field `F`, and return `Σ_k α^k · ⟨row_k, eq(rs)⟩` (the claim it
-    /// enforces on the next message).
-    fn add_queries<F>(
+    /// over field `F`, using precomputed `sks_vks` and `eq_rs = eq_table_lsb(rs)`,
+    /// and return `Σ_k α^k · ⟨row_k, eq(rs)⟩` (the claim it enforces on the next message).
+    fn add_queries_with_eq_and_sks<F>(
         &mut self,
         log_m: usize,
+        sks_vks: &[F],
         rows: &[Vec<F>],
         queries: &[usize],
-        rs: &[U],
+        eq_rs: &Vec<U>,
         alpha: U,
         scale: U,
     ) -> U
     where
         F: BinaryFieldElement + Sync,
-        U: From<F> + Send + Sync,
+        U: From<F> + Send + Sync + 'static,
     {
-        let sks_vks: Vec<F> = eval_sk_at_vks(1 << log_m);
         let alpha_pows = precompute_alpha_powers(alpha, queries.len());
+        let eq128 = as_gf128_slice(eq_rs);
+
         #[cfg(feature = "parallel")]
-        let items: Vec<(U, (U, Vec<U>, usize))> = {
+        if rows.len() >= 16 {
             use rayon::prelude::*;
-            rows.par_iter()
+            let items: Vec<(U, (U, Vec<U>, usize))> = rows
+                .par_iter()
                 .zip(queries.par_iter())
                 .zip(alpha_pows.par_iter())
                 .map(|((row, &q), &ak)| {
-                    let dot = ak.mul(&tensorized_dot_product(row, rs));
-                    let a = subspace_evals(F::from_bits(q as u64), log_m, &sks_vks)
-                        .into_iter()
-                        .map(U::from)
-                        .collect();
+                    let dot = ak.mul(&dot_row_with_eq(row, eq_rs, eq128));
+                    let a = subspace_evals_lifted(F::from_bits(q as u64), log_m, sks_vks);
                     (dot, (scale.mul(&ak), a, 0))
                 })
-                .collect()
-        };
-        #[cfg(not(feature = "parallel"))]
-        let items: Vec<(U, (U, Vec<U>, usize))> = rows
-            .iter()
-            .zip(queries)
-            .zip(&alpha_pows)
-            .map(|((row, &q), &ak)| {
-                let dot = ak.mul(&tensorized_dot_product(row, rs));
-                let a = subspace_evals(F::from_bits(q as u64), log_m, &sks_vks)
-                    .into_iter()
-                    .map(U::from)
-                    .collect();
-                (dot, (scale.mul(&ak), a, 0))
-            })
-            .collect();
+                .collect();
+            let mut sum = U::zero();
+            self.rows.reserve(items.len());
+            for (dot, entry) in items {
+                sum = sum.add(&dot);
+                self.rows.push(entry);
+            }
+            return sum;
+        }
+
         let mut sum = U::zero();
-        self.rows.reserve(items.len());
-        for (dot, entry) in items {
+        self.rows.reserve(rows.len());
+        for ((row, &q), &ak) in rows.iter().zip(queries).zip(&alpha_pows) {
+            let dot = ak.mul(&dot_row_with_eq(row, eq_rs, eq128));
+            let a = subspace_evals_lifted(F::from_bits(q as u64), log_m, sks_vks);
             sum = sum.add(&dot);
-            self.rows.push(entry);
+            self.rows.push((scale.mul(&ak), a, 0));
         }
         sum
     }
@@ -163,14 +722,46 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
     where
         U: Send + Sync,
     {
-        let term = |(c, a, off): &(U, Vec<U>, usize)| c.mul(&tensor_inner(y, &a[*off..]));
+        let scratch_cap = y.len() / 2;
         #[cfg(feature = "parallel")]
-        let rows = {
+        let rows = if self.rows.len() >= 16 {
             use rayon::prelude::*;
-            self.rows.par_iter().map(term).reduce(U::zero, |x, z| x.add(&z))
+            self.rows
+                .par_iter()
+                .fold(
+                    || (U::zero(), Vec::with_capacity(scratch_cap)),
+                    |(acc, mut scratch), (c, a, off)| {
+                        let term = if *c == U::zero() {
+                            U::zero()
+                        } else {
+                            c.mul(&tensor_inner_with_scratch(y, &a[*off..], &mut scratch))
+                        };
+                        (acc.add(&term), scratch)
+                    },
+                )
+                .map(|(acc, _)| acc)
+                .reduce(U::zero, |x, z| x.add(&z))
+        } else {
+            let mut scratch = Vec::with_capacity(scratch_cap);
+            self.rows.iter().fold(U::zero(), |acc, (c, a, off)| {
+                if *c == U::zero() {
+                    acc
+                } else {
+                    acc.add(&c.mul(&tensor_inner_with_scratch(y, &a[*off..], &mut scratch)))
+                }
+            })
         };
         #[cfg(not(feature = "parallel"))]
-        let rows = self.rows.iter().map(term).fold(U::zero(), |x, z| x.add(&z));
+        let rows = {
+            let mut scratch = Vec::with_capacity(scratch_cap);
+            self.rows.iter().fold(U::zero(), |acc, (c, a, off)| {
+                if *c == U::zero() {
+                    acc
+                } else {
+                    acc.add(&c.mul(&tensor_inner_with_scratch(y, &a[*off..], &mut scratch)))
+                }
+            })
+        };
         self.sparse
             .iter()
             .fold(rows, |acc, &(i, w)| acc.add(&w.mul(&y[i])))
@@ -231,9 +822,11 @@ fn open_round_grinded<F: BinaryFieldElement + Sync>(
         return None;
     }
     #[cfg(feature = "parallel")]
-    let hashed: Vec<Hash> = {
+    let hashed: Vec<Hash> = if opened_rows.len() >= 16 {
         use rayon::prelude::*;
         opened_rows.par_iter().map(|row| hash_row(row)).collect()
+    } else {
+        opened_rows.iter().map(|row| hash_row(row)).collect()
     };
     #[cfg(not(feature = "parallel"))]
     let hashed: Vec<Hash> = opened_rows.iter().map(|row| hash_row(row)).collect();
@@ -352,11 +945,14 @@ where
         rows: Vec::with_capacity(queries.len() * steps),
         sparse: Vec::new(),
     };
-    let s_0 = basis.add_queries::<T>(
+    let eq_rho_0 = eq_table_lsb(&rho_0);
+    let sks_vks_t: Vec<T> = eval_sk_at_vks(1 << config.initial_dim);
+    let s_0 = basis.add_queries_with_eq_and_sks::<T>(
         config.initial_dim,
+        &sks_vks_t,
         &initial.opened_rows,
         &queries,
-        &rho_0,
+        &eq_rho_0,
         alpha,
         U::one(),
     );
@@ -369,15 +965,23 @@ where
         // α_k · eq(z_k mod 2^initial_k, ρ_0); glue b_0 in with β
         let beta = fs.get_challenge::<U>();
         basis.scale(beta);
+        let col_mask = (1usize << config.initial_k) - 1;
         for (c, &a) in claims.iter().zip(&eval_alphas) {
-            let mut w = a;
-            for (j, &r) in rho_0.iter().enumerate() {
-                w = w.mul(&if (c.index >> j) & 1 == 1 { r } else { U::one().add(&r) });
-            }
+            let w = a.mul(&eq_rho_0[c.index & col_mask]);
             basis.sparse.push((c.index >> config.initial_k, w));
         }
         sum = sum.add(&beta.mul(&s_0));
     }
+
+    let max_rec_log_dim = if cfg!(feature = "prover") {
+        config.log_dims[..last].iter().copied().max()
+    } else {
+        config.log_dims.iter().copied().max()
+    };
+    let sks_vks_u: Vec<U> = match max_rec_log_dim {
+        Some(d) => eval_sk_at_vks(1 << d),
+        None => Vec::new(),
+    };
 
     let mut rounds = proof.sumcheck_transcript.transcript.iter();
 
@@ -423,47 +1027,15 @@ where
 
             // every opened row of the final commitment must agree with yr:
             // ⟨row_q, eq(rs)⟩ = Enc(yr)[q] = ⟨yr, ⊗_j (1, s_j(ω_q))⟩
-            #[cfg(feature = "prover")]
-            let all_ok = {
-                let mut encoded_yr = vec![U::zero(); 1usize << log_rows];
-                encoded_yr[..fin.yr.len()].copy_from_slice(&fin.yr);
-                let rs_code = reed_solomon::reed_solomon::<U>(fin.yr.len(), encoded_yr.len());
-                reed_solomon::encode_non_systematic_with_parallel(
-                    &rs_code,
-                    &mut encoded_yr,
-                    cfg!(feature = "parallel"),
-                );
-                let row_ok = |(&q, row): (&usize, &Vec<U>)| {
-                    tensorized_dot_product(row, &rs) == encoded_yr[q]
-                };
-                #[cfg(feature = "parallel")]
-                {
-                    use rayon::prelude::*;
-                    queries.par_iter().zip(fin.opened_rows.par_iter()).all(row_ok)
-                }
-                #[cfg(not(feature = "parallel"))]
-                {
-                    queries.iter().zip(&fin.opened_rows).all(row_ok)
-                }
-            };
-            #[cfg(not(feature = "prover"))]
-            let all_ok = {
-                let sks_vks: Vec<U> = eval_sk_at_vks(1 << config.log_dims[i]);
-                let row_ok = |(&q, row): (&usize, &Vec<U>)| {
-                    let a = subspace_evals(U::from_bits(q as u64), config.log_dims[i], &sks_vks);
-                    tensorized_dot_product(row, &rs) == tensor_inner(&fin.yr, &a)
-                };
-                #[cfg(feature = "parallel")]
-                {
-                    use rayon::prelude::*;
-                    queries.par_iter().zip(fin.opened_rows.par_iter()).all(row_ok)
-                }
-                #[cfg(not(feature = "parallel"))]
-                {
-                    queries.iter().zip(&fin.opened_rows).all(row_ok)
-                }
-            };
-            if !all_ok {
+            if !verify_final_rows(
+                &fin.yr,
+                &fin.opened_rows,
+                &queries,
+                &rs,
+                config.log_dims[i],
+                log_rows,
+                &sks_vks_u,
+            ) {
                 return Ok(None);
             }
             return Ok(Some(claims));
@@ -485,11 +1057,13 @@ where
         let alpha = fs.get_challenge::<U>();
         // β is drawn after s is absorbed, so add the rows unscaled and fix up
         let start = basis.rows.len();
-        let s = basis.add_queries::<U>(
+        let eq_rs = eq_table_lsb(&rs);
+        let s = basis.add_queries_with_eq_and_sks::<U>(
             config.log_dims[i],
+            &sks_vks_u,
             &ligero_proof.opened_rows,
             &queries,
-            &rs,
+            &eq_rs,
             alpha,
             U::one(),
         );
@@ -682,11 +1256,14 @@ where
         rows: Vec::with_capacity(queries.len() * steps),
         sparse: Vec::new(),
     };
-    let s_0 = basis.add_queries::<T>(
+    let eq_rho_0 = eq_table_lsb(&rho_0);
+    let sks_vks_t: Vec<T> = eval_sk_at_vks(1 << config.initial_dim);
+    let s_0 = basis.add_queries_with_eq_and_sks::<T>(
         config.initial_dim,
+        &sks_vks_t,
         &initial.opened_rows,
         &queries,
-        &rho_0,
+        &eq_rho_0,
         alpha,
         U::one(),
     );
@@ -701,115 +1278,43 @@ where
         let k = config.initial_k;
         let row_width = 1usize << k;
         let col_mask = row_width - 1;
-        let mut eq_col_lsb = vec![U::one(); row_width];
-        for col in 0..row_width {
-            let mut w = U::one();
-            for (j, &r) in rho_0.iter().enumerate() {
-                w = w.mul(&if (col >> j) & 1 == 1 {
-                    r
-                } else {
-                    U::one().add(&r)
-                });
-            }
-            eq_col_lsb[col] = w;
-        }
-
         let num_rows = poly_len >> k;
         let mut row_acc = vec![U::zero(); num_rows];
-        let mut eq_col_scaled = vec![U::zero(); row_width];
+        let mut eq_col_scaled = Vec::new();
+        let mut eq_elem_scaled = Vec::new();
+        let mut dot_scratch = Vec::new();
         for (c, &a) in claims.iter().zip(&eval_alphas) {
             if a == U::zero() || c.logical_len() == 0 {
                 continue;
             }
-            for col in 0..row_width {
-                eq_col_scaled[col] = a.mul(&eq_col_lsb[col]);
-            }
             match &c.form {
                 LinearClaimForm::Sparse(weights) => {
-                    #[cfg(feature = "parallel")]
-                    if weights.len() >= 16_384 {
-                        use rayon::prelude::*;
-                        let local_acc = weights
-                            .par_chunks(16_384)
-                            .fold(
-                                || vec![U::zero(); num_rows],
-                                |mut acc, chunk| {
-                                    for &(idx, w) in chunk {
-                                        if w == U::zero() {
-                                            continue;
-                                        }
-                                        let row_idx = idx >> k;
-                                        acc[row_idx] =
-                                            acc[row_idx].add(&w.mul(&eq_col_scaled[idx & col_mask]));
-                                    }
-                                    acc
-                                },
-                            )
-                            .reduce(
-                                || vec![U::zero(); num_rows],
-                                |mut a_acc, b_acc| {
-                                    for (dst, src) in a_acc.iter_mut().zip(b_acc.iter()) {
-                                        *dst = dst.add(src);
-                                    }
-                                    a_acc
-                                },
-                            );
-                        for (dst, src) in row_acc.iter_mut().zip(local_acc.iter()) {
-                            *dst = dst.add(src);
-                        }
-                        continue;
-                    }
-                    for &(idx, w) in weights {
-                        if w == U::zero() {
-                            continue;
-                        }
-                        let row_idx = idx >> k;
-                        row_acc[row_idx] =
-                            row_acc[row_idx].add(&w.mul(&eq_col_scaled[idx & col_mask]));
-                    }
+                    scale_into(&eq_rho_0, a, &mut eq_col_scaled);
+                    accumulate_sparse_entries(&mut row_acc, weights, &eq_col_scaled, k, col_mask);
                 }
                 LinearClaimForm::OuterProduct { row_w, col_w, .. } => {
+                    scale_into(&eq_rho_0, a, &mut eq_col_scaled);
                     let cols = col_w.len();
                     if cols >= row_width && cols % row_width == 0 {
-                        let blocks = cols / row_width;
-                        let mut block_dot = vec![U::zero(); blocks];
-                        for b in 0..blocks {
-                            let mut d = U::zero();
-                            let off = b * row_width;
-                            for col in 0..row_width {
-                                d = d.add(&col_w[off + col].mul(&eq_col_scaled[col]));
-                            }
-                            block_dot[b] = d;
-                        }
-                        for (i, &rw) in row_w.iter().enumerate() {
-                            if rw == U::zero() {
-                                continue;
-                            }
-                            let dst_row = i * blocks;
-                            for b in 0..blocks {
-                                row_acc[dst_row + b] =
-                                    row_acc[dst_row + b].add(&rw.mul(&block_dot[b]));
-                            }
-                        }
-                    } else if row_width > cols && row_width % cols == 0 {
-                        let rpl = row_width / cols;
-                        let mut sub_dot = vec![U::zero(); rpl];
-                        for r in 0..rpl {
-                            let mut d = U::zero();
-                            let off = r * cols;
-                            for col in 0..cols {
-                                d = d.add(&col_w[col].mul(&eq_col_scaled[off + col]));
-                            }
-                            sub_dot[r] = d;
-                        }
-                        for (i, &rw) in row_w.iter().enumerate() {
-                            if rw == U::zero() {
-                                continue;
-                            }
-                            let dst_row = i / rpl;
-                            let sd = sub_dot[i % rpl];
-                            row_acc[dst_row] = row_acc[dst_row].add(&rw.mul(&sd));
-                        }
+                        accumulate_outer_wide(
+                            &mut row_acc,
+                            0,
+                            row_w,
+                            col_w,
+                            &eq_col_scaled,
+                            row_width,
+                            &mut dot_scratch,
+                        );
+                    } else if cols > 0 && row_width > cols && row_width % cols == 0 {
+                        accumulate_outer_narrow(
+                            &mut row_acc,
+                            0,
+                            row_w,
+                            col_w,
+                            &eq_col_scaled,
+                            row_width,
+                            &mut dot_scratch,
+                        );
                     } else {
                         for (i, &rw) in row_w.iter().enumerate() {
                             if rw == U::zero() {
@@ -833,57 +1338,19 @@ where
                         let elem_width = row_width / 4;
                         let elem_mask = elem_width - 1;
                         let ek = k - 2;
-                        let mut eq_elem_scaled = vec![U::zero(); elem_width];
-                        for e in 0..elem_width {
-                            let base = 4 * e;
-                            let mut acc = U::zero();
-                            for d in 0..4 {
-                                acc = acc.add(&basis[d].mul(&eq_col_scaled[base + d]));
-                            }
-                            eq_elem_scaled[e] = acc;
-                        }
-                        #[cfg(feature = "parallel")]
-                        if elems.len() >= 16_384 {
-                            use rayon::prelude::*;
-                            let local_acc = elems
-                                .par_chunks(16_384)
-                                .fold(
-                                    || vec![U::zero(); num_rows],
-                                    |mut acc, chunk| {
-                                        for &(elem_idx, coeff) in chunk {
-                                            if coeff == U::zero() {
-                                                continue;
-                                            }
-                                            let row_idx = elem_idx >> ek;
-                                            acc[row_idx] = acc[row_idx]
-                                                .add(&coeff.mul(&eq_elem_scaled[elem_idx & elem_mask]));
-                                        }
-                                        acc
-                                    },
-                                )
-                                .reduce(
-                                    || vec![U::zero(); num_rows],
-                                    |mut a_acc, b_acc| {
-                                        for (dst, src) in a_acc.iter_mut().zip(b_acc.iter()) {
-                                            *dst = dst.add(src);
-                                        }
-                                        a_acc
-                                    },
-                                );
-                            for (dst, src) in row_acc.iter_mut().zip(local_acc.iter()) {
-                                *dst = dst.add(src);
-                            }
+                        if !fill_eq_elem_scaled(&eq_rho_0, a, basis, elem_width, &mut eq_elem_scaled)
+                        {
                             continue;
                         }
-                        for &(elem_idx, coeff) in elems {
-                            if coeff == U::zero() {
-                                continue;
-                            }
-                            let row_idx = elem_idx >> ek;
-                            row_acc[row_idx] = row_acc[row_idx]
-                                .add(&coeff.mul(&eq_elem_scaled[elem_idx & elem_mask]));
-                        }
+                        accumulate_sparse_entries(
+                            &mut row_acc,
+                            elems,
+                            &eq_elem_scaled,
+                            ek,
+                            elem_mask,
+                        );
                     } else {
+                        scale_into(&eq_rho_0, a, &mut eq_col_scaled);
                         c.for_each_weight(|idx, w| {
                             let row_idx = idx >> k;
                             row_acc[row_idx] =
@@ -903,63 +1370,36 @@ where
                         let elem_width = row_width / 4;
                         let elem_mask = elem_width - 1;
                         let ek = k - 2;
-                        let mut eq_elem_scaled = vec![U::zero(); elem_width];
-                        for e in 0..elem_width {
-                            let base = 4 * e;
-                            let mut acc = U::zero();
-                            for d in 0..4 {
-                                acc = acc.add(&basis[d].mul(&eq_col_scaled[base + d]));
-                            }
-                            eq_elem_scaled[e] = acc;
+                        if !fill_eq_elem_scaled(&eq_rho_0, a, basis, elem_width, &mut eq_elem_scaled)
+                        {
+                            continue;
                         }
                         if base_elem % elem_width == 0
                             && cols >= elem_width
                             && cols % elem_width == 0
                         {
-                            let base_row = base_elem / elem_width;
-                            let blocks = cols / elem_width;
-                            let mut block_dot = vec![U::zero(); blocks];
-                            for b in 0..blocks {
-                                let mut d = U::zero();
-                                let off = b * elem_width;
-                                for e in 0..elem_width {
-                                    d = d.add(&col_w[off + e].mul(&eq_elem_scaled[e]));
-                                }
-                                block_dot[b] = d;
-                            }
-                            for (s, &rw) in row_w.iter().enumerate() {
-                                if rw == U::zero() {
-                                    continue;
-                                }
-                                let dst_row = base_row + s * blocks;
-                                for b in 0..blocks {
-                                    row_acc[dst_row + b] =
-                                        row_acc[dst_row + b].add(&rw.mul(&block_dot[b]));
-                                }
-                            }
+                            accumulate_outer_wide(
+                                &mut row_acc,
+                                base_elem / elem_width,
+                                row_w,
+                                col_w,
+                                &eq_elem_scaled,
+                                elem_width,
+                                &mut dot_scratch,
+                            );
                         } else if base_elem % elem_width == 0
                             && elem_width > cols
                             && elem_width % cols == 0
                         {
-                            let base_row = base_elem / elem_width;
-                            let rpl = elem_width / cols;
-                            let mut sub_dot = vec![U::zero(); rpl];
-                            for r in 0..rpl {
-                                let mut d = U::zero();
-                                let off = r * cols;
-                                for e in 0..cols {
-                                    d = d.add(&col_w[e].mul(&eq_elem_scaled[off + e]));
-                                }
-                                sub_dot[r] = d;
-                            }
-                            for (s, &rw) in row_w.iter().enumerate() {
-                                if rw == U::zero() {
-                                    continue;
-                                }
-                                let dst_row = base_row + s / rpl;
-                                row_acc[dst_row] =
-                                    row_acc[dst_row].add(&rw.mul(&sub_dot[s % rpl]));
-                            }
+                            accumulate_outer_narrow(
+                                &mut row_acc,
+                                base_elem / elem_width,
+                                row_w,
+                                col_w,
+                                &eq_elem_scaled,
+                                elem_width,
+                                &mut dot_scratch,
+                            );
                         } else {
                             for (s, &rw) in row_w.iter().enumerate() {
                                 if rw == U::zero() {
@@ -978,6 +1418,7 @@ where
                             }
                         }
                     } else {
+                        scale_into(&eq_rho_0, a, &mut eq_col_scaled);
                         c.for_each_weight(|idx, w| {
                             let row_idx = idx >> k;
                             row_acc[row_idx] =
@@ -994,6 +1435,16 @@ where
         }
         sum = sum.add(&beta.mul(&s_0));
     }
+
+    let max_rec_log_dim = if cfg!(feature = "prover") {
+        config.log_dims[..last].iter().copied().max()
+    } else {
+        config.log_dims.iter().copied().max()
+    };
+    let sks_vks_u: Vec<U> = match max_rec_log_dim {
+        Some(d) => eval_sk_at_vks(1 << d),
+        None => Vec::new(),
+    };
 
     let mut rounds = proof.sumcheck_transcript.transcript.iter();
 
@@ -1036,47 +1487,15 @@ where
             if basis.inner(&fin.yr) != sum {
                 return Ok(false);
             }
-            #[cfg(feature = "prover")]
-            let all_ok = {
-                let mut encoded_yr = vec![U::zero(); 1usize << log_rows];
-                encoded_yr[..fin.yr.len()].copy_from_slice(&fin.yr);
-                let rs_code = reed_solomon::reed_solomon::<U>(fin.yr.len(), encoded_yr.len());
-                reed_solomon::encode_non_systematic_with_parallel(
-                    &rs_code,
-                    &mut encoded_yr,
-                    cfg!(feature = "parallel"),
-                );
-                let row_ok = |(&q, row): (&usize, &Vec<U>)| {
-                    tensorized_dot_product(row, &rs) == encoded_yr[q]
-                };
-                #[cfg(feature = "parallel")]
-                {
-                    use rayon::prelude::*;
-                    queries.par_iter().zip(fin.opened_rows.par_iter()).all(row_ok)
-                }
-                #[cfg(not(feature = "parallel"))]
-                {
-                    queries.iter().zip(&fin.opened_rows).all(row_ok)
-                }
-            };
-            #[cfg(not(feature = "prover"))]
-            let all_ok = {
-                let sks_vks: Vec<U> = eval_sk_at_vks(1 << config.log_dims[i]);
-                let row_ok = |(&q, row): (&usize, &Vec<U>)| {
-                    let a = subspace_evals(U::from_bits(q as u64), config.log_dims[i], &sks_vks);
-                    tensorized_dot_product(row, &rs) == tensor_inner(&fin.yr, &a)
-                };
-                #[cfg(feature = "parallel")]
-                {
-                    use rayon::prelude::*;
-                    queries.par_iter().zip(fin.opened_rows.par_iter()).all(row_ok)
-                }
-                #[cfg(not(feature = "parallel"))]
-                {
-                    queries.iter().zip(&fin.opened_rows).all(row_ok)
-                }
-            };
-            return Ok(all_ok);
+            return Ok(verify_final_rows(
+                &fin.yr,
+                &fin.opened_rows,
+                &queries,
+                &rs,
+                config.log_dims[i],
+                log_rows,
+                &sks_vks_u,
+            ));
         }
 
         fs.absorb_root(&proof.recursive_commitments[i + 1].root);
@@ -1096,11 +1515,13 @@ where
         };
         let alpha = fs.get_challenge::<U>();
         let start = basis.rows.len();
-        let s = basis.add_queries::<U>(
+        let eq_rs = eq_table_lsb(&rs);
+        let s = basis.add_queries_with_eq_and_sks::<U>(
             config.log_dims[i],
+            &sks_vks_u,
             &ligero_proof.opened_rows,
             &queries,
-            &rs,
+            &eq_rs,
             alpha,
             U::one(),
         );
