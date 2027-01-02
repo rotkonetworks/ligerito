@@ -421,6 +421,38 @@ impl Blake3Transcript {
         self.observe_u64(data.len() as u64);
         self.observe_bytes(data);
     }
+
+    /// Pre-absorb the constant prefix (`domain.len()`, `domain`, `8u64`) shared by every
+    /// `verify_grind(domain, bits, nonce)` trial so each nonce test only clones this stack
+    /// struct, absorbs the 8-byte little-endian nonce, and ratchets.
+    #[cfg(feature = "prover")]
+    #[inline]
+    fn grind_prefix(&self, domain: &[u8]) -> Self {
+        let mut base = self.clone();
+        base.observe_u64(domain.len() as u64);
+        base.observe_bytes(domain);
+        base.observe_u64(8);
+        base
+    }
+
+    /// Check whether `nonce` yields `bits` trailing zero bits (via `mask = u32::MAX >> (32 - bits)`)
+    /// from a pre-absorbed [`Self::grind_prefix`] state. Matches `Transcript::verify_grind` bit-for-bit.
+    #[cfg(feature = "prover")]
+    #[inline]
+    fn test_grind_nonce(&self, nonce: u64, mask: u32) -> bool {
+        let mut trial = self.clone();
+        trial.observe_u64(nonce);
+        let cv = trial.ratchet_cv();
+        let zero = [0u32; 16];
+        let st = b3_compress(
+            &cv,
+            &zero,
+            0,
+            0,
+            B3_FLAG_CHUNK_START | B3_FLAG_CHUNK_END | B3_FLAG_ROOT,
+        );
+        (st[0] & mask) == 0
+    }
 }
 
 impl Transcript for Blake3Transcript {
@@ -937,6 +969,50 @@ impl FiatShamir {
             return 0;
         }
         assert!(bits <= 32, "grind bits must be <= 32, got {bits}");
+        let blake3_base = match self {
+            FiatShamir::Blake3(t) => Some(t.grind_prefix(domain)),
+            _ => None,
+        };
+        if let Some(base) = blake3_base {
+            let mask = u32::MAX >> (32 - bits);
+            let best_nonce = {
+                #[cfg(feature = "parallel")]
+                {
+                    if bits >= 8 {
+                        use rayon::prelude::*;
+                        const BATCH: u64 = 2048;
+                        let mut start = 0u64;
+                        loop {
+                            let end = start.saturating_add(BATCH);
+                            if let Some(found) = (start..end)
+                                .into_par_iter()
+                                .filter(|&nonce| base.test_grind_nonce(nonce, mask))
+                                .min()
+                            {
+                                break found;
+                            }
+                            if end == u64::MAX {
+                                unreachable!("64-bit nonce search exhausted for <= 32-bit grind");
+                            }
+                            start = end;
+                        }
+                    } else {
+                        (0u64..)
+                            .find(|&nonce| base.test_grind_nonce(nonce, mask))
+                            .expect("64-bit nonce search exhausted for <= 32-bit grind")
+                    }
+                }
+                #[cfg(not(feature = "parallel"))]
+                {
+                    (0u64..)
+                        .find(|&nonce| base.test_grind_nonce(nonce, mask))
+                        .expect("64-bit nonce search exhausted for <= 32-bit grind")
+                }
+            };
+            let ok = self.verify_grind(domain, bits, best_nonce);
+            debug_assert!(ok);
+            return best_nonce;
+        }
         for nonce in 0u64.. {
             let mut trial = self.clone();
             if trial.verify_grind(domain, bits, nonce) {
@@ -1024,6 +1100,66 @@ impl Transcript for FiatShamir {
             FiatShamir::Sha256(t) => t.get_distinct_queries(max, count),
             #[cfg(feature = "transcript-blake2b")]
             FiatShamir::Blake2b(t) => t.get_distinct_queries(max, count),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "prover")]
+    fn naive_grind(fs: &mut FiatShamir, domain: &[u8], bits: u32) -> u64 {
+        if bits == 0 {
+            return 0;
+        }
+        for nonce in 0u64.. {
+            let mut trial = fs.clone();
+            if trial.verify_grind(domain, bits, nonce) {
+                *fs = trial;
+                return nonce;
+            }
+        }
+        unreachable!("64-bit nonce search exhausted for <= 32-bit grind")
+    }
+
+    #[cfg(feature = "prover")]
+    #[test]
+    fn test_grind_matches_naive_reference() {
+        // Test across different sponge buffer alignments (split block, mid-block, exact 64-byte fill).
+        for extra_len in [0usize, 6, 45] {
+            let mut init = FiatShamir::new_blake3();
+            if extra_len > 0 {
+                let pad = [0xA5u8; 45];
+                init.absorb_bytes(b"p", &pad[..extra_len]);
+            }
+
+            for bits in [0u32, 1, 8, 12] {
+                let mut fast = init.clone();
+                let mut naive = init.clone();
+
+                let fast_nonce = fast.grind(QUERY_GRIND_DOMAIN, bits);
+                let naive_nonce = naive_grind(&mut naive, QUERY_GRIND_DOMAIN, bits);
+                assert_eq!(
+                    fast_nonce, naive_nonce,
+                    "nonce mismatch for extra_len={extra_len}, bits={bits}"
+                );
+
+                let fast_challenge: BinaryElem128 = fast.get_challenge();
+                let naive_challenge: BinaryElem128 = naive.get_challenge();
+                assert_eq!(
+                    fast_challenge, naive_challenge,
+                    "post-grind challenge mismatch for extra_len={extra_len}, bits={bits}"
+                );
+
+                let mut verifier = init.clone();
+                assert!(
+                    verifier.verify_grind(QUERY_GRIND_DOMAIN, bits, fast_nonce),
+                    "verify_grind rejected nonce for extra_len={extra_len}, bits={bits}"
+                );
+                let verifier_challenge: BinaryElem128 = verifier.get_challenge();
+                assert_eq!(fast_challenge, verifier_challenge);
+            }
         }
     }
 }
