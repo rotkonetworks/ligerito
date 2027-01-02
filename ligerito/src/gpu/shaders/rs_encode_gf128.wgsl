@@ -1,5 +1,6 @@
 // Non-systematic Reed-Solomon encoding over GF(2^128) (BinaryElem128).
-// Concatenated after `binary_field.wgsl` which provides `gf128_mul(vec4<u32>, vec4<u32>)`.
+// Concatenated after `binary_field.wgsl` which provides `gf128_mul(vec4<u32>, vec4<u32>)`
+// and `gf128_is_zero(vec4<u32>) -> bool`.
 //
 // Matrix layout: row-major `matrix[row * num_cols + col]`.
 
@@ -27,7 +28,14 @@ fn pi_scale_gf128(
         return;
     }
 
-    let row = tid / params.num_cols;
+    let cols = params.num_cols;
+    var row: u32;
+    if ((cols & (cols - 1u)) == 0u) {
+        row = tid >> countTrailingZeros(cols);
+    } else {
+        row = tid / cols;
+    }
+
     matrix[tid] = gf128_mul(matrix[tid], aux[row]);
 }
 
@@ -45,19 +53,59 @@ fn fft_pass_gf128(
         return;
     }
 
-    let col = tid % params.num_cols;
-    let b_flat = tid / params.num_cols;
-    let block = b_flat / params.stride;
-    let offset = b_flat % params.stride;
+    let cols = params.num_cols;
+    let stride = params.stride;
 
-    let r0 = block * (params.stride << 1u) + offset;
-    let r1 = r0 + params.stride;
-    let idx0 = r0 * params.num_cols + col;
-    let idx1 = r1 * params.num_cols + col;
+    var col: u32;
+    var b_flat: u32;
+    let cols_is_pow2 = (cols & (cols - 1u)) == 0u;
+    var cols_shift: u32 = 0u;
+    if (cols_is_pow2) {
+        cols_shift = countTrailingZeros(cols);
+        col = tid & (cols - 1u);
+        b_flat = tid >> cols_shift;
+    } else {
+        col = tid % cols;
+        b_flat = tid / cols;
+    }
+
+    var block: u32;
+    var offset: u32;
+    var r0: u32;
+    if ((stride & (stride - 1u)) == 0u) {
+        let stride_shift = countTrailingZeros(stride);
+        block = b_flat >> stride_shift;
+        offset = b_flat & (stride - 1u);
+        if (stride_shift < 31u) {
+            r0 = (block << (stride_shift + 1u)) + offset;
+        } else {
+            r0 = block * (stride << 1u) + offset;
+        }
+    } else {
+        block = b_flat / stride;
+        offset = b_flat % stride;
+        r0 = block * (stride << 1u) + offset;
+    }
+
+    let r1 = r0 + stride;
+    var idx0: u32;
+    var idx1: u32;
+    if (cols_is_pow2) {
+        idx0 = (r0 << cols_shift) + col;
+        idx1 = (r1 << cols_shift) + col;
+    } else {
+        idx0 = r0 * cols + col;
+        idx1 = r1 * cols + col;
+    }
 
     let lambda = aux[params.twiddle_base + block];
     let u = matrix[idx0];
     let w = matrix[idx1];
+
+    if (gf128_is_zero(lambda)) {
+        matrix[idx1] = w ^ u;
+        return;
+    }
 
     let u_new = u ^ gf128_mul(lambda, w);
     let w_new = w ^ u_new;

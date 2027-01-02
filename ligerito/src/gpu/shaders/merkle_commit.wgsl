@@ -11,7 +11,7 @@
 // All 32-byte hashes in `merkle_nodes` are stored as 8 little-endian u32 words
 // whose raw memory bytes are identical to `[u8; 32]`.
 
-var<private> SHA256_K: array<u32, 64> = array<u32, 64>(
+const SHA256_K: array<u32, 64> = array<u32, 64>(
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
     0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
     0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
@@ -68,16 +68,41 @@ fn bswap32(x: u32) -> u32 {
         | ((x & 0xff000000u) >> 24u);
 }
 
+fn sha256_schedule_word(w16: u32, w15: u32, w7: u32, w2: u32) -> u32 {
+    let s0 = rotr32(w15, 7u) ^ rotr32(w15, 18u) ^ (w15 >> 3u);
+    let s1 = rotr32(w2, 17u) ^ rotr32(w2, 19u) ^ (w2 >> 10u);
+    return w16 + s0 + w7 + s1;
+}
+
+fn sha256_t1(e: u32, f: u32, g: u32, h: u32, k: u32, w: u32) -> u32 {
+    let s1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
+    let ch = (e & f) ^ ((~e) & g);
+    return h + s1 + ch + k + w;
+}
+
+fn sha256_t2(a: u32, b: u32, c: u32) -> u32 {
+    let s0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
+    let maj = (a & b) ^ (a & c) ^ (b & c);
+    return s0 + maj;
+}
+
 fn sha256_compress(state: ptr<function, array<u32, 8>>, block: ptr<function, array<u32, 16>>) {
-    var w: array<u32, 64>;
-    for (var i: u32 = 0u; i < 16u; i = i + 1u) {
-        w[i] = (*block)[i];
-    }
-    for (var i: u32 = 16u; i < 64u; i = i + 1u) {
-        let s0 = rotr32(w[i - 15u], 7u) ^ rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
-        let s1 = rotr32(w[i - 2u], 17u) ^ rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
-        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
-    }
+    var w0 = (*block)[0];
+    var w1 = (*block)[1];
+    var w2 = (*block)[2];
+    var w3 = (*block)[3];
+    var w4 = (*block)[4];
+    var w5 = (*block)[5];
+    var w6 = (*block)[6];
+    var w7 = (*block)[7];
+    var w8 = (*block)[8];
+    var w9 = (*block)[9];
+    var w10 = (*block)[10];
+    var w11 = (*block)[11];
+    var w12 = (*block)[12];
+    var w13 = (*block)[13];
+    var w14 = (*block)[14];
+    var w15 = (*block)[15];
 
     var a = (*state)[0];
     var b = (*state)[1];
@@ -88,23 +113,121 @@ fn sha256_compress(state: ptr<function, array<u32, 8>>, block: ptr<function, arr
     var g = (*state)[6];
     var h = (*state)[7];
 
-    for (var i: u32 = 0u; i < 64u; i = i + 1u) {
-        let s1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
-        let ch = (e & f) ^ ((~e) & g);
-        let temp1 = h + s1 + ch + SHA256_K[i] + w[i];
-        let s0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0 + maj;
+    var t1: u32;
+    var t2: u32;
 
-        h = g;
-        g = f;
-        f = e;
-        e = d + temp1;
-        d = c;
-        c = b;
-        b = a;
-        a = temp1 + temp2;
-    }
+    t1 = sha256_t1(e, f, g, h, SHA256_K[0], w0); t2 = sha256_t2(a, b, c); d = d + t1; h = t1 + t2;
+    t1 = sha256_t1(d, e, f, g, SHA256_K[1], w1); t2 = sha256_t2(h, a, b); c = c + t1; g = t1 + t2;
+    t1 = sha256_t1(c, d, e, f, SHA256_K[2], w2); t2 = sha256_t2(g, h, a); b = b + t1; f = t1 + t2;
+    t1 = sha256_t1(b, c, d, e, SHA256_K[3], w3); t2 = sha256_t2(f, g, h); a = a + t1; e = t1 + t2;
+    t1 = sha256_t1(a, b, c, d, SHA256_K[4], w4); t2 = sha256_t2(e, f, g); h = h + t1; d = t1 + t2;
+    t1 = sha256_t1(h, a, b, c, SHA256_K[5], w5); t2 = sha256_t2(d, e, f); g = g + t1; c = t1 + t2;
+    t1 = sha256_t1(g, h, a, b, SHA256_K[6], w6); t2 = sha256_t2(c, d, e); f = f + t1; b = t1 + t2;
+    t1 = sha256_t1(f, g, h, a, SHA256_K[7], w7); t2 = sha256_t2(b, c, d); e = e + t1; a = t1 + t2;
+    t1 = sha256_t1(e, f, g, h, SHA256_K[8], w8); t2 = sha256_t2(a, b, c); d = d + t1; h = t1 + t2;
+    t1 = sha256_t1(d, e, f, g, SHA256_K[9], w9); t2 = sha256_t2(h, a, b); c = c + t1; g = t1 + t2;
+    t1 = sha256_t1(c, d, e, f, SHA256_K[10], w10); t2 = sha256_t2(g, h, a); b = b + t1; f = t1 + t2;
+    t1 = sha256_t1(b, c, d, e, SHA256_K[11], w11); t2 = sha256_t2(f, g, h); a = a + t1; e = t1 + t2;
+    t1 = sha256_t1(a, b, c, d, SHA256_K[12], w12); t2 = sha256_t2(e, f, g); h = h + t1; d = t1 + t2;
+    t1 = sha256_t1(h, a, b, c, SHA256_K[13], w13); t2 = sha256_t2(d, e, f); g = g + t1; c = t1 + t2;
+    t1 = sha256_t1(g, h, a, b, SHA256_K[14], w14); t2 = sha256_t2(c, d, e); f = f + t1; b = t1 + t2;
+    t1 = sha256_t1(f, g, h, a, SHA256_K[15], w15); t2 = sha256_t2(b, c, d); e = e + t1; a = t1 + t2;
+    w0 = sha256_schedule_word(w0, w1, w9, w14);
+    t1 = sha256_t1(e, f, g, h, SHA256_K[16], w0); t2 = sha256_t2(a, b, c); d = d + t1; h = t1 + t2;
+    w1 = sha256_schedule_word(w1, w2, w10, w15);
+    t1 = sha256_t1(d, e, f, g, SHA256_K[17], w1); t2 = sha256_t2(h, a, b); c = c + t1; g = t1 + t2;
+    w2 = sha256_schedule_word(w2, w3, w11, w0);
+    t1 = sha256_t1(c, d, e, f, SHA256_K[18], w2); t2 = sha256_t2(g, h, a); b = b + t1; f = t1 + t2;
+    w3 = sha256_schedule_word(w3, w4, w12, w1);
+    t1 = sha256_t1(b, c, d, e, SHA256_K[19], w3); t2 = sha256_t2(f, g, h); a = a + t1; e = t1 + t2;
+    w4 = sha256_schedule_word(w4, w5, w13, w2);
+    t1 = sha256_t1(a, b, c, d, SHA256_K[20], w4); t2 = sha256_t2(e, f, g); h = h + t1; d = t1 + t2;
+    w5 = sha256_schedule_word(w5, w6, w14, w3);
+    t1 = sha256_t1(h, a, b, c, SHA256_K[21], w5); t2 = sha256_t2(d, e, f); g = g + t1; c = t1 + t2;
+    w6 = sha256_schedule_word(w6, w7, w15, w4);
+    t1 = sha256_t1(g, h, a, b, SHA256_K[22], w6); t2 = sha256_t2(c, d, e); f = f + t1; b = t1 + t2;
+    w7 = sha256_schedule_word(w7, w8, w0, w5);
+    t1 = sha256_t1(f, g, h, a, SHA256_K[23], w7); t2 = sha256_t2(b, c, d); e = e + t1; a = t1 + t2;
+    w8 = sha256_schedule_word(w8, w9, w1, w6);
+    t1 = sha256_t1(e, f, g, h, SHA256_K[24], w8); t2 = sha256_t2(a, b, c); d = d + t1; h = t1 + t2;
+    w9 = sha256_schedule_word(w9, w10, w2, w7);
+    t1 = sha256_t1(d, e, f, g, SHA256_K[25], w9); t2 = sha256_t2(h, a, b); c = c + t1; g = t1 + t2;
+    w10 = sha256_schedule_word(w10, w11, w3, w8);
+    t1 = sha256_t1(c, d, e, f, SHA256_K[26], w10); t2 = sha256_t2(g, h, a); b = b + t1; f = t1 + t2;
+    w11 = sha256_schedule_word(w11, w12, w4, w9);
+    t1 = sha256_t1(b, c, d, e, SHA256_K[27], w11); t2 = sha256_t2(f, g, h); a = a + t1; e = t1 + t2;
+    w12 = sha256_schedule_word(w12, w13, w5, w10);
+    t1 = sha256_t1(a, b, c, d, SHA256_K[28], w12); t2 = sha256_t2(e, f, g); h = h + t1; d = t1 + t2;
+    w13 = sha256_schedule_word(w13, w14, w6, w11);
+    t1 = sha256_t1(h, a, b, c, SHA256_K[29], w13); t2 = sha256_t2(d, e, f); g = g + t1; c = t1 + t2;
+    w14 = sha256_schedule_word(w14, w15, w7, w12);
+    t1 = sha256_t1(g, h, a, b, SHA256_K[30], w14); t2 = sha256_t2(c, d, e); f = f + t1; b = t1 + t2;
+    w15 = sha256_schedule_word(w15, w0, w8, w13);
+    t1 = sha256_t1(f, g, h, a, SHA256_K[31], w15); t2 = sha256_t2(b, c, d); e = e + t1; a = t1 + t2;
+    w0 = sha256_schedule_word(w0, w1, w9, w14);
+    t1 = sha256_t1(e, f, g, h, SHA256_K[32], w0); t2 = sha256_t2(a, b, c); d = d + t1; h = t1 + t2;
+    w1 = sha256_schedule_word(w1, w2, w10, w15);
+    t1 = sha256_t1(d, e, f, g, SHA256_K[33], w1); t2 = sha256_t2(h, a, b); c = c + t1; g = t1 + t2;
+    w2 = sha256_schedule_word(w2, w3, w11, w0);
+    t1 = sha256_t1(c, d, e, f, SHA256_K[34], w2); t2 = sha256_t2(g, h, a); b = b + t1; f = t1 + t2;
+    w3 = sha256_schedule_word(w3, w4, w12, w1);
+    t1 = sha256_t1(b, c, d, e, SHA256_K[35], w3); t2 = sha256_t2(f, g, h); a = a + t1; e = t1 + t2;
+    w4 = sha256_schedule_word(w4, w5, w13, w2);
+    t1 = sha256_t1(a, b, c, d, SHA256_K[36], w4); t2 = sha256_t2(e, f, g); h = h + t1; d = t1 + t2;
+    w5 = sha256_schedule_word(w5, w6, w14, w3);
+    t1 = sha256_t1(h, a, b, c, SHA256_K[37], w5); t2 = sha256_t2(d, e, f); g = g + t1; c = t1 + t2;
+    w6 = sha256_schedule_word(w6, w7, w15, w4);
+    t1 = sha256_t1(g, h, a, b, SHA256_K[38], w6); t2 = sha256_t2(c, d, e); f = f + t1; b = t1 + t2;
+    w7 = sha256_schedule_word(w7, w8, w0, w5);
+    t1 = sha256_t1(f, g, h, a, SHA256_K[39], w7); t2 = sha256_t2(b, c, d); e = e + t1; a = t1 + t2;
+    w8 = sha256_schedule_word(w8, w9, w1, w6);
+    t1 = sha256_t1(e, f, g, h, SHA256_K[40], w8); t2 = sha256_t2(a, b, c); d = d + t1; h = t1 + t2;
+    w9 = sha256_schedule_word(w9, w10, w2, w7);
+    t1 = sha256_t1(d, e, f, g, SHA256_K[41], w9); t2 = sha256_t2(h, a, b); c = c + t1; g = t1 + t2;
+    w10 = sha256_schedule_word(w10, w11, w3, w8);
+    t1 = sha256_t1(c, d, e, f, SHA256_K[42], w10); t2 = sha256_t2(g, h, a); b = b + t1; f = t1 + t2;
+    w11 = sha256_schedule_word(w11, w12, w4, w9);
+    t1 = sha256_t1(b, c, d, e, SHA256_K[43], w11); t2 = sha256_t2(f, g, h); a = a + t1; e = t1 + t2;
+    w12 = sha256_schedule_word(w12, w13, w5, w10);
+    t1 = sha256_t1(a, b, c, d, SHA256_K[44], w12); t2 = sha256_t2(e, f, g); h = h + t1; d = t1 + t2;
+    w13 = sha256_schedule_word(w13, w14, w6, w11);
+    t1 = sha256_t1(h, a, b, c, SHA256_K[45], w13); t2 = sha256_t2(d, e, f); g = g + t1; c = t1 + t2;
+    w14 = sha256_schedule_word(w14, w15, w7, w12);
+    t1 = sha256_t1(g, h, a, b, SHA256_K[46], w14); t2 = sha256_t2(c, d, e); f = f + t1; b = t1 + t2;
+    w15 = sha256_schedule_word(w15, w0, w8, w13);
+    t1 = sha256_t1(f, g, h, a, SHA256_K[47], w15); t2 = sha256_t2(b, c, d); e = e + t1; a = t1 + t2;
+    w0 = sha256_schedule_word(w0, w1, w9, w14);
+    t1 = sha256_t1(e, f, g, h, SHA256_K[48], w0); t2 = sha256_t2(a, b, c); d = d + t1; h = t1 + t2;
+    w1 = sha256_schedule_word(w1, w2, w10, w15);
+    t1 = sha256_t1(d, e, f, g, SHA256_K[49], w1); t2 = sha256_t2(h, a, b); c = c + t1; g = t1 + t2;
+    w2 = sha256_schedule_word(w2, w3, w11, w0);
+    t1 = sha256_t1(c, d, e, f, SHA256_K[50], w2); t2 = sha256_t2(g, h, a); b = b + t1; f = t1 + t2;
+    w3 = sha256_schedule_word(w3, w4, w12, w1);
+    t1 = sha256_t1(b, c, d, e, SHA256_K[51], w3); t2 = sha256_t2(f, g, h); a = a + t1; e = t1 + t2;
+    w4 = sha256_schedule_word(w4, w5, w13, w2);
+    t1 = sha256_t1(a, b, c, d, SHA256_K[52], w4); t2 = sha256_t2(e, f, g); h = h + t1; d = t1 + t2;
+    w5 = sha256_schedule_word(w5, w6, w14, w3);
+    t1 = sha256_t1(h, a, b, c, SHA256_K[53], w5); t2 = sha256_t2(d, e, f); g = g + t1; c = t1 + t2;
+    w6 = sha256_schedule_word(w6, w7, w15, w4);
+    t1 = sha256_t1(g, h, a, b, SHA256_K[54], w6); t2 = sha256_t2(c, d, e); f = f + t1; b = t1 + t2;
+    w7 = sha256_schedule_word(w7, w8, w0, w5);
+    t1 = sha256_t1(f, g, h, a, SHA256_K[55], w7); t2 = sha256_t2(b, c, d); e = e + t1; a = t1 + t2;
+    w8 = sha256_schedule_word(w8, w9, w1, w6);
+    t1 = sha256_t1(e, f, g, h, SHA256_K[56], w8); t2 = sha256_t2(a, b, c); d = d + t1; h = t1 + t2;
+    w9 = sha256_schedule_word(w9, w10, w2, w7);
+    t1 = sha256_t1(d, e, f, g, SHA256_K[57], w9); t2 = sha256_t2(h, a, b); c = c + t1; g = t1 + t2;
+    w10 = sha256_schedule_word(w10, w11, w3, w8);
+    t1 = sha256_t1(c, d, e, f, SHA256_K[58], w10); t2 = sha256_t2(g, h, a); b = b + t1; f = t1 + t2;
+    w11 = sha256_schedule_word(w11, w12, w4, w9);
+    t1 = sha256_t1(b, c, d, e, SHA256_K[59], w11); t2 = sha256_t2(f, g, h); a = a + t1; e = t1 + t2;
+    w12 = sha256_schedule_word(w12, w13, w5, w10);
+    t1 = sha256_t1(a, b, c, d, SHA256_K[60], w12); t2 = sha256_t2(e, f, g); h = h + t1; d = t1 + t2;
+    w13 = sha256_schedule_word(w13, w14, w6, w11);
+    t1 = sha256_t1(h, a, b, c, SHA256_K[61], w13); t2 = sha256_t2(d, e, f); g = g + t1; c = t1 + t2;
+    w14 = sha256_schedule_word(w14, w15, w7, w12);
+    t1 = sha256_t1(g, h, a, b, SHA256_K[62], w14); t2 = sha256_t2(c, d, e); f = f + t1; b = t1 + t2;
+    w15 = sha256_schedule_word(w15, w0, w8, w13);
+    t1 = sha256_t1(f, g, h, a, SHA256_K[63], w15); t2 = sha256_t2(b, c, d); e = e + t1; a = t1 + t2;
 
     (*state)[0] = (*state)[0] + a;
     (*state)[1] = (*state)[1] + b;
@@ -116,77 +239,111 @@ fn sha256_compress(state: ptr<function, array<u32, 8>>, block: ptr<function, arr
     (*state)[7] = (*state)[7] + h;
 }
 
-fn blake3_g(
-    v: ptr<function, array<u32, 16>>,
-    a: u32,
-    b: u32,
-    c: u32,
-    d: u32,
-    mx: u32,
-    my: u32,
-) {
-    (*v)[a] = (*v)[a] + (*v)[b] + mx;
-    (*v)[d] = rotr32((*v)[d] ^ (*v)[a], 16u);
-    (*v)[c] = (*v)[c] + (*v)[d];
-    (*v)[b] = rotr32((*v)[b] ^ (*v)[c], 12u);
-    (*v)[a] = (*v)[a] + (*v)[b] + my;
-    (*v)[d] = rotr32((*v)[d] ^ (*v)[a], 8u);
-    (*v)[c] = (*v)[c] + (*v)[d];
-    (*v)[b] = rotr32((*v)[b] ^ (*v)[c], 7u);
-}
-
-fn blake3_round(v: ptr<function, array<u32, 16>>, m: array<u32, 16>) {
-    blake3_g(v, 0u, 4u, 8u, 12u, m[0], m[1]);
-    blake3_g(v, 1u, 5u, 9u, 13u, m[2], m[3]);
-    blake3_g(v, 2u, 6u, 10u, 14u, m[4], m[5]);
-    blake3_g(v, 3u, 7u, 11u, 15u, m[6], m[7]);
-    blake3_g(v, 0u, 5u, 10u, 15u, m[8], m[9]);
-    blake3_g(v, 1u, 6u, 11u, 12u, m[10], m[11]);
-    blake3_g(v, 2u, 7u, 8u, 13u, m[12], m[13]);
-    blake3_g(v, 3u, 4u, 9u, 14u, m[14], m[15]);
-}
-
-fn blake3_permute(m: array<u32, 16>) -> array<u32, 16> {
-    return array<u32, 16>(
-        m[2], m[6], m[3], m[10],
-        m[7], m[0], m[4], m[13],
-        m[1], m[11], m[12], m[5],
-        m[9], m[14], m[15], m[8],
-    );
+fn blake3_g(a_in: u32, b_in: u32, c_in: u32, d_in: u32, mx: u32, my: u32) -> vec4<u32> {
+    var a = a_in + b_in + mx;
+    var d = rotr32(d_in ^ a, 16u);
+    var c = c_in + d;
+    var b = rotr32(b_in ^ c, 12u);
+    a = a + b + my;
+    d = rotr32(d ^ a, 8u);
+    c = c + d;
+    b = rotr32(b ^ c, 7u);
+    return vec4<u32>(a, b, c, d);
 }
 
 fn blake3_compress_single_root(msg: array<u32, 16>, block_len: u32) -> array<u32, 8> {
-    var v: array<u32, 16> = array<u32, 16>(
-        BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
-        BLAKE3_IV[4], BLAKE3_IV[5], BLAKE3_IV[6], BLAKE3_IV[7],
-        BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
-        0u,           0u,           block_len,    BLAKE3_FLAGS_SINGLE_ROOT,
-    );
+    var v0 = BLAKE3_IV[0];
+    var v1 = BLAKE3_IV[1];
+    var v2 = BLAKE3_IV[2];
+    var v3 = BLAKE3_IV[3];
+    var v4 = BLAKE3_IV[4];
+    var v5 = BLAKE3_IV[5];
+    var v6 = BLAKE3_IV[6];
+    var v7 = BLAKE3_IV[7];
+    var v8 = BLAKE3_IV[0];
+    var v9 = BLAKE3_IV[1];
+    var v10 = BLAKE3_IV[2];
+    var v11 = BLAKE3_IV[3];
+    var v12 = 0u;
+    var v13 = 0u;
+    var v14 = block_len;
+    var v15 = BLAKE3_FLAGS_SINGLE_ROOT;
 
-    var m = msg;
-    blake3_round(&v, m);
-    m = blake3_permute(m);
-    blake3_round(&v, m);
-    m = blake3_permute(m);
-    blake3_round(&v, m);
-    m = blake3_permute(m);
-    blake3_round(&v, m);
-    m = blake3_permute(m);
-    blake3_round(&v, m);
-    m = blake3_permute(m);
-    blake3_round(&v, m);
-    m = blake3_permute(m);
-    blake3_round(&v, m);
+    var t: vec4<u32>;
+
+    // Round 0
+    t = blake3_g(v0, v4, v8, v12, msg[0], msg[1]); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g(v1, v5, v9, v13, msg[2], msg[3]); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g(v2, v6, v10, v14, msg[4], msg[5]); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g(v3, v7, v11, v15, msg[6], msg[7]); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g(v0, v5, v10, v15, msg[8], msg[9]); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g(v1, v6, v11, v12, msg[10], msg[11]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g(v2, v7, v8, v13, msg[12], msg[13]); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g(v3, v4, v9, v14, msg[14], msg[15]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+    // Round 1
+    t = blake3_g(v0, v4, v8, v12, msg[2], msg[6]); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g(v1, v5, v9, v13, msg[3], msg[10]); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g(v2, v6, v10, v14, msg[7], msg[0]); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g(v3, v7, v11, v15, msg[4], msg[13]); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g(v0, v5, v10, v15, msg[1], msg[11]); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g(v1, v6, v11, v12, msg[12], msg[5]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g(v2, v7, v8, v13, msg[9], msg[14]); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g(v3, v4, v9, v14, msg[15], msg[8]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+    // Round 2
+    t = blake3_g(v0, v4, v8, v12, msg[3], msg[4]); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g(v1, v5, v9, v13, msg[10], msg[12]); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g(v2, v6, v10, v14, msg[13], msg[2]); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g(v3, v7, v11, v15, msg[7], msg[14]); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g(v0, v5, v10, v15, msg[6], msg[5]); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g(v1, v6, v11, v12, msg[9], msg[0]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g(v2, v7, v8, v13, msg[11], msg[15]); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g(v3, v4, v9, v14, msg[8], msg[1]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+    // Round 3
+    t = blake3_g(v0, v4, v8, v12, msg[10], msg[7]); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g(v1, v5, v9, v13, msg[12], msg[9]); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g(v2, v6, v10, v14, msg[14], msg[3]); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g(v3, v7, v11, v15, msg[13], msg[15]); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g(v0, v5, v10, v15, msg[4], msg[0]); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g(v1, v6, v11, v12, msg[11], msg[2]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g(v2, v7, v8, v13, msg[5], msg[8]); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g(v3, v4, v9, v14, msg[1], msg[6]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+    // Round 4
+    t = blake3_g(v0, v4, v8, v12, msg[12], msg[13]); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g(v1, v5, v9, v13, msg[9], msg[11]); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g(v2, v6, v10, v14, msg[15], msg[10]); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g(v3, v7, v11, v15, msg[14], msg[8]); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g(v0, v5, v10, v15, msg[7], msg[2]); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g(v1, v6, v11, v12, msg[5], msg[3]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g(v2, v7, v8, v13, msg[0], msg[1]); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g(v3, v4, v9, v14, msg[6], msg[4]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+    // Round 5
+    t = blake3_g(v0, v4, v8, v12, msg[9], msg[14]); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g(v1, v5, v9, v13, msg[11], msg[5]); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g(v2, v6, v10, v14, msg[8], msg[12]); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g(v3, v7, v11, v15, msg[15], msg[1]); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g(v0, v5, v10, v15, msg[13], msg[3]); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g(v1, v6, v11, v12, msg[0], msg[10]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g(v2, v7, v8, v13, msg[2], msg[6]); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g(v3, v4, v9, v14, msg[4], msg[7]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+    // Round 6
+    t = blake3_g(v0, v4, v8, v12, msg[11], msg[15]); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g(v1, v5, v9, v13, msg[5], msg[0]); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g(v2, v6, v10, v14, msg[1], msg[9]); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g(v3, v7, v11, v15, msg[8], msg[6]); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g(v0, v5, v10, v15, msg[14], msg[10]); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g(v1, v6, v11, v12, msg[2], msg[12]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g(v2, v7, v8, v13, msg[3], msg[4]); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g(v3, v4, v9, v14, msg[7], msg[13]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
 
     return array<u32, 8>(
-        v[0] ^ v[8],
-        v[1] ^ v[9],
-        v[2] ^ v[10],
-        v[3] ^ v[11],
-        v[4] ^ v[12],
-        v[5] ^ v[13],
-        v[6] ^ v[14],
-        v[7] ^ v[15],
+        v0 ^ v8,
+        v1 ^ v9,
+        v2 ^ v10,
+        v3 ^ v11,
+        v4 ^ v12,
+        v5 ^ v13,
+        v6 ^ v14,
+        v7 ^ v15,
     );
 }
 
@@ -215,18 +372,61 @@ fn hash_rows_to_leaves(
 
     var block: array<u32, 16>;
     var block_idx: u32 = 0u;
+    var j: u32 = 0u;
 
     // Word 0: (num_cols as u32).to_le_bytes() interpreted as big-endian SHA-256 word.
     block[0] = bswap32(hash_params.num_cols);
-    block_idx = 1u;
+    if (hash_params.row_words >= 15u) {
+        block[1] = bswap32(matrix_u32[row_base]);
+        block[2] = bswap32(matrix_u32[row_base + 1u]);
+        block[3] = bswap32(matrix_u32[row_base + 2u]);
+        block[4] = bswap32(matrix_u32[row_base + 3u]);
+        block[5] = bswap32(matrix_u32[row_base + 4u]);
+        block[6] = bswap32(matrix_u32[row_base + 5u]);
+        block[7] = bswap32(matrix_u32[row_base + 6u]);
+        block[8] = bswap32(matrix_u32[row_base + 7u]);
+        block[9] = bswap32(matrix_u32[row_base + 8u]);
+        block[10] = bswap32(matrix_u32[row_base + 9u]);
+        block[11] = bswap32(matrix_u32[row_base + 10u]);
+        block[12] = bswap32(matrix_u32[row_base + 11u]);
+        block[13] = bswap32(matrix_u32[row_base + 12u]);
+        block[14] = bswap32(matrix_u32[row_base + 13u]);
+        block[15] = bswap32(matrix_u32[row_base + 14u]);
+        sha256_compress(&state, &block);
+        j = 15u;
+        block_idx = 0u;
+    } else {
+        block_idx = 1u;
+    }
 
-    for (var j: u32 = 0u; j < hash_params.row_words; j = j + 1u) {
+    // Unrolled 16-word full-block fast path.
+    while (j + 16u <= hash_params.row_words) {
+        let base = row_base + j;
+        block[0] = bswap32(matrix_u32[base]);
+        block[1] = bswap32(matrix_u32[base + 1u]);
+        block[2] = bswap32(matrix_u32[base + 2u]);
+        block[3] = bswap32(matrix_u32[base + 3u]);
+        block[4] = bswap32(matrix_u32[base + 4u]);
+        block[5] = bswap32(matrix_u32[base + 5u]);
+        block[6] = bswap32(matrix_u32[base + 6u]);
+        block[7] = bswap32(matrix_u32[base + 7u]);
+        block[8] = bswap32(matrix_u32[base + 8u]);
+        block[9] = bswap32(matrix_u32[base + 9u]);
+        block[10] = bswap32(matrix_u32[base + 10u]);
+        block[11] = bswap32(matrix_u32[base + 11u]);
+        block[12] = bswap32(matrix_u32[base + 12u]);
+        block[13] = bswap32(matrix_u32[base + 13u]);
+        block[14] = bswap32(matrix_u32[base + 14u]);
+        block[15] = bswap32(matrix_u32[base + 15u]);
+        sha256_compress(&state, &block);
+        j = j + 16u;
+    }
+
+    // Tail loop for remaining words (at most 15).
+    while (j < hash_params.row_words) {
         block[block_idx] = bswap32(matrix_u32[row_base + j]);
         block_idx = block_idx + 1u;
-        if (block_idx == 16u) {
-            sha256_compress(&state, &block);
-            block_idx = 0u;
-        }
+        j = j + 1u;
     }
 
     // SHA-256 padding: 0x80 byte followed by zeros and 64-bit big-endian bit length.
@@ -254,29 +454,28 @@ fn hash_rows_to_leaves(
 
     // Convert SHA-256 big-endian words to raw digest byte order (little-endian u32 words)
     // and immediately apply BLAKE3 leaf hash (32-byte input).
-    var leaf_msg: array<u32, 16>;
-    leaf_msg[0] = bswap32(state[0]);
-    leaf_msg[1] = bswap32(state[1]);
-    leaf_msg[2] = bswap32(state[2]);
-    leaf_msg[3] = bswap32(state[3]);
-    leaf_msg[4] = bswap32(state[4]);
-    leaf_msg[5] = bswap32(state[5]);
-    leaf_msg[6] = bswap32(state[6]);
-    leaf_msg[7] = bswap32(state[7]);
-    leaf_msg[8] = 0u;
-    leaf_msg[9] = 0u;
-    leaf_msg[10] = 0u;
-    leaf_msg[11] = 0u;
-    leaf_msg[12] = 0u;
-    leaf_msg[13] = 0u;
-    leaf_msg[14] = 0u;
-    leaf_msg[15] = 0u;
+    let leaf_msg = array<u32, 16>(
+        bswap32(state[0]),
+        bswap32(state[1]),
+        bswap32(state[2]),
+        bswap32(state[3]),
+        bswap32(state[4]),
+        bswap32(state[5]),
+        bswap32(state[6]),
+        bswap32(state[7]),
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    );
 
-    var leaf = blake3_compress_single_root(leaf_msg, 32u);
+    let leaf = blake3_compress_single_root(leaf_msg, 32u);
     let dst_base = row * 8u;
-    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-        merkle_nodes[dst_base + i] = leaf[i];
-    }
+    merkle_nodes[dst_base] = leaf[0];
+    merkle_nodes[dst_base + 1u] = leaf[1];
+    merkle_nodes[dst_base + 2u] = leaf[2];
+    merkle_nodes[dst_base + 3u] = leaf[3];
+    merkle_nodes[dst_base + 4u] = leaf[4];
+    merkle_nodes[dst_base + 5u] = leaf[5];
+    merkle_nodes[dst_base + 6u] = leaf[6];
+    merkle_nodes[dst_base + 7u] = leaf[7];
 }
 
 // Reduce one Merkle level: dst[i] = BLAKE3(src[2*i] || src[2*i + 1]).
@@ -295,15 +494,33 @@ fn merkle_reduce_level(
     let left_base = (level_params.src_node_offset + (i << 1u)) * 8u;
     let right_base = left_base + 8u;
 
-    var msg: array<u32, 16>;
-    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        msg[k] = merkle_nodes[left_base + k];
-        msg[8u + k] = merkle_nodes[right_base + k];
-    }
+    let msg = array<u32, 16>(
+        merkle_nodes[left_base],
+        merkle_nodes[left_base + 1u],
+        merkle_nodes[left_base + 2u],
+        merkle_nodes[left_base + 3u],
+        merkle_nodes[left_base + 4u],
+        merkle_nodes[left_base + 5u],
+        merkle_nodes[left_base + 6u],
+        merkle_nodes[left_base + 7u],
+        merkle_nodes[right_base],
+        merkle_nodes[right_base + 1u],
+        merkle_nodes[right_base + 2u],
+        merkle_nodes[right_base + 3u],
+        merkle_nodes[right_base + 4u],
+        merkle_nodes[right_base + 5u],
+        merkle_nodes[right_base + 6u],
+        merkle_nodes[right_base + 7u],
+    );
 
-    var parent = blake3_compress_single_root(msg, 64u);
+    let parent = blake3_compress_single_root(msg, 64u);
     let dst_base = (level_params.dst_node_offset + i) * 8u;
-    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        merkle_nodes[dst_base + k] = parent[k];
-    }
+    merkle_nodes[dst_base] = parent[0];
+    merkle_nodes[dst_base + 1u] = parent[1];
+    merkle_nodes[dst_base + 2u] = parent[2];
+    merkle_nodes[dst_base + 3u] = parent[3];
+    merkle_nodes[dst_base + 4u] = parent[4];
+    merkle_nodes[dst_base + 5u] = parent[5];
+    merkle_nodes[dst_base + 6u] = parent[6];
+    merkle_nodes[dst_base + 7u] = parent[7];
 }

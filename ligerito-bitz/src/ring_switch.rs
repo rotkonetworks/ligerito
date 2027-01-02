@@ -30,17 +30,18 @@ pub fn beta() -> [F; 4] {
 
 /// Precomputed row-echelon table for exact constant-time decomposition of `GF(2^128)` into
 /// `4 x 32 = 128` bits over the basis `{e_u * beta_d}`.
-fn echelon() -> &'static Vec<(u128, u128, u32)> {
-    static E: OnceLock<Vec<(u128, u128, u32)>> = OnceLock::new();
+fn echelon() -> &'static [(u128, u128, u32); 128] {
+    static E: OnceLock<[(u128, u128, u32); 128]> = OnceLock::new();
     E.get_or_init(|| {
         let b = beta();
-        let mut rows: Vec<(u128, u128, u32)> = Vec::new();
+        let mut rows = [(0u128, 0u128, 0u32); 128];
+        let mut len = 0usize;
         for d in 0..4 {
             for u in 0..32 {
                 let k = 32 * d + u;
                 let mut v = val(F::from(T::from(1u32 << u)).mul(&b[d]));
                 let mut c = 1u128 << k;
-                for &(rv, rc, pivot) in &rows {
+                for &(rv, rc, pivot) in &rows[..len] {
                     if (v >> pivot) & 1 == 1 {
                         v ^= rv;
                         c ^= rc;
@@ -48,8 +49,13 @@ fn echelon() -> &'static Vec<(u128, u128, u32)> {
                 }
                 assert!(v != 0, "basis is not independent");
                 let pivot = 127 - v.leading_zeros();
-                rows.push((v, c, pivot));
-                rows.sort_by(|a, b| b.0.cmp(&a.0));
+                let mut pos = len;
+                while pos > 0 && rows[pos - 1].0 < v {
+                    rows[pos] = rows[pos - 1];
+                    pos -= 1;
+                }
+                rows[pos] = (v, c, pivot);
+                len += 1;
             }
         }
         rows
@@ -79,15 +85,32 @@ fn decomp_table() -> &'static [[u128; 256]; 16] {
     })
 }
 
+/// Precomputed lifted basis elements `lift(e_b) = F::from(T::from(1u32 << b))` for `b in 0..32`.
+fn lifted_basis() -> &'static [F; 32] {
+    static LB: OnceLock<[F; 32]> = OnceLock::new();
+    LB.get_or_init(|| {
+        let mut arr = [F::zero(); 32];
+        for (b, slot) in arr.iter_mut().enumerate() {
+            *slot = F::from(T::from(1u32 << b));
+        }
+        arr
+    })
+}
+
 /// Decompose `x in GF(2^128)` into 4 `u32` words representing the 128 bits `c_{d, u}`
 /// such that `x = sum_{d=0..4} sum_{u=0..32} c_{d, u} * lift(e_u) * beta_d`.
 pub fn decompose_bits_128(x: F) -> [u32; 4] {
     let tbl = decomp_table();
-    let bytes = val(x).to_le_bytes();
-    let mut c = 0u128;
-    for i in 0..16 {
-        c ^= tbl[i][bytes[i] as usize];
-    }
+    let b = val(x).to_le_bytes();
+    let t0 = tbl[0][b[0] as usize] ^ tbl[1][b[1] as usize];
+    let t1 = tbl[2][b[2] as usize] ^ tbl[3][b[3] as usize];
+    let t2 = tbl[4][b[4] as usize] ^ tbl[5][b[5] as usize];
+    let t3 = tbl[6][b[6] as usize] ^ tbl[7][b[7] as usize];
+    let t4 = tbl[8][b[8] as usize] ^ tbl[9][b[9] as usize];
+    let t5 = tbl[10][b[10] as usize] ^ tbl[11][b[11] as usize];
+    let t6 = tbl[12][b[12] as usize] ^ tbl[13][b[13] as usize];
+    let t7 = tbl[14][b[14] as usize] ^ tbl[15][b[15] as usize];
+    let c = ((t0 ^ t1) ^ (t2 ^ t3)) ^ ((t4 ^ t5) ^ (t6 ^ t7));
     [c as u32, (c >> 32) as u32, (c >> 64) as u32, (c >> 96) as u32]
 }
 
@@ -119,23 +142,68 @@ pub fn pack_bits_matrix(bits: &[u8], l1: usize, l2: usize, target_len: usize) ->
     let cols_packed = l2 / 32;
     let used = l1 * cols_packed;
     assert!(target_len >= used && target_len.is_power_of_two());
-    let mut out = vec![T::zero(); target_len];
-    let pack_slice = |dst: &mut [T], src: &[u8]| {
-        for (out_elem, chunk) in dst.iter_mut().zip(src.chunks_exact(32)) {
-            *out_elem = T::from(pack_32_bits(chunk));
-        }
-    };
     #[cfg(feature = "parallel")]
     if used >= 4096 {
+        let mut out = vec![T::zero(); target_len];
         const CHUNK_WORDS: usize = 1024;
         out[..used]
             .par_chunks_mut(CHUNK_WORDS)
             .zip(bits.par_chunks(CHUNK_WORDS * 32))
-            .for_each(|(dst, src)| pack_slice(dst, src));
+            .for_each(|(dst, src)| {
+                for (out_elem, chunk) in dst.iter_mut().zip(src.chunks_exact(32)) {
+                    *out_elem = T::from(pack_32_bits(chunk));
+                }
+            });
         return out;
     }
-    pack_slice(&mut out[..used], bits);
+    let mut out = Vec::with_capacity(target_len);
+    out.extend(bits.chunks_exact(32).map(|c| T::from(pack_32_bits(c))));
+    out.resize(target_len, T::zero());
     out
+}
+
+/// Precompute 16x256 byte lookup table mapping `val(x)` directly to
+/// `sum_{m=0..128} gamma^m * bit_m(x)` by composing `decomp_table()` with `g_pows`.
+fn build_row_w_table(g_pows: &[F; 128]) -> [[F; 256]; 16] {
+    let dtbl = decomp_table();
+    let mut img = [F::zero(); 128];
+    for k in 0..128 {
+        let mut mask = dtbl[k / 8][1usize << (k % 8)];
+        let mut acc = F::zero();
+        while mask != 0 {
+            let m = mask.trailing_zeros() as usize;
+            acc = acc.add(&g_pows[m]);
+            mask &= mask - 1;
+        }
+        img[k] = acc;
+    }
+    let mut row_w_tbl = [[F::zero(); 256]; 16];
+    for byte_idx in 0..16 {
+        let tbl = &mut row_w_tbl[byte_idx];
+        for b in 0..8 {
+            let step = 1usize << b;
+            let basis = img[8 * byte_idx + b];
+            for j in 0..step {
+                tbl[step + j] = tbl[j].add(&basis);
+            }
+        }
+    }
+    row_w_tbl
+}
+
+/// Evaluate `sum_{m=0..128} gamma^m * bit_m(x)` via 16 byte lookups and a 4-deep XOR tree.
+#[inline(always)]
+fn eval_row_w(row_w_tbl: &[[F; 256]; 16], x: F) -> F {
+    let b = val(x).to_le_bytes();
+    let t0 = row_w_tbl[0][b[0] as usize].add(&row_w_tbl[1][b[1] as usize]);
+    let t1 = row_w_tbl[2][b[2] as usize].add(&row_w_tbl[3][b[3] as usize]);
+    let t2 = row_w_tbl[4][b[4] as usize].add(&row_w_tbl[5][b[5] as usize]);
+    let t3 = row_w_tbl[6][b[6] as usize].add(&row_w_tbl[7][b[7] as usize]);
+    let t4 = row_w_tbl[8][b[8] as usize].add(&row_w_tbl[9][b[9] as usize]);
+    let t5 = row_w_tbl[10][b[10] as usize].add(&row_w_tbl[11][b[11] as usize]);
+    let t6 = row_w_tbl[12][b[12] as usize].add(&row_w_tbl[13][b[13] as usize]);
+    let t7 = row_w_tbl[14][b[14] as usize].add(&row_w_tbl[15][b[15] as usize]);
+    t0.add(&t1).add(&t2.add(&t3)).add(&t4.add(&t5).add(&t6.add(&t7)))
 }
 
 /// Build the single ring-switched `ligerito::LinearClaim<BinaryElem128>` proving all `l2` column
@@ -172,90 +240,86 @@ pub fn ring_switch_claim(
         cur_a = cur_a.mul(&alpha);
     }
 
-    // Precompute 16x256 byte lookup table mapping `val(zi)` directly to `row_w[i]`
-    // by composing `decomp_table()` with `g_pows`.
-    let dtbl = decomp_table();
-    let mut img = [F::zero(); 128];
-    for k in 0..128 {
-        let mut mask = dtbl[k / 8][1usize << (k % 8)];
-        let mut acc = F::zero();
-        while mask != 0 {
-            let m = mask.trailing_zeros() as usize;
-            acc = acc.add(&g_pows[m]);
-            mask &= mask - 1;
-        }
-        img[k] = acc;
-    }
-    let mut row_w_tbl = [[F::zero(); 256]; 16];
-    for byte_idx in 0..16 {
-        let tbl = &mut row_w_tbl[byte_idx];
-        for b in 0..8 {
-            let step = 1usize << b;
-            let basis = img[8 * byte_idx + b];
-            for j in 0..step {
-                tbl[step + j] = tbl[j].add(&basis);
-            }
-        }
-    }
+    let row_w_tbl = build_row_w_table(&g_pows);
 
-    // Row weights from bit-decomposed `z` via 16 byte lookups + 15 XORs.
-    let compute_row_w = |&zi: &F| -> F {
-        let bytes = val(zi).to_le_bytes();
-        let mut acc = row_w_tbl[0][bytes[0] as usize];
-        for i in 1..16 {
-            acc = acc.add(&row_w_tbl[i][bytes[i] as usize]);
-        }
-        acc
-    };
+    // Row weights from bit-decomposed `z` written directly into the preallocated output Vec.
     #[cfg(feature = "parallel")]
     let row_w: Vec<F> = if l1 >= 1024 {
-        z.par_iter().map(compute_row_w).collect()
+        const CHUNK_ROWS: usize = 1024;
+        let mut out = vec![F::zero(); l1];
+        out.par_chunks_mut(CHUNK_ROWS)
+            .zip(z.par_chunks(CHUNK_ROWS))
+            .for_each(|(dst, src)| {
+                for (slot, &zi) in dst.iter_mut().zip(src.iter()) {
+                    *slot = eval_row_w(&row_w_tbl, zi);
+                }
+            });
+        out
     } else {
-        z.iter().map(compute_row_w).collect()
+        let mut out = Vec::with_capacity(l1);
+        for &zi in z {
+            out.push(eval_row_w(&row_w_tbl, zi));
+        }
+        out
     };
     #[cfg(not(feature = "parallel"))]
-    let row_w: Vec<F> = z.iter().map(compute_row_w).collect();
+    let row_w: Vec<F> = {
+        let mut out = Vec::with_capacity(l1);
+        for &zi in z {
+            out.push(eval_row_w(&row_w_tbl, zi));
+        }
+        out
+    };
 
-    // Claimed batched evaluation value from bit-decomposed `c` (parallel across packed columns).
-    let compute_col_val = |(k, &ak): (usize, &F)| -> F {
-        let mut s_words = [0u32; 128];
-        for b in 0..32 {
-            let cb_words = decompose_bits_128(c[k * 32 + b]);
-            for d in 0..4 {
-                let mut w = cb_words[d];
-                while w != 0 {
-                    let u = w.trailing_zeros() as usize;
-                    s_words[32 * d + u] |= 1u32 << b;
-                    w &= w - 1;
+    // By GF(2)-linearity of `lift` and distributivity:
+    //   sum_{m=0..128} gamma^m * lift(S_{k, m})
+    //     = sum_{b=0..32} lift(e_b) * (sum_{m=0..128} gamma^m * bit_m(c_{32*k + b}))
+    //     = sum_{b=0..32} lift(e_b) * eval_row_w(&row_w_tbl, c[32*k + b])
+    // Reusing `row_w_tbl` reduces per-column GF(2^128) muls from 129 to <= 32 (31 for k == 0).
+    let lb = lifted_basis();
+    let compute_col_val = |k: usize, ak: F| -> F {
+        let col_c = &c[k * 32..(k + 1) * 32];
+        let mut inner = if val(col_c[0]) != 0 {
+            eval_row_w(&row_w_tbl, col_c[0])
+        } else {
+            F::zero()
+        };
+        for b in 1..32 {
+            let cb = col_c[b];
+            if val(cb) != 0 {
+                let w = eval_row_w(&row_w_tbl, cb);
+                if val(w) != 0 {
+                    inner = inner.add(&w.mul(&lb[b]));
                 }
             }
         }
-        let mut inner = F::zero();
-        for m in 0..128 {
-            if s_words[m] != 0 {
-                inner = inner.add(&g_pows[m].mul(&F::from(T::from(s_words[m]))));
-            }
+        if val(inner) == 0 {
+            F::zero()
+        } else if k == 0 {
+            inner
+        } else {
+            ak.mul(&inner)
         }
-        ak.mul(&inner)
     };
+
     #[cfg(feature = "parallel")]
     let value: F = if cols_packed >= 32 {
         a_pows
             .par_iter()
             .enumerate()
-            .map(compute_col_val)
+            .map(|(k, &ak)| compute_col_val(k, ak))
             .reduce(F::zero, |acc, x| acc.add(&x))
     } else {
         a_pows
             .iter()
             .enumerate()
-            .fold(F::zero(), |acc, pair| acc.add(&compute_col_val(pair)))
+            .fold(F::zero(), |acc, (k, &ak)| acc.add(&compute_col_val(k, ak)))
     };
     #[cfg(not(feature = "parallel"))]
     let value: F = a_pows
         .iter()
         .enumerate()
-        .fold(F::zero(), |acc, pair| acc.add(&compute_col_val(pair)));
+        .fold(F::zero(), |acc, (k, &ak)| acc.add(&compute_col_val(k, ak)));
 
     LinearClaim::outer_product(row_w, a_pows, value)
 }
@@ -347,6 +411,64 @@ mod tests {
             let k = idx % cols_packed;
             assert_eq!(w, expected_row_w[i].mul(&a_pows[k]), "mismatch at ({i}, {k})");
         });
+    }
+
+    #[test]
+    fn ring_switch_value_matches_s_words_reference() {
+        let mut s = 0x1357_9bdf_2468_ace0_fedc_ba98_7654_3211u128;
+        let alpha = fe(0xdead_beef_cafe_babe_1122_3344_5566_7788);
+        let gamma = fe(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+
+        let mut g_pows = [F::one(); 128];
+        for m in 1..128 {
+            g_pows[m] = g_pows[m - 1].mul(&gamma);
+        }
+
+        for &(l1, l2) in &[(8usize, 32usize), (16, 64), (16, 1024)] {
+            let cols_packed = l2 / 32;
+            let z = vec![F::one(); l1];
+            let mut c = Vec::with_capacity(l2);
+            for j in 0..l2 {
+                let raw = if j % 7 == 0 {
+                    0
+                } else {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    s
+                };
+                c.push(fe(raw));
+            }
+
+            let claim = ring_switch_claim(&z, &c, l1, l2, alpha, gamma);
+
+            let mut expected = F::zero();
+            let mut ak = F::one();
+            for k in 0..cols_packed {
+                let mut s_words = [0u32; 128];
+                for b in 0..32 {
+                    let cb_words = decompose_bits_128(c[k * 32 + b]);
+                    for d in 0..4 {
+                        let mut w = cb_words[d];
+                        while w != 0 {
+                            let u = w.trailing_zeros() as usize;
+                            s_words[32 * d + u] |= 1u32 << b;
+                            w &= w - 1;
+                        }
+                    }
+                }
+                let mut inner = F::zero();
+                for m in 0..128 {
+                    if s_words[m] != 0 {
+                        inner = inner.add(&g_pows[m].mul(&F::from(T::from(s_words[m]))));
+                    }
+                }
+                expected = expected.add(&ak.mul(&inner));
+                ak = ak.mul(&alpha);
+            }
+
+            assert_eq!(claim.value, expected, "value mismatch for ({l1}, {l2})");
+        }
     }
 
     #[test]

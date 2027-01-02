@@ -20,19 +20,37 @@ struct RsParams {
 @group(0) @binding(1) var<storage, read> aux: array<u32>; // pis for pi_scale; twiddles for fft_pass
 @group(0) @binding(2) var<uniform> params: RsParams;
 
+// Branchless 16x16 -> 32-bit carryless multiply using residue-mod-3 decomposition.
+// Inputs must be masked to 16 bits. Max multiplicity per bucket is 6 (< 8), so
+// carries stay strictly within each 3-bit lane and never corrupt the mod-3 parity bit.
+fn clmul16(a: u32, b: u32) -> u32 {
+    let a0 = a & 0x9249u;
+    let a1 = a & 0x2492u;
+    let a2 = a & 0x4924u;
+    let b0 = b & 0x9249u;
+    let b1 = b & 0x2492u;
+    let b2 = b & 0x4924u;
+
+    let t0 = (a0 * b0) ^ (a1 * b2) ^ (a2 * b1);
+    let t1 = (a0 * b1) ^ (a1 * b0) ^ (a2 * b2);
+    let t2 = (a0 * b2) ^ (a1 * b1) ^ (a2 * b0);
+
+    return (t0 & 0x49249249u) | (t1 & 0x92492492u) | (t2 & 0x24924924u);
+}
+
+// Branchless, loop-free 32x32 -> 64-bit carryless multiply via 3-way Karatsuba over clmul16.
 fn clmul32(a: u32, b: u32) -> vec2<u32> {
-    var lo: u32 = 0u;
-    var hi: u32 = 0u;
+    let a_lo = a & 0xFFFFu;
+    let a_hi = a >> 16u;
+    let b_lo = b & 0xFFFFu;
+    let b_hi = b >> 16u;
 
-    for (var bit: u32 = 0u; bit < 32u; bit = bit + 1u) {
-        if (((b >> bit) & 1u) != 0u) {
-            lo ^= a << bit;
-            if (bit > 0u) {
-                hi ^= a >> (32u - bit);
-            }
-        }
-    }
+    let z0 = clmul16(a_lo, b_lo);
+    let z2 = clmul16(a_hi, b_hi);
+    let z1 = clmul16(a_lo ^ a_hi, b_lo ^ b_hi) ^ z0 ^ z2;
 
+    let lo = z0 ^ (z1 << 16u);
+    let hi = z2 ^ (z1 >> 16u);
     return vec2<u32>(lo, hi);
 }
 
@@ -75,7 +93,14 @@ fn pi_scale_gf32(
         return;
     }
 
-    let row = tid / params.num_cols;
+    let cols = params.num_cols;
+    var row: u32;
+    if ((cols & (cols - 1u)) == 0u) {
+        row = tid >> countTrailingZeros(cols);
+    } else {
+        row = tid / cols;
+    }
+
     matrix[tid] = gf32_mul(matrix[tid], aux[row]);
 }
 
@@ -93,19 +118,59 @@ fn fft_pass_gf32(
         return;
     }
 
-    let col = tid % params.num_cols;
-    let b_flat = tid / params.num_cols;
-    let block = b_flat / params.stride;
-    let offset = b_flat % params.stride;
+    let cols = params.num_cols;
+    let stride = params.stride;
 
-    let r0 = block * (params.stride << 1u) + offset;
-    let r1 = r0 + params.stride;
-    let idx0 = r0 * params.num_cols + col;
-    let idx1 = r1 * params.num_cols + col;
+    var col: u32;
+    var b_flat: u32;
+    let cols_is_pow2 = (cols & (cols - 1u)) == 0u;
+    var cols_shift: u32 = 0u;
+    if (cols_is_pow2) {
+        cols_shift = countTrailingZeros(cols);
+        col = tid & (cols - 1u);
+        b_flat = tid >> cols_shift;
+    } else {
+        col = tid % cols;
+        b_flat = tid / cols;
+    }
+
+    var block: u32;
+    var offset: u32;
+    var r0: u32;
+    if ((stride & (stride - 1u)) == 0u) {
+        let stride_shift = countTrailingZeros(stride);
+        block = b_flat >> stride_shift;
+        offset = b_flat & (stride - 1u);
+        if (stride_shift < 31u) {
+            r0 = (block << (stride_shift + 1u)) + offset;
+        } else {
+            r0 = block * (stride << 1u) + offset;
+        }
+    } else {
+        block = b_flat / stride;
+        offset = b_flat % stride;
+        r0 = block * (stride << 1u) + offset;
+    }
+
+    let r1 = r0 + stride;
+    var idx0: u32;
+    var idx1: u32;
+    if (cols_is_pow2) {
+        idx0 = (r0 << cols_shift) + col;
+        idx1 = (r1 << cols_shift) + col;
+    } else {
+        idx0 = r0 * cols + col;
+        idx1 = r1 * cols + col;
+    }
 
     let lambda = aux[params.twiddle_base + block];
     let u = matrix[idx0];
     let w = matrix[idx1];
+
+    if (lambda == 0u) {
+        matrix[idx1] = w ^ u;
+        return;
+    }
 
     let u_new = u ^ gf32_mul(lambda, w);
     let w_new = w ^ u_new;

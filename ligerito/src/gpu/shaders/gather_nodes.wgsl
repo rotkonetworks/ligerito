@@ -27,7 +27,12 @@ fn gather_merkle_nodes(
 
     let src_base = node_indices[i] * 8u;
     let dst_base = i * 8u;
-    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        out_nodes[dst_base + k] = merkle_nodes[src_base + k];
-    }
+    out_nodes[dst_base + 0u] = merkle_nodes[src_base + 0u];
+    out_nodes[dst_base + 1u] = merkle_nodes[src_base + 1u];
+    out_nodes[dst_base + 2u] = merkle_nodes[src_base + 2u];
+    out_nodes[dst_base + 3u] = merkle_nodes[src_base + 3u];
+    out_nodes[dst_base + 4u] = merkle_nodes[src_base + 4u];
+    out_nodes[dst_base + 5u] = merkle_nodes[src_base + 5u];
+    out_nodes[dst_base + 6u] = merkle_nodes[src_base + 6u];
+    out_nodes[dst_base + 7u] = merkle_nodes[src_base + 7u];
 }

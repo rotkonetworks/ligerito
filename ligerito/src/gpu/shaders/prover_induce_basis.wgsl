@@ -19,6 +19,9 @@ struct InduceParams {
 @group(0) @binding(2) var<storage, read_write> basis: array<vec4<u32>>;
 @group(0) @binding(3) var<uniform> params: InduceParams;
 
+var<workgroup> sh_pref: array<vec4<u32>, 64>;
+var<workgroup> sh_sks_lo: array<vec4<u32>, 512>;
+
 @compute @workgroup_size(256)
 fn induce_and_glue_basis_gf128(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -26,26 +29,66 @@ fn induce_and_glue_basis_gf128(
     @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
     let linear_wg = wg_id.y * num_wg.x + wg_id.x;
-    let j = linear_wg * 256u + local_id.x;
-    if (j >= params.basis_len) {
-        return;
-    }
+    let j_hi = linear_wg;
+    let lid = local_id.x;
+    let j = (j_hi << 8u) | lid;
+    let active = j < params.basis_len;
+    let lo_bits = min(params.log_dim, 8u);
 
     var sum = vec4<u32>(0u);
-    for (var q: u32 = 0u; q < params.num_queries; q = q + 1u) {
-        var term = alpha_pows[q];
-        let base = q * params.log_dim;
-        for (var bit: u32 = 0u; bit < params.log_dim; bit = bit + 1u) {
-            if (((j >> bit) & 1u) != 0u) {
-                term = gf128_mul(term, sks_x_lifted[base + bit]);
+
+    for (var q_base: u32 = 0u; q_base < params.num_queries; q_base = q_base + 64u) {
+        let tile_q = min(64u, params.num_queries - q_base);
+
+        if (lid < tile_q) {
+            let q = q_base + lid;
+            var pref = alpha_pows[q];
+            let base = q * params.log_dim;
+            for (var bit: u32 = 8u; bit < params.log_dim; bit = bit + 1u) {
+                if (((j_hi >> (bit - 8u)) & 1u) != 0u) {
+                    pref = gf128_mul(pref, sks_x_lifted[base + bit]);
+                }
+            }
+            sh_pref[lid] = pref;
+        }
+
+        let lo_total = tile_q * lo_bits;
+        let idx0 = lid;
+        if (idx0 < lo_total) {
+            let qi = idx0 / lo_bits;
+            let b = idx0 - qi * lo_bits;
+            sh_sks_lo[qi * 8u + b] = sks_x_lifted[(q_base + qi) * params.log_dim + b];
+        }
+        let idx1 = lid + 256u;
+        if (idx1 < lo_total) {
+            let qi = idx1 / lo_bits;
+            let b = idx1 - qi * lo_bits;
+            sh_sks_lo[qi * 8u + b] = sks_x_lifted[(q_base + qi) * params.log_dim + b];
+        }
+
+        workgroupBarrier();
+
+        if (active) {
+            for (var qi: u32 = 0u; qi < tile_q; qi = qi + 1u) {
+                var term = sh_pref[qi];
+                let lo_base = qi * 8u;
+                for (var b: u32 = 0u; b < lo_bits; b = b + 1u) {
+                    if (((lid >> b) & 1u) != 0u) {
+                        term = gf128_mul(term, sh_sks_lo[lo_base + b]);
+                    }
+                }
+                sum ^= term;
             }
         }
-        sum ^= term;
+
+        workgroupBarrier();
     }
 
-    if (params.glue_mode == 0u) {
-        basis[j] = sum;
-    } else {
-        basis[j] = basis[j] ^ gf128_mul(params.beta, sum);
+    if (active) {
+        if (params.glue_mode == 0u) {
+            basis[j] = sum;
+        } else {
+            basis[j] = basis[j] ^ gf128_mul(params.beta, sum);
+        }
     }
 }

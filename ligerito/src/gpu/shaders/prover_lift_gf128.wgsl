@@ -15,6 +15,8 @@ struct LiftParams {
 @group(0) @binding(2) var<storage, read_write> out_v: array<vec4<u32>>;
 @group(0) @binding(3) var<uniform> params: LiftParams;
 
+var<workgroup> sh_eq: array<vec4<u32>, 256>;
+
 @compute @workgroup_size(256)
 fn partial_eval_lift_gf128_to_gf128(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -23,14 +25,31 @@ fn partial_eval_lift_gf128_to_gf128(
 ) {
     let linear_wg = wg_id.y * num_wg.x + wg_id.x;
     let row = linear_wg * 256u + local_id.x;
-    if (row >= params.num_rows) {
-        return;
+    let active = row < params.num_rows;
+    let base = row * params.num_cols;
+
+    var acc_lo = vec4<u32>(0u);
+    var acc_hi = vec4<u32>(0u);
+
+    for (var tile_start: u32 = 0u; tile_start < params.num_cols; tile_start = tile_start + 256u) {
+        let tile_len = min(256u, params.num_cols - tile_start);
+        if (local_id.x < tile_len) {
+            sh_eq[local_id.x] = eq_table[tile_start + local_id.x];
+        }
+        workgroupBarrier();
+
+        if (active) {
+            let tile_base = base + tile_start;
+            for (var t: u32 = 0u; t < tile_len; t = t + 1u) {
+                let p = gf128_mul_raw(raw_poly[tile_base + t], sh_eq[t]);
+                acc_lo ^= p.lo;
+                acc_hi ^= p.hi;
+            }
+        }
+        workgroupBarrier();
     }
 
-    let base = row * params.num_cols;
-    var acc = vec4<u32>(0u);
-    for (var c: u32 = 0u; c < params.num_cols; c = c + 1u) {
-        acc ^= gf128_mul(raw_poly[base + c], eq_table[c]);
+    if (active) {
+        out_v[row] = gf128_reduce_256(U256(acc_lo, acc_hi));
     }
-    out_v[row] = acc;
 }
