@@ -47,6 +47,13 @@ fn gkr_build_layer_start(
 
     if (b >= params.active_rows) {
         var c = lid;
+        while (c + 384u < l2) {
+            out_layer[row_base + c] = ONE;
+            out_layer[row_base + c + 128u] = ONE;
+            out_layer[row_base + c + 256u] = ONE;
+            out_layer[row_base + c + 384u] = ONE;
+            c += 512u;
+        }
         while (c < l2) {
             out_layer[row_base + c] = ONE;
             c += 128u;
@@ -83,11 +90,46 @@ fn gkr_build_layer_start(
         sh_oct[idx1] = gf128_mul(sh_lo[idx1 & 0xFu], sh_hi[idx1 >> 4u]);
         workgroupBarrier();
 
-        var c = lid;
-        while (c < l2) {
-            let byte_val = (read_nib16(nib_base + c) >> nib_shift) & 0xFFu;
-            out_layer[row_base + c] = sh_oct[byte_val];
-            c += 128u;
+        if ((l2 & 1u) == 0u) {
+            let half_l2 = l2 >> 1u;
+            let pair_base = nib_base >> 1u;
+            let nib_shift_hi = 16u + nib_shift;
+            var p = lid;
+            while (p + 128u < half_l2) {
+                let p1 = p + 128u;
+                let word0 = nib16_packed[pair_base + p];
+                let word1 = nib16_packed[pair_base + p1];
+                let b00 = (word0 >> nib_shift) & 0xFFu;
+                let b01 = (word0 >> nib_shift_hi) & 0xFFu;
+                let b10 = (word1 >> nib_shift) & 0xFFu;
+                let b11 = (word1 >> nib_shift_hi) & 0xFFu;
+                let v00 = sh_oct[b00];
+                let v01 = sh_oct[b01];
+                let v10 = sh_oct[b10];
+                let v11 = sh_oct[b11];
+                let c0 = p << 1u;
+                let c1 = p1 << 1u;
+                out_layer[row_base + c0] = v00;
+                out_layer[row_base + (c0 | 1u)] = v01;
+                out_layer[row_base + c1] = v10;
+                out_layer[row_base + (c1 | 1u)] = v11;
+                p += 256u;
+            }
+            if (p < half_l2) {
+                let word = nib16_packed[pair_base + p];
+                let b0 = (word >> nib_shift) & 0xFFu;
+                let b1 = (word >> nib_shift_hi) & 0xFFu;
+                let c0 = p << 1u;
+                out_layer[row_base + c0] = sh_oct[b0];
+                out_layer[row_base + (c0 | 1u)] = sh_oct[b1];
+            }
+        } else {
+            var c = lid;
+            while (c < l2) {
+                let byte_val = (read_nib16(nib_base + c) >> nib_shift) & 0xFFu;
+                out_layer[row_base + c] = sh_oct[byte_val];
+                c += 128u;
+            }
         }
     } else {
         var c = lid;
@@ -111,13 +153,22 @@ fn gkr_reduce_layer(
     if (idx >= total) {
         return;
     }
-    let b = idx / l2;
-    let c = idx - b * l2;
+    var b: u32;
+    var c: u32;
+    if ((l2 & (l2 - 1u)) == 0u) {
+        let shift = countTrailingZeros(l2);
+        b = idx >> shift;
+        c = idx & (l2 - 1u);
+    } else {
+        b = idx / l2;
+        c = idx - b * l2;
+    }
     if (b >= params.active_rows) {
         out_layer[idx] = ONE;
         return;
     }
-    let r0 = y_or_prev[(2u * b) * l2 + c];
-    let r1 = y_or_prev[(2u * b + 1u) * l2 + c];
+    let prev_base = (b << 1u) * l2 + c;
+    let r0 = y_or_prev[prev_base];
+    let r1 = y_or_prev[prev_base + l2];
     out_layer[idx] = gf128_mul(r0, r1);
 }
