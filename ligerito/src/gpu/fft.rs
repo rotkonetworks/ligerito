@@ -4,10 +4,8 @@ use super::device::GpuDevice;
 use super::shaders;
 use binary_fields::BinaryFieldElement;
 use bytemuck::{Pod, Zeroable};
-use wgpu::{
-    BindGroup, BindGroupLayout, Buffer, BufferUsages, CommandEncoder, ComputePipeline,
-    PipelineLayout, ShaderModule,
-};
+use std::num::NonZeroU64;
+use wgpu::{BindGroup, BindGroupLayout, Buffer, BufferUsages, ComputePipeline};
 
 /// FFT parameters passed to GPU shader
 #[repr(C)]
@@ -27,6 +25,19 @@ pub struct GpuFft {
     device: GpuDevice,
     pipeline: Option<ComputePipeline>,
     bind_group_layout: Option<BindGroupLayout>,
+    /// Reusable GPU storage buffer for FFT data (4 x u32 per element).
+    data_buffer: Option<(Buffer, u64)>,
+    /// Reusable GPU staging buffer for readback (MAP_READ | COPY_DST).
+    staging_buffer: Option<(Buffer, u64)>,
+    /// Reusable dynamic-offset uniform buffer holding per-pass `FFTParams` slots.
+    params_buffer: Option<(Buffer, u64)>,
+    /// Cached bind group referencing `(data_buffer, params_buffer)`.
+    /// Invalidated whenever either buffer is reallocated.
+    bind_group: Option<BindGroup>,
+    /// Reusable CPU scratch buffer for packing field elements to 4 x u32.
+    u32_scratch: Vec<u32>,
+    /// Reusable CPU scratch buffer for packing aligned `FFTParams` slots.
+    params_scratch: Vec<u8>,
 }
 
 impl GpuFft {
@@ -35,6 +46,12 @@ impl GpuFft {
             device,
             pipeline: None,
             bind_group_layout: None,
+            data_buffer: None,
+            staging_buffer: None,
+            params_buffer: None,
+            bind_group: None,
+            u32_scratch: Vec::new(),
+            params_scratch: Vec::new(),
         }
     }
 
@@ -54,7 +71,9 @@ impl GpuFft {
                 source: wgpu::ShaderSource::Wgsl(shader_source.into()),
             });
 
-        // Create bind group layout
+        // Create bind group layout with dynamic uniform offset so all log(n)
+        // butterfly passes can share a single CommandEncoder without overwriting
+        // earlier passes' uniform parameters.
         let bind_group_layout =
             self.device
                 .device
@@ -72,14 +91,16 @@ impl GpuFft {
                             },
                             count: None,
                         },
-                        // Uniform buffer (params)
+                        // Uniform buffer (per-pass params via dynamic offset)
                         wgpu::BindGroupLayoutEntry {
                             binding: 1,
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::Buffer {
                                 ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
+                                has_dynamic_offset: true,
+                                min_binding_size: NonZeroU64::new(
+                                    core::mem::size_of::<FFTParams>() as u64,
+                                ),
                             },
                             count: None,
                         },
@@ -120,112 +141,152 @@ impl GpuFft {
     where
         F: bytemuck::Pod,
     {
-        // Initialize pipeline if needed
-        self.init_pipeline().await?;
-
         let n = data.len();
         if !n.is_power_of_two() {
             return Err("FFT size must be power of 2".to_string());
         }
+        if n == 1 {
+            return Ok(());
+        }
+
+        // Initialize pipeline if needed
+        self.init_pipeline().await?;
 
         let log_n = n.trailing_zeros();
+        let data_bytes = (n as u64)
+            .checked_mul(16)
+            .ok_or_else(|| "FFT buffer size overflow".to_string())?;
 
-        // Convert field elements to u32 array (assuming 128-bit elements = 4 x u32)
-        let data_u32 = self.elements_to_u32(data);
+        // Pack field elements into reusable CPU scratch buffer (4 x u32 per element).
+        self.pack_elements_to_u32(data);
 
-        // Upload data to GPU
-        let data_buffer = self.create_storage_buffer(&data_u32, "FFT Data Buffer");
+        // Pack all log(n) pass parameters at device-aligned uniform offsets into a
+        // single CPU scratch buffer so one queue.write_buffer feeds every pass.
+        let param_size = core::mem::size_of::<FFTParams>() as u64;
+        let uniform_stride = self.device.limits.align_uniform_stride(param_size);
+        let params_bytes = (log_n as u64)
+            .checked_mul(uniform_stride)
+            .ok_or_else(|| "FFT params buffer size overflow".to_string())?;
+        let params_total = params_bytes as usize;
+        self.params_scratch.clear();
+        self.params_scratch.resize(params_total, 0u8);
 
-        // Run log(n) butterfly passes
         for pass in 0..log_n {
-            let stride = 1u32 << pass;
-
-            // Create params buffer for this pass
             let params = FFTParams {
                 size: n as u32,
-                stride,
+                stride: 1u32 << pass,
                 log_stride: pass,
                 _padding: 0,
             };
-            let params_buffer = self.create_uniform_buffer(&[params], "FFT Params Buffer");
-
-            // Create bind group for this pass
-            let bind_group = self.create_bind_group(&data_buffer, &params_buffer)?;
-
-            // Execute butterfly shader
-            self.execute_butterfly_pass(&bind_group, n as u32 / 2)?;
+            let off = (pass as usize) * (uniform_stride as usize);
+            self.params_scratch[off..off + core::mem::size_of::<FFTParams>()]
+                .copy_from_slice(bytemuck::bytes_of(&params));
         }
 
-        // Download result from GPU
-        self.read_buffer_to_elements(&data_buffer, data).await?;
+        // Ensure reusable GPU buffers are large enough, invalidating the cached
+        // bind group whenever either bound buffer is reallocated.
+        let mut need_rebind = self.bind_group.is_none();
 
-        Ok(())
-    }
-
-    /// Create storage buffer and upload data
-    fn create_storage_buffer(&self, data: &[u32], label: &str) -> Buffer {
-        use wgpu::util::{BufferInitDescriptor, DeviceExt};
-
-        self.device
-            .device
-            .create_buffer_init(&BufferInitDescriptor {
-                label: Some(label),
-                contents: bytemuck::cast_slice(data),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-            })
-    }
-
-    /// Create uniform buffer
-    fn create_uniform_buffer<T: Pod>(&self, data: &[T], label: &str) -> Buffer {
-        use wgpu::util::{BufferInitDescriptor, DeviceExt};
-
-        self.device
-            .device
-            .create_buffer_init(&BufferInitDescriptor {
-                label: Some(label),
-                contents: bytemuck::cast_slice(data),
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            })
-    }
-
-    /// Create bind group
-    fn create_bind_group(
-        &self,
-        data_buffer: &Buffer,
-        params_buffer: &Buffer,
-    ) -> Result<BindGroup, String> {
-        let layout = self
-            .bind_group_layout
+        if self
+            .data_buffer
             .as_ref()
-            .ok_or("Bind group layout not initialized")?;
+            .map_or(true, |(_, cap)| *cap < data_bytes)
+        {
+            let buf = self.device.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("FFT Data Buffer"),
+                size: data_bytes,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.data_buffer = Some((buf, data_bytes));
+            need_rebind = true;
+        }
 
-        Ok(self
-            .device
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("FFT Bind Group"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: data_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: params_buffer.as_entire_binding(),
-                    },
-                ],
-            }))
-    }
+        if self
+            .params_buffer
+            .as_ref()
+            .map_or(true, |(_, cap)| *cap < params_bytes)
+        {
+            let buf = self.device.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("FFT Params Buffer"),
+                size: params_bytes,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.params_buffer = Some((buf, params_bytes));
+            need_rebind = true;
+        }
 
-    /// Execute one butterfly pass
-    fn execute_butterfly_pass(
-        &self,
-        bind_group: &BindGroup,
-        workgroup_count: u32,
-    ) -> Result<(), String> {
+        if self
+            .staging_buffer
+            .as_ref()
+            .map_or(true, |(_, cap)| *cap < data_bytes)
+        {
+            let buf = self.device.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("FFT Staging Buffer"),
+                size: data_bytes,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.staging_buffer = Some((buf, data_bytes));
+        }
+
+        if need_rebind {
+            let layout = self
+                .bind_group_layout
+                .as_ref()
+                .ok_or("Bind group layout not initialized")?;
+            let (data_buf, _) = self.data_buffer.as_ref().ok_or("Data buffer missing")?;
+            let (params_buf, _) = self.params_buffer.as_ref().ok_or("Params buffer missing")?;
+            let bg = self
+                .device
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("FFT Bind Group"),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: data_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: params_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(param_size),
+                            }),
+                        },
+                    ],
+                });
+            self.bind_group = Some(bg);
+        }
+
+        // Borrow cached GPU resources immutably for encoding and readback.
         let pipeline = self.pipeline.as_ref().ok_or("Pipeline not initialized")?;
+        let bind_group = self.bind_group.as_ref().ok_or("Bind group not initialized")?;
+        let (data_buffer, _) = self.data_buffer.as_ref().ok_or("Data buffer missing")?;
+        let (params_buffer, _) = self.params_buffer.as_ref().ok_or("Params buffer missing")?;
+        let (staging_buffer, _) = self
+            .staging_buffer
+            .as_ref()
+            .ok_or("Staging buffer missing")?;
 
+        // Upload data and all pass uniforms before submitting the batched encoder.
+        self.device
+            .queue
+            .write_buffer(data_buffer, 0, bytemuck::cast_slice(&self.u32_scratch));
+        self.device
+            .queue
+            .write_buffer(params_buffer, 0, &self.params_scratch);
+
+        let half_n = (n / 2) as u32;
+        let workgroup_size = self.device.optimal_workgroup_size(half_n);
+        let num_workgroups = half_n.div_ceil(workgroup_size);
+
+        // Batch all log(n) butterfly passes and the readback copy into a single
+        // CommandEncoder and single queue.submit. WebGPU inserts implicit storage
+        // buffer barriers between consecutive compute passes.
         let mut encoder =
             self.device
                 .device
@@ -233,90 +294,26 @@ impl GpuFft {
                     label: Some("FFT Command Encoder"),
                 });
 
-        {
+        for pass in 0..log_n {
+            let offset = ((pass as u64) * uniform_stride) as u32;
             let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("FFT Butterfly Pass"),
                 timestamp_writes: None,
             });
-
             compute_pass.set_pipeline(pipeline);
-            compute_pass.set_bind_group(0, bind_group, &[]);
-
-            // Calculate optimal workgroup count
-            let workgroup_size = self.device.optimal_workgroup_size(workgroup_count);
-            let num_workgroups = (workgroup_count + workgroup_size - 1) / workgroup_size;
-
+            compute_pass.set_bind_group(0, bind_group, &[offset]);
             compute_pass.dispatch_workgroups(num_workgroups, 1, 1);
         }
 
+        encoder.copy_buffer_to_buffer(data_buffer, 0, staging_buffer, 0, data_bytes);
         self.device.queue.submit(Some(encoder.finish()));
 
-        Ok(())
-    }
-
-    /// Convert field elements to u32 array
-    /// GPU shader expects 128-bit values (4 x u32) regardless of field size
-    fn elements_to_u32<F: BinaryFieldElement>(&self, elements: &[F]) -> Vec<u32>
-    where
-        F: bytemuck::Pod,
-    {
-        // Allocate result buffer (4 u32s per element for 128-bit representation)
-        let mut result = Vec::with_capacity(elements.len() * 4);
-
-        for elem in elements {
-            // Convert element to bytes, then to u128
-            let elem_bytes: &[u8] = bytemuck::bytes_of(elem);
-
-            // Pad to 128 bits if needed (for smaller field elements)
-            let mut bytes_128 = [0u8; 16];
-            let len = elem_bytes.len().min(16);
-            bytes_128[..len].copy_from_slice(&elem_bytes[..len]);
-
-            let bits_u128 = u128::from_le_bytes(bytes_128);
-
-            // Split into 4 x u32
-            result.push(bits_u128 as u32);
-            result.push((bits_u128 >> 32) as u32);
-            result.push((bits_u128 >> 64) as u32);
-            result.push((bits_u128 >> 96) as u32);
-        }
-
-        result
-    }
-
-    /// Read buffer from GPU and convert to field elements
-    async fn read_buffer_to_elements<F: BinaryFieldElement>(
-        &self,
-        buffer: &Buffer,
-        output: &mut [F],
-    ) -> Result<(), String>
-    where
-        F: bytemuck::Pod,
-    {
-        // Create staging buffer for reading
-        let staging_buffer = self.device.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("FFT Staging Buffer"),
-            size: buffer.size(),
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        // Copy from storage to staging
-        let mut encoder =
-            self.device
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("FFT Copy Encoder"),
-                });
-        encoder.copy_buffer_to_buffer(buffer, 0, &staging_buffer, 0, buffer.size());
-        self.device.queue.submit(Some(encoder.finish()));
-
-        // Map and read
-        let buffer_slice = staging_buffer.slice(..);
+        // Map only the active slice and decode directly without temporary Vec allocations.
+        let buffer_slice = staging_buffer.slice(0..data_bytes);
         let (sender, receiver) = futures::channel::oneshot::channel();
 
         buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).unwrap();
+            let _ = sender.send(result);
         });
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -330,29 +327,11 @@ impl GpuFft {
             .map_err(|e| format!("Buffer mapping error: {:?}", e))?;
 
         {
-            let data = buffer_slice.get_mapped_range();
-            let u32_data: Vec<u32> = bytemuck::pod_collect_to_vec(&data);
-
-            // Convert u32 back to field elements
-            for (i, elem) in output.iter_mut().enumerate() {
-                let offset = i * 4;
-                // Read as u128 first
-                let bits_u128 = u32_data[offset] as u128
-                    | ((u32_data[offset + 1] as u128) << 32)
-                    | ((u32_data[offset + 2] as u128) << 64)
-                    | ((u32_data[offset + 3] as u128) << 96);
-
-                // Convert u128 bytes back to field element
-                let bytes_128 = bits_u128.to_le_bytes();
-
-                // Use bytemuck to reinterpret bytes as field element
-                // This handles both GF(2^64) and GF(2^128)
-                let elem_size = core::mem::size_of::<F>();
-                if elem_size <= 16 {
-                    // Copy element-sized bytes and cast
-                    let mut elem_bytes = vec![0u8; elem_size];
-                    elem_bytes.copy_from_slice(&bytes_128[..elem_size]);
-                    *elem = *bytemuck::from_bytes::<F>(&elem_bytes);
+            let mapped = buffer_slice.get_mapped_range();
+            let elem_size = core::mem::size_of::<F>();
+            if elem_size <= 16 {
+                for (elem, chunk) in data.iter_mut().zip(mapped.chunks_exact(16)) {
+                    *elem = bytemuck::pod_read_unaligned::<F>(&chunk[..elem_size]);
                 }
             }
         }
@@ -360,6 +339,29 @@ impl GpuFft {
         staging_buffer.unmap();
 
         Ok(())
+    }
+
+    /// Pack field elements into reusable `u32_scratch` buffer.
+    /// GPU shader expects 128-bit values (4 x u32) regardless of field size.
+    fn pack_elements_to_u32<F: BinaryFieldElement>(&mut self, elements: &[F])
+    where
+        F: bytemuck::Pod,
+    {
+        self.u32_scratch.clear();
+        self.u32_scratch.reserve(elements.len() * 4);
+        let elem_size = core::mem::size_of::<F>().min(16);
+
+        for elem in elements {
+            let elem_bytes = bytemuck::bytes_of(elem);
+            let mut bytes_128 = [0u8; 16];
+            bytes_128[..elem_size].copy_from_slice(&elem_bytes[..elem_size]);
+
+            let bits_u128 = u128::from_le_bytes(bytes_128);
+            self.u32_scratch.push(bits_u128 as u32);
+            self.u32_scratch.push((bits_u128 >> 32) as u32);
+            self.u32_scratch.push((bits_u128 >> 64) as u32);
+            self.u32_scratch.push((bits_u128 >> 96) as u32);
+        }
     }
 }
 

@@ -74,9 +74,7 @@ fn gkr_fold_and_eval_b(
     @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
     let br = wg_id.y * params.grid_x + wg_id.x;
-    if (br >= params.eval_rows) {
-        return;
-    }
+    let in_bounds = br < params.eval_rows;
     let lid = local_id.x;
 
     // Build shared-memory 4-bit nibble LUT for params.r_fold (uniform control flow).
@@ -104,139 +102,141 @@ fn gkr_fold_and_eval_b(
     }
     workgroupBarrier();
 
-    let l2 = params.l2;
-    let s = params.stride;
-    let off1 = s - 1u;
-
-    let row0 = 2u * br;
-    let row1 = 2u * br + 1u;
-    let has_row1 = row1 < params.fold_rows;
-    let pad_row1 = !has_row1 && (row1 < params.fold_even);
-
-    let ra00 = ((2u * row0) * s) * l2;
-    let ra01 = ((2u * row0 + 1u) * s) * l2;
-    let rb00 = ((2u * row0) * s + off1) * l2;
-    let rb01 = ((2u * row0 + 1u) * s + off1) * l2;
-    let out0 = row0 * l2;
-
-    let ra10 = ((2u * row1) * s) * l2;
-    let ra11 = ((2u * row1 + 1u) * s) * l2;
-    let rb10 = ((2u * row1) * s + off1) * l2;
-    let rb11 = ((2u * row1 + 1u) * s + off1) * l2;
-    let out1 = row1 * l2;
-
     var acc0 = U256(ZERO, ZERO);
     var acc2 = U256(ZERO, ZERO);
-    var c = lid;
-    while (c + 128u < l2) {
-        let c1 = c + 128u;
-        // 2x software-pipelined unroll: issue row0 + eq_c loads for c and c + 128u ahead of LUT folding.
-        let in_a00_0 = p0_in[ra00 + c];
-        let in_a01_0 = p0_in[ra01 + c];
-        let in_b00_0 = p1_in[rb00 + c];
-        let in_b01_0 = p1_in[rb01 + c];
-        let in_a00_1 = p0_in[ra00 + c1];
-        let in_a01_1 = p0_in[ra01 + c1];
-        let in_b00_1 = p1_in[rb00 + c1];
-        let in_b01_1 = p1_in[rb01 + c1];
-        let ec0 = eq_c[c];
-        let ec1 = eq_c[c1];
+    if (in_bounds) {
+        let l2 = params.l2;
+        let s = params.stride;
+        let off1 = s - 1u;
 
-        let a0_0 = in_a00_0 ^ mul_r_lut(in_a00_0 ^ in_a01_0);
-        let b0_0 = in_b00_0 ^ mul_r_lut(in_b00_0 ^ in_b01_0);
-        p0_out[out0 + c] = a0_0;
-        p1_out[out0 + c] = b0_0;
+        let row0 = 2u * br;
+        let row1 = 2u * br + 1u;
+        let has_row1 = row1 < params.fold_rows;
+        let pad_row1 = !has_row1 && (row1 < params.fold_even);
 
-        let a0_1 = in_a00_1 ^ mul_r_lut(in_a00_1 ^ in_a01_1);
-        let b0_1 = in_b00_1 ^ mul_r_lut(in_b00_1 ^ in_b01_1);
-        p0_out[out0 + c1] = a0_1;
-        p1_out[out0 + c1] = b0_1;
+        let ra00 = ((2u * row0) * s) * l2;
+        let ra01 = ((2u * row0 + 1u) * s) * l2;
+        let rb00 = ((2u * row0) * s + off1) * l2;
+        let rb01 = ((2u * row0 + 1u) * s + off1) * l2;
+        let out0 = row0 * l2;
 
-        var a1_0 = ONE;
-        var b1_0 = ONE;
-        var a1_1 = ONE;
-        var b1_1 = ONE;
-        if (has_row1) {
-            let in_a10_0 = p0_in[ra10 + c];
-            let in_a11_0 = p0_in[ra11 + c];
-            let in_b10_0 = p1_in[rb10 + c];
-            let in_b11_0 = p1_in[rb11 + c];
-            let in_a10_1 = p0_in[ra10 + c1];
-            let in_a11_1 = p0_in[ra11 + c1];
-            let in_b10_1 = p1_in[rb10 + c1];
-            let in_b11_1 = p1_in[rb11 + c1];
+        let ra10 = ((2u * row1) * s) * l2;
+        let ra11 = ((2u * row1 + 1u) * s) * l2;
+        let rb10 = ((2u * row1) * s + off1) * l2;
+        let rb11 = ((2u * row1 + 1u) * s + off1) * l2;
+        let out1 = row1 * l2;
 
-            a1_0 = in_a10_0 ^ mul_r_lut(in_a10_0 ^ in_a11_0);
-            b1_0 = in_b10_0 ^ mul_r_lut(in_b10_0 ^ in_b11_0);
-            p0_out[out1 + c] = a1_0;
-            p1_out[out1 + c] = b1_0;
+        var c = lid;
+        while (c + 128u < l2) {
+            let c1 = c + 128u;
+            // 2x software-pipelined unroll: issue row0 + eq_c loads for c and c + 128u ahead of LUT folding.
+            let in_a00_0 = p0_in[ra00 + c];
+            let in_a01_0 = p0_in[ra01 + c];
+            let in_b00_0 = p1_in[rb00 + c];
+            let in_b01_0 = p1_in[rb01 + c];
+            let in_a00_1 = p0_in[ra00 + c1];
+            let in_a01_1 = p0_in[ra01 + c1];
+            let in_b00_1 = p1_in[rb00 + c1];
+            let in_b01_1 = p1_in[rb01 + c1];
+            let ec0 = eq_c[c];
+            let ec1 = eq_c[c1];
 
-            a1_1 = in_a10_1 ^ mul_r_lut(in_a10_1 ^ in_a11_1);
-            b1_1 = in_b10_1 ^ mul_r_lut(in_b10_1 ^ in_b11_1);
-            p0_out[out1 + c1] = a1_1;
-            p1_out[out1 + c1] = b1_1;
-        } else if (pad_row1) {
-            p0_out[out1 + c] = ONE;
-            p1_out[out1 + c] = ONE;
-            p0_out[out1 + c1] = ONE;
-            p1_out[out1 + c1] = ONE;
+            let a0_0 = in_a00_0 ^ mul_r_lut(in_a00_0 ^ in_a01_0);
+            let b0_0 = in_b00_0 ^ mul_r_lut(in_b00_0 ^ in_b01_0);
+            p0_out[out0 + c] = a0_0;
+            p1_out[out0 + c] = b0_0;
+
+            let a0_1 = in_a00_1 ^ mul_r_lut(in_a00_1 ^ in_a01_1);
+            let b0_1 = in_b00_1 ^ mul_r_lut(in_b00_1 ^ in_b01_1);
+            p0_out[out0 + c1] = a0_1;
+            p1_out[out0 + c1] = b0_1;
+
+            var a1_0 = ONE;
+            var b1_0 = ONE;
+            var a1_1 = ONE;
+            var b1_1 = ONE;
+            if (has_row1) {
+                let in_a10_0 = p0_in[ra10 + c];
+                let in_a11_0 = p0_in[ra11 + c];
+                let in_b10_0 = p1_in[rb10 + c];
+                let in_b11_0 = p1_in[rb11 + c];
+                let in_a10_1 = p0_in[ra10 + c1];
+                let in_a11_1 = p0_in[ra11 + c1];
+                let in_b10_1 = p1_in[rb10 + c1];
+                let in_b11_1 = p1_in[rb11 + c1];
+
+                a1_0 = in_a10_0 ^ mul_r_lut(in_a10_0 ^ in_a11_0);
+                b1_0 = in_b10_0 ^ mul_r_lut(in_b10_0 ^ in_b11_0);
+                p0_out[out1 + c] = a1_0;
+                p1_out[out1 + c] = b1_0;
+
+                a1_1 = in_a10_1 ^ mul_r_lut(in_a10_1 ^ in_a11_1);
+                b1_1 = in_b10_1 ^ mul_r_lut(in_b10_1 ^ in_b11_1);
+                p0_out[out1 + c1] = a1_1;
+                p1_out[out1 + c1] = b1_1;
+            } else if (pad_row1) {
+                p0_out[out1 + c] = ONE;
+                p1_out[out1 + c] = ONE;
+                p0_out[out1 + c1] = ONE;
+                p1_out[out1 + c1] = ONE;
+            }
+
+            let da0 = a0_0 ^ a1_0;
+            let db0 = b0_0 ^ b1_0;
+            let q0_0 = gf128_mul_raw(gf128_mul(ec0, a0_0), b0_0);
+            acc0.lo ^= q0_0.lo;
+            acc0.hi ^= q0_0.hi;
+            let q2_0 = gf128_mul_raw(gf128_mul(ec0, da0), db0);
+            acc2.lo ^= q2_0.lo;
+            acc2.hi ^= q2_0.hi;
+
+            let da1 = a0_1 ^ a1_1;
+            let db1 = b0_1 ^ b1_1;
+            let q0_1 = gf128_mul_raw(gf128_mul(ec1, a0_1), b0_1);
+            acc0.lo ^= q0_1.lo;
+            acc0.hi ^= q0_1.hi;
+            let q2_1 = gf128_mul_raw(gf128_mul(ec1, da1), db1);
+            acc2.lo ^= q2_1.lo;
+            acc2.hi ^= q2_1.hi;
+
+            c += 256u;
         }
+        if (c < l2) {
+            let in_a00 = p0_in[ra00 + c];
+            let in_a01 = p0_in[ra01 + c];
+            let in_b00 = p1_in[rb00 + c];
+            let in_b01 = p1_in[rb01 + c];
+            let a0 = in_a00 ^ mul_r_lut(in_a00 ^ in_a01);
+            let b0 = in_b00 ^ mul_r_lut(in_b00 ^ in_b01);
+            p0_out[out0 + c] = a0;
+            p1_out[out0 + c] = b0;
 
-        let da0 = a0_0 ^ a1_0;
-        let db0 = b0_0 ^ b1_0;
-        let q0_0 = gf128_mul_raw(gf128_mul(ec0, a0_0), b0_0);
-        acc0.lo ^= q0_0.lo;
-        acc0.hi ^= q0_0.hi;
-        let q2_0 = gf128_mul_raw(gf128_mul(ec0, da0), db0);
-        acc2.lo ^= q2_0.lo;
-        acc2.hi ^= q2_0.hi;
+            var a1 = ONE;
+            var b1 = ONE;
+            if (has_row1) {
+                let in_a10 = p0_in[ra10 + c];
+                let in_a11 = p0_in[ra11 + c];
+                let in_b10 = p1_in[rb10 + c];
+                let in_b11 = p1_in[rb11 + c];
+                a1 = in_a10 ^ mul_r_lut(in_a10 ^ in_a11);
+                b1 = in_b10 ^ mul_r_lut(in_b10 ^ in_b11);
+                p0_out[out1 + c] = a1;
+                p1_out[out1 + c] = b1;
+            } else if (pad_row1) {
+                p0_out[out1 + c] = ONE;
+                p1_out[out1 + c] = ONE;
+            }
 
-        let da1 = a0_1 ^ a1_1;
-        let db1 = b0_1 ^ b1_1;
-        let q0_1 = gf128_mul_raw(gf128_mul(ec1, a0_1), b0_1);
-        acc0.lo ^= q0_1.lo;
-        acc0.hi ^= q0_1.hi;
-        let q2_1 = gf128_mul_raw(gf128_mul(ec1, da1), db1);
-        acc2.lo ^= q2_1.lo;
-        acc2.hi ^= q2_1.hi;
-
-        c += 256u;
-    }
-    if (c < l2) {
-        let in_a00 = p0_in[ra00 + c];
-        let in_a01 = p0_in[ra01 + c];
-        let in_b00 = p1_in[rb00 + c];
-        let in_b01 = p1_in[rb01 + c];
-        let a0 = in_a00 ^ mul_r_lut(in_a00 ^ in_a01);
-        let b0 = in_b00 ^ mul_r_lut(in_b00 ^ in_b01);
-        p0_out[out0 + c] = a0;
-        p1_out[out0 + c] = b0;
-
-        var a1 = ONE;
-        var b1 = ONE;
-        if (has_row1) {
-            let in_a10 = p0_in[ra10 + c];
-            let in_a11 = p0_in[ra11 + c];
-            let in_b10 = p1_in[rb10 + c];
-            let in_b11 = p1_in[rb11 + c];
-            a1 = in_a10 ^ mul_r_lut(in_a10 ^ in_a11);
-            b1 = in_b10 ^ mul_r_lut(in_b10 ^ in_b11);
-            p0_out[out1 + c] = a1;
-            p1_out[out1 + c] = b1;
-        } else if (pad_row1) {
-            p0_out[out1 + c] = ONE;
-            p1_out[out1 + c] = ONE;
+            let ec = eq_c[c];
+            let da = a0 ^ a1;
+            let db = b0 ^ b1;
+            let q0 = gf128_mul_raw(gf128_mul(ec, a0), b0);
+            acc0.lo ^= q0.lo;
+            acc0.hi ^= q0.hi;
+            let q2 = gf128_mul_raw(gf128_mul(ec, da), db);
+            acc2.lo ^= q2.lo;
+            acc2.hi ^= q2.hi;
         }
-
-        let ec = eq_c[c];
-        let da = a0 ^ a1;
-        let db = b0 ^ b1;
-        let q0 = gf128_mul_raw(gf128_mul(ec, a0), b0);
-        acc0.lo ^= q0.lo;
-        acc0.hi ^= q0.hi;
-        let q2 = gf128_mul_raw(gf128_mul(ec, da), db);
-        acc2.lo ^= q2.lo;
-        acc2.hi ^= q2.hi;
     }
 
     sh_s0[lid] = gf128_reduce_256(acc0);
@@ -244,7 +244,7 @@ fn gkr_fold_and_eval_b(
     workgroupBarrier();
 
     var step: u32 = 64u;
-    while (step > 0u) {
+    while (step > 1u) {
         if (lid < step) {
             sh_s0[lid] ^= sh_s0[lid + step];
             sh_s2[lid] ^= sh_s2[lid + step];
@@ -253,9 +253,11 @@ fn gkr_fold_and_eval_b(
         step = step >> 1u;
     }
 
-    if (lid == 0u) {
+    if (in_bounds && lid == 0u) {
         let eb = eq_b_rest[br];
-        out_pairs[2u * br] = gf128_mul(eb, sh_s0[0]);
-        out_pairs[2u * br + 1u] = gf128_mul(eb, sh_s2[0]);
+        let s0 = sh_s0[0] ^ sh_s0[1];
+        let s2 = sh_s2[0] ^ sh_s2[1];
+        out_pairs[2u * br] = gf128_mul(eb, s0);
+        out_pairs[2u * br + 1u] = gf128_mul(eb, s2);
     }
 }

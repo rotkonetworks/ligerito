@@ -35,7 +35,7 @@ fn gkr_reduce_pairs(
     workgroupBarrier();
 
     var stride: u32 = 32u;
-    while (stride > 0u) {
+    while (stride > 1u) {
         if (lid < stride) {
             sh_t0[lid] ^= sh_t0[lid + stride];
             sh_tinf[lid] ^= sh_tinf[lid + stride];
@@ -45,7 +45,7 @@ fn gkr_reduce_pairs(
     }
 
     if (lid == 0u) {
-        dst_pairs[2u * linear_wg] = sh_t0[0];
-        dst_pairs[2u * linear_wg + 1u] = sh_tinf[0];
+        dst_pairs[2u * linear_wg] = sh_t0[0] ^ sh_t0[1];
+        dst_pairs[2u * linear_wg + 1u] = sh_tinf[0] ^ sh_tinf[1];
     }
 }

@@ -28,7 +28,7 @@ use crate::gkr::{
     absorb_f, build_nibbles_16, challenge, pow_g, prove_batched_grand_product_with_nibbles,
     verify_batched_grand_product, GkrGrandProductProof,
 };
-use crate::prime::{is_prime_u64, mod_add, mod_mul};
+use crate::prime::{is_prime_u64, FastMod64};
 use crate::ring_switch::{pack_bits_matrix, ring_switch_claim};
 
 pub const DEFAULT_GRIND_BITS: u32 = 12;
@@ -297,36 +297,56 @@ pub fn bitify_matrix(
 /// `u1[r * bits_per_elem + b] = (v1[r] * 2^b) mod q`, padded with zeros.
 pub fn expand_u1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64) -> Vec<u64> {
     let mut u1 = vec![0u64; l1];
+    if bits_per_elem == 0 || v1.is_empty() {
+        return u1;
+    }
+    let q128 = q as u128;
     for (r, &vr) in v1.iter().enumerate() {
-        let mut p2 = 1u64 % q;
-        for b in 0..bits_per_elem {
-            u1[r * bits_per_elem + b] = mod_mul(vr % q, p2, q);
-            p2 = mod_add(p2, p2, q);
+        let mut u = if vr < q { vr } else { vr % q };
+        let base = r * bits_per_elem;
+        u1[base] = u;
+        for b in 1..bits_per_elem {
+            let doubled = (u as u128) << 1;
+            u = if doubled >= q128 {
+                (doubled - q128) as u64
+            } else {
+                doubled as u64
+            };
+            u1[base + b] = u;
         }
     }
     u1
 }
 
-/// Expand `v1` (length `rows_f`) directly into `y[i] = g^{u1[i]}` (length `l1`),
-/// computing `pow_g` only once per element of `v1` and advancing bit planes via
-/// squaring (with one multiply by `g^{-q}` on wrap modulo `q`).
-///
-/// Trailing rows `v1.len() * bits_per_elem .. l1` stay `F::one()` (`g^0`).
-pub fn expand_y_from_v1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64) -> Vec<F> {
-    let mut y = vec![F::one(); l1];
+/// Fill caller-provided `y` buffer with `y[i] = g^{u1[i]}` (length `l1`),
+/// reusing existing capacity across claims.
+fn fill_y_from_v1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64, y: &mut Vec<F>) {
     if bits_per_elem == 0 || v1.is_empty() {
-        return y;
+        if y.len() != l1 {
+            y.clear();
+            y.resize(l1, F::one());
+        } else {
+            y.fill(F::one());
+        }
+        return;
     }
     let active = v1.len() * bits_per_elem;
+    if y.len() != l1 {
+        y.clear();
+        y.resize(l1, F::one());
+    } else {
+        y[active..l1].fill(F::one());
+    }
     let q128 = q as u128;
     // Exact because `ord(g) = 2^128 - 1 = u128::MAX`, so `g^{u128::MAX - q} = g^{-q}`.
     let g_neg_q = pow_g(u128::MAX - q128);
 
     let fill_row = |(r, dst): (usize, &mut [F])| {
-        let mut u = v1[r] % q;
+        let vr = v1[r];
+        let mut u = if vr < q { vr } else { vr % q };
         let mut cur_y = pow_g(u as u128);
         dst[0] = cur_y;
-        for b in 1..bits_per_elem {
+        for slot in &mut dst[1..bits_per_elem] {
             let doubled = (u as u128) << 1;
             if doubled >= q128 {
                 u = (doubled - q128) as u64;
@@ -335,7 +355,7 @@ pub fn expand_y_from_v1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64) -> 
                 u = doubled as u64;
                 cur_y = cur_y.square();
             }
-            dst[b] = cur_y;
+            *slot = cur_y;
         }
     };
 
@@ -345,12 +365,105 @@ pub fn expand_y_from_v1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64) -> 
             .par_chunks_mut(bits_per_elem)
             .enumerate()
             .for_each(fill_row);
-        return y;
+        return;
     }
     for (r, dst) in y[..active].chunks_mut(bits_per_elem).enumerate() {
         fill_row((r, dst));
     }
+}
+
+/// Expand `v1` (length `rows_f`) directly into `y[i] = g^{u1[i]}` (length `l1`),
+/// computing `pow_g` only once per element of `v1` and advancing bit planes via
+/// squaring (with one multiply by `g^{-q}` on wrap modulo `q`).
+///
+/// Trailing rows `v1.len() * bits_per_elem .. l1` stay `F::one()` (`g^0`).
+pub fn expand_y_from_v1(v1: &[u64], bits_per_elem: usize, l1: usize, q: u64) -> Vec<F> {
+    let mut y = Vec::with_capacity(l1);
+    fill_y_from_v1(v1, bits_per_elem, l1, q, &mut y);
     y
+}
+
+/// Fill caller-provided `(u1, y)` buffers of length `l1` in a single pass,
+/// reusing existing capacity across claims.
+fn fill_u1_and_y_from_v1(
+    v1: &[u64],
+    bits_per_elem: usize,
+    l1: usize,
+    q: u64,
+    u1: &mut Vec<u64>,
+    y: &mut Vec<F>,
+) {
+    if bits_per_elem == 0 || v1.is_empty() {
+        if u1.len() != l1 {
+            u1.clear();
+            u1.resize(l1, 0);
+        } else {
+            u1.fill(0);
+        }
+        if y.len() != l1 {
+            y.clear();
+            y.resize(l1, F::one());
+        } else {
+            y.fill(F::one());
+        }
+        return;
+    }
+    let active = v1.len() * bits_per_elem;
+    if u1.len() != l1 {
+        u1.clear();
+        u1.resize(l1, 0);
+    } else {
+        u1[active..l1].fill(0);
+    }
+    if y.len() != l1 {
+        y.clear();
+        y.resize(l1, F::one());
+    } else {
+        y[active..l1].fill(F::one());
+    }
+    let q128 = q as u128;
+    // Exact because `ord(g) = 2^128 - 1 = u128::MAX`, so `g^{u128::MAX - q} = g^{-q}`.
+    let g_neg_q = pow_g(u128::MAX - q128);
+
+    let fill_row = |(r, (dst_u, dst_y)): (usize, (&mut [u64], &mut [F]))| {
+        let vr = v1[r];
+        let mut u = if vr < q { vr } else { vr % q };
+        let mut cur_y = pow_g(u as u128);
+        dst_u[0] = u;
+        dst_y[0] = cur_y;
+        for (slot_u, slot_y) in dst_u[1..bits_per_elem]
+            .iter_mut()
+            .zip(&mut dst_y[1..bits_per_elem])
+        {
+            let doubled = (u as u128) << 1;
+            if doubled >= q128 {
+                u = (doubled - q128) as u64;
+                cur_y = cur_y.square().mul(&g_neg_q);
+            } else {
+                u = doubled as u64;
+                cur_y = cur_y.square();
+            }
+            *slot_u = u;
+            *slot_y = cur_y;
+        }
+    };
+
+    #[cfg(feature = "parallel")]
+    if v1.len() >= 64 {
+        u1[..active]
+            .par_chunks_mut(bits_per_elem)
+            .zip(y[..active].par_chunks_mut(bits_per_elem))
+            .enumerate()
+            .for_each(fill_row);
+        return;
+    }
+    for (r, pair) in u1[..active]
+        .chunks_mut(bits_per_elem)
+        .zip(y[..active].chunks_mut(bits_per_elem))
+        .enumerate()
+    {
+        fill_row((r, pair));
+    }
 }
 
 /// Expand `v1` (length `rows_f`) into both `(u1, y)` of length `l1` in a single pass,
@@ -363,51 +476,9 @@ pub fn expand_u1_and_y_from_v1(
     l1: usize,
     q: u64,
 ) -> (Vec<u64>, Vec<F>) {
-    let mut u1 = vec![0u64; l1];
-    let mut y = vec![F::one(); l1];
-    if bits_per_elem == 0 || v1.is_empty() {
-        return (u1, y);
-    }
-    let active = v1.len() * bits_per_elem;
-    let q128 = q as u128;
-    // Exact because `ord(g) = 2^128 - 1 = u128::MAX`, so `g^{u128::MAX - q} = g^{-q}`.
-    let g_neg_q = pow_g(u128::MAX - q128);
-
-    let fill_row = |(r, (dst_u, dst_y)): (usize, (&mut [u64], &mut [F]))| {
-        let mut u = v1[r] % q;
-        let mut cur_y = pow_g(u as u128);
-        dst_u[0] = u;
-        dst_y[0] = cur_y;
-        for b in 1..bits_per_elem {
-            let doubled = (u as u128) << 1;
-            if doubled >= q128 {
-                u = (doubled - q128) as u64;
-                cur_y = cur_y.square().mul(&g_neg_q);
-            } else {
-                u = doubled as u64;
-                cur_y = cur_y.square();
-            }
-            dst_u[b] = u;
-            dst_y[b] = cur_y;
-        }
-    };
-
-    #[cfg(feature = "parallel")]
-    if v1.len() >= 64 {
-        u1[..active]
-            .par_chunks_mut(bits_per_elem)
-            .zip(y[..active].par_chunks_mut(bits_per_elem))
-            .enumerate()
-            .for_each(fill_row);
-        return (u1, y);
-    }
-    for (r, pair) in u1[..active]
-        .chunks_mut(bits_per_elem)
-        .zip(y[..active].chunks_mut(bits_per_elem))
-        .enumerate()
-    {
-        fill_row((r, pair));
-    }
+    let mut u1 = Vec::with_capacity(l1);
+    let mut y = Vec::with_capacity(l1);
+    fill_u1_and_y_from_v1(v1, bits_per_elem, l1, q, &mut u1, &mut y);
     (u1, y)
 }
 
@@ -458,17 +529,36 @@ pub(crate) fn validate_prime_no_overflow(q: u64, l1: usize) -> Result<(), BitzEr
     Ok(())
 }
 
-pub(crate) fn absorb_claim_params(fs: &mut FiatShamir, q: u64, mu: u64, v1: &[u64], v2: &[u64]) {
-    let mut buf = Vec::with_capacity(16 + (v1.len() + v2.len()) * 8);
+fn absorb_claim_params_with_buf(
+    fs: &mut FiatShamir,
+    q: u64,
+    mu: u64,
+    v1: &[u64],
+    v2: &[u64],
+    buf: &mut Vec<u8>,
+) {
+    let needed = 16 + (v1.len() + v2.len()) * 8;
+    buf.clear();
+    if buf.capacity() < needed {
+        buf.reserve(needed - buf.capacity());
+    }
     buf.extend_from_slice(&q.to_le_bytes());
-    buf.extend_from_slice(&(mu % q).to_le_bytes());
+    let mu_r = if mu < q { mu } else { mu % q };
+    buf.extend_from_slice(&mu_r.to_le_bytes());
     for &x in v1 {
-        buf.extend_from_slice(&(x % q).to_le_bytes());
+        let xr = if x < q { x } else { x % q };
+        buf.extend_from_slice(&xr.to_le_bytes());
     }
     for &x in v2 {
-        buf.extend_from_slice(&(x % q).to_le_bytes());
+        let xr = if x < q { x } else { x % q };
+        buf.extend_from_slice(&xr.to_le_bytes());
     }
-    fs.absorb_bytes(b"bitz-claim-params", &buf);
+    fs.absorb_bytes(b"bitz-claim-params", buf);
+}
+
+pub(crate) fn absorb_claim_params(fs: &mut FiatShamir, q: u64, mu: u64, v1: &[u64], v2: &[u64]) {
+    let mut buf = Vec::with_capacity(16 + (v1.len() + v2.len()) * 8);
+    absorb_claim_params_with_buf(fs, q, mu, v1, v2, &mut buf);
 }
 
 /// BitZ polynomial commitment prover/verifier backed by Ligerito over `GF(2^128)`.
@@ -600,6 +690,14 @@ impl BitzPcs {
                     Vec::with_capacity(claims.len() + extra_claims.len());
                 let mut openings: Vec<BitzClaimOpening> = Vec::with_capacity(claims.len());
                 let mut mu_buf = Vec::with_capacity(if claims.is_empty() { 0 } else { l2 * 16 });
+                let mut g_mu_buf: Vec<F> = Vec::with_capacity(if claims.is_empty() { 0 } else { l2 });
+                let mut u1_buf: Vec<u64> = Vec::with_capacity(if claims.is_empty() { 0 } else { l1 });
+                let mut y_buf: Vec<F> = Vec::with_capacity(if claims.is_empty() { 0 } else { l1 });
+                let mut claim_params_buf: Vec<u8> = Vec::with_capacity(if claims.is_empty() {
+                    0
+                } else {
+                    16 + (rows_f + l2) * 8
+                });
                 let active_rows = rows_f * bits_per_elem;
 
                 for cl in &claims {
@@ -609,77 +707,151 @@ impl BitzPcs {
                     if validate_prime_no_overflow(cl.q, l1).is_err() {
                         return Err(ligerito::LigeritoError::InvalidProof);
                     }
-                    absorb_claim_params(fs, cl.q, cl.mu, &cl.v1, &cl.v2);
+                    absorb_claim_params_with_buf(
+                        fs,
+                        cl.q,
+                        cl.mu,
+                        &cl.v1,
+                        &cl.v2,
+                        &mut claim_params_buf,
+                    );
 
                     let p = prof::start("claim: expand_u1_and_y");
-                    let (u1, y) = expand_u1_and_y_from_v1(&cl.v1, bits_per_elem, l1, cl.q);
+                    fill_u1_and_y_from_v1(&cl.v1, bits_per_elem, l1, cl.q, &mut u1_buf, &mut y_buf);
                     drop(p);
-                    let fold_mu_row = |mut acc: Vec<u128>, i: usize| {
-                        let ui = u1[i] as u128;
-                        if ui != 0 {
-                            let row = &bits[i * l2..(i + 1) * l2];
-                            for j in 0..l2 {
-                                if row[j] & 1 == 1 {
-                                    acc[j] += ui;
+
+                    let fm = FastMod64::new(cl.q);
+                    let mut col_mu = vec![0u128; l2];
+                    g_mu_buf.resize(l2, F::zero());
+                    mu_buf.resize(l2 * 16, 0);
+
+                    let p = prof::start("claim: col_mu fold");
+                    #[cfg(feature = "parallel")]
+                    let check_mu = if l2 >= 128 && active_rows * l2 >= 8192 {
+                        // Column-chunked fused path: zero per-thread Vec<u128> allocations and zero
+                        // reduction Vecs. Each worker folds a cache-friendly column slab directly
+                        // into `col_mu`, then immediately computes `check_mu`, `g_mu`, and
+                        // serialized `mu_buf` while the slab is still hot in L1.
+                        let chunk_cols = 64usize;
+                        let check_mu = col_mu
+                            .par_chunks_mut(chunk_cols)
+                            .zip(g_mu_buf.par_chunks_mut(chunk_cols))
+                            .zip(mu_buf.par_chunks_mut(chunk_cols * 16))
+                            .enumerate()
+                            .map(|(chunk_idx, ((mu_chunk, g_chunk), bytes_chunk))| {
+                                let c0 = chunk_idx * chunk_cols;
+                                let cw = mu_chunk.len();
+                                for (i, &ui) in u1_buf[..active_rows].iter().enumerate() {
+                                    if ui != 0 {
+                                        let row_start = i * l2 + c0;
+                                        let row = &bits[row_start..row_start + cw];
+                                        for (a, &b) in mu_chunk.iter_mut().zip(row) {
+                                            let mask = 0u64.wrapping_sub((b & 1) as u64);
+                                            *a += (ui & mask) as u128;
+                                        }
+                                    }
+                                }
+                                let mut local_check = 0u64;
+                                for k in 0..cw {
+                                    let m = mu_chunk[k];
+                                    let s_mod = fm.reduce_u128(m);
+                                    local_check = fm.add(
+                                        local_check,
+                                        fm.mul(s_mod, fm.reduce_u64(cl.v2[c0 + k])),
+                                    );
+                                    g_chunk[k] = pow_g(m);
+                                    bytes_chunk[k * 16..(k + 1) * 16]
+                                        .copy_from_slice(&m.to_le_bytes());
+                                }
+                                local_check
+                            })
+                            .reduce(|| 0u64, |a, b| fm.add(a, b));
+                        drop(p);
+                        check_mu
+                    } else {
+                        if active_rows * l2 >= 8192 {
+                            col_mu = (0..active_rows)
+                                .into_par_iter()
+                                .fold(
+                                    || vec![0u128; l2],
+                                    |mut acc, i| {
+                                        let ui = u1_buf[i];
+                                        if ui != 0 {
+                                            let row = &bits[i * l2..(i + 1) * l2];
+                                            for (a, &b) in acc.iter_mut().zip(row) {
+                                                let mask = 0u64.wrapping_sub((b & 1) as u64);
+                                                *a += (ui & mask) as u128;
+                                            }
+                                        }
+                                        acc
+                                    },
+                                )
+                                .reduce(
+                                    || vec![0u128; l2],
+                                    |mut a, b| {
+                                        for (dst, src) in a.iter_mut().zip(b) {
+                                            *dst += src;
+                                        }
+                                        a
+                                    },
+                                );
+                        } else {
+                            for (i, &ui) in u1_buf[..active_rows].iter().enumerate() {
+                                if ui != 0 {
+                                    let row = &bits[i * l2..(i + 1) * l2];
+                                    for (a, &b) in col_mu.iter_mut().zip(row) {
+                                        let mask = 0u64.wrapping_sub((b & 1) as u64);
+                                        *a += (ui & mask) as u128;
+                                    }
                                 }
                             }
                         }
-                        acc
-                    };
-                    let p = prof::start("claim: col_mu fold");
-                    #[cfg(feature = "parallel")]
-                    let col_mu = if active_rows * l2 >= 8192 {
-                        (0..active_rows)
-                            .into_par_iter()
-                            .fold(|| vec![0u128; l2], fold_mu_row)
-                            .reduce(
-                                || vec![0u128; l2],
-                                |mut a, b| {
-                                    for j in 0..l2 {
-                                        a[j] += b[j];
-                                    }
-                                    a
-                                },
-                            )
-                    } else {
-                        (0..active_rows).fold(vec![0u128; l2], fold_mu_row)
+                        drop(p);
+                        let _p_g = prof::start("claim: check_mu + pow_g(col_mu)");
+                        let mut local_check = 0u64;
+                        for (j, &m) in col_mu.iter().enumerate() {
+                            let s_mod = fm.reduce_u128(m);
+                            local_check =
+                                fm.add(local_check, fm.mul(s_mod, fm.reduce_u64(cl.v2[j])));
+                            g_mu_buf[j] = pow_g(m);
+                            mu_buf[j * 16..(j + 1) * 16].copy_from_slice(&m.to_le_bytes());
+                        }
+                        local_check
                     };
                     #[cfg(not(feature = "parallel"))]
-                    let col_mu = (0..active_rows).fold(vec![0u128; l2], fold_mu_row);
+                    let check_mu = {
+                        for (i, &ui) in u1_buf[..active_rows].iter().enumerate() {
+                            if ui != 0 {
+                                let row = &bits[i * l2..(i + 1) * l2];
+                                for (a, &b) in col_mu.iter_mut().zip(row) {
+                                    let mask = 0u64.wrapping_sub((b & 1) as u64);
+                                    *a += (ui & mask) as u128;
+                                }
+                            }
+                        }
+                        drop(p);
+                        let _p_g = prof::start("claim: check_mu + pow_g(col_mu)");
+                        let mut local_check = 0u64;
+                        for (j, &m) in col_mu.iter().enumerate() {
+                            let s_mod = fm.reduce_u128(m);
+                            local_check =
+                                fm.add(local_check, fm.mul(s_mod, fm.reduce_u64(cl.v2[j])));
+                            g_mu_buf[j] = pow_g(m);
+                            mu_buf[j * 16..(j + 1) * 16].copy_from_slice(&m.to_le_bytes());
+                        }
+                        local_check
+                    };
 
-                    drop(p);
-                    let p = prof::start("claim: check_mu");
-                    let mut check_mu = 0u64;
-                    for j in 0..l2 {
-                        let s_mod = (col_mu[j] % (cl.q as u128)) as u64;
-                        check_mu = mod_add(check_mu, mod_mul(s_mod, cl.v2[j] % cl.q, cl.q), cl.q);
-                    }
-                    if check_mu != cl.mu % cl.q {
+                    if check_mu != fm.reduce_u64(cl.mu) {
                         return Err(ligerito::LigeritoError::InvalidProof);
-                    }
-                    drop(p);
-                    let p = prof::start("claim: pow_g(col_mu)");
-                    #[cfg(feature = "parallel")]
-                    let g_mu: Vec<F> = if l2 >= 128 {
-                        col_mu.par_iter().map(|&m| pow_g(m)).collect()
-                    } else {
-                        col_mu.iter().map(|&m| pow_g(m)).collect()
-                    };
-                    #[cfg(not(feature = "parallel"))]
-                    let g_mu: Vec<F> = col_mu.iter().map(|&m| pow_g(m)).collect();
-
-                    mu_buf.clear();
-                    for &m in &col_mu {
-                        mu_buf.extend_from_slice(&m.to_le_bytes());
                     }
                     fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
 
-                    drop(p);
                     let p = prof::start("claim: batched grand product (gkr)");
                     let (gkr_proof, red) = prove_batched_grand_product_with_nibbles(
                         &bits,
-                        &y,
-                        &g_mu,
+                        &y_buf,
+                        &g_mu_buf,
                         r1,
                         r2,
                         nib16.as_deref(),
@@ -878,6 +1050,15 @@ impl BitzPcs {
                 let mut lin_claims = Vec::with_capacity(claims.len() + extra_claims.len());
                 let mut mu_buf =
                     Vec::with_capacity(if claims.is_empty() { 0 } else { proof.l2 * 16 });
+                let mut g_mu_buf: Vec<F> =
+                    Vec::with_capacity(if claims.is_empty() { 0 } else { proof.l2 });
+                let mut y_buf: Vec<F> =
+                    Vec::with_capacity(if claims.is_empty() { 0 } else { l1 });
+                let mut claim_params_buf: Vec<u8> = Vec::with_capacity(if claims.is_empty() {
+                    0
+                } else {
+                    16 + (proof.rows_f + proof.l2) * 8
+                });
                 for (cl, op) in claims.iter().zip(&proof.openings) {
                     if cl.v1.len() != proof.rows_f
                         || cl.v2.len() != proof.l2
@@ -888,36 +1069,50 @@ impl BitzPcs {
                     {
                         return None;
                     }
+                    let fm = FastMod64::new(cl.q);
                     let max_col_mu = ((cl.q - 1) as u128) * (l1 as u128);
+                    mu_buf.resize(proof.l2 * 16, 0);
                     let mut outer = 0u64;
                     for (j, &mj) in op.col_mu.iter().enumerate() {
                         if mj > max_col_mu {
                             return None;
                         }
-                        let mj_mod = (mj % (cl.q as u128)) as u64;
-                        outer = mod_add(outer, mod_mul(mj_mod, cl.v2[j] % cl.q, cl.q), cl.q);
+                        let mj_mod = fm.reduce_u128(mj);
+                        outer = fm.add(outer, fm.mul(mj_mod, fm.reduce_u64(cl.v2[j])));
+                        mu_buf[j * 16..(j + 1) * 16].copy_from_slice(&mj.to_le_bytes());
                     }
-                    if outer != cl.mu % cl.q {
+                    if outer != fm.reduce_u64(cl.mu) {
                         return None;
                     }
-                    absorb_claim_params(fs, cl.q, cl.mu, &cl.v1, &cl.v2);
+                    absorb_claim_params_with_buf(
+                        fs,
+                        cl.q,
+                        cl.mu,
+                        &cl.v1,
+                        &cl.v2,
+                        &mut claim_params_buf,
+                    );
 
-                    let y = expand_y_from_v1(&cl.v1, proof.bits_per_elem, l1, cl.q);
+                    fill_y_from_v1(&cl.v1, proof.bits_per_elem, l1, cl.q, &mut y_buf);
+                    g_mu_buf.resize(proof.l2, F::zero());
                     #[cfg(feature = "parallel")]
-                    let g_mu: Vec<F> = if proof.l2 >= 128 {
-                        op.col_mu.par_iter().map(|&m| pow_g(m)).collect()
+                    if proof.l2 >= 128 {
+                        op.col_mu
+                            .par_iter()
+                            .zip(g_mu_buf.par_iter_mut())
+                            .for_each(|(&m, out)| *out = pow_g(m));
                     } else {
-                        op.col_mu.iter().map(|&m| pow_g(m)).collect()
-                    };
-                    #[cfg(not(feature = "parallel"))]
-                    let g_mu: Vec<F> = op.col_mu.iter().map(|&m| pow_g(m)).collect();
-
-                    mu_buf.clear();
-                    for &m in &op.col_mu {
-                        mu_buf.extend_from_slice(&m.to_le_bytes());
+                        for (&m, out) in op.col_mu.iter().zip(g_mu_buf.iter_mut()) {
+                            *out = pow_g(m);
+                        }
                     }
+                    #[cfg(not(feature = "parallel"))]
+                    for (&m, out) in op.col_mu.iter().zip(g_mu_buf.iter_mut()) {
+                        *out = pow_g(m);
+                    }
+
                     fs.absorb_bytes(b"bitz-col-mu", &mu_buf);
-                    let red = verify_batched_grand_product(&op.gkr, &y, &g_mu, fs)?;
+                    let red = verify_batched_grand_product(&op.gkr, &y_buf, &g_mu_buf, fs)?;
                     let alpha = challenge(fs);
                     let gamma = challenge(fs);
                     let lin = ring_switch_claim(&red.z, &red.col_claims, l1, proof.l2, alpha, gamma);
@@ -1089,11 +1284,16 @@ impl BitzPcs {
 
 /// Evaluate a polynomial `poly[0..N]` in `R_q` at `alpha mod q`.
 pub fn eval_poly_mod(poly: &[u64], alpha: u64, q: u64) -> u64 {
+    if q <= 1 {
+        return 0;
+    }
+    let fm = FastMod64::new(q);
+    let alpha_r = fm.reduce_u64(alpha);
     let mut acc = 0u64;
-    let mut p = 1u64 % q;
+    let mut p = 1u64;
     for &c in poly {
-        acc = mod_add(acc, mod_mul(c % q, p, q), q);
-        p = mod_mul(p, alpha, q);
+        acc = fm.add(acc, fm.mul(fm.reduce_u64(c), p));
+        p = fm.mul(p, alpha_r);
     }
     acc
 }
@@ -1102,20 +1302,21 @@ pub fn eval_poly_mod(poly: &[u64], alpha: u64, q: u64) -> u64 {
 pub fn negacyclic_mul_mod(a: &[u64], b: &[u64], q: u64) -> Vec<u64> {
     let n = a.len();
     assert_eq!(n, b.len());
+    if n == 0 || q <= 1 {
+        return vec![0u64; n];
+    }
+    let fm = FastMod64::new(q);
     let mut out = vec![0u64; n];
-    for i in 0..n {
-        for j in 0..n {
-            let prod = mod_mul(a[i] % q, b[j] % q, q);
-            if i + j < n {
-                out[i + j] = mod_add(out[i + j], prod, q);
-            } else {
-                let idx = i + j - n;
-                out[idx] = if out[idx] >= prod {
-                    out[idx] - prod
-                } else {
-                    q - (prod - out[idx])
-                };
-            }
+    for (i, &ai_raw) in a.iter().enumerate() {
+        let ai = fm.reduce_u64(ai_raw);
+        let split = n - i;
+        for (j, &bj_raw) in b[..split].iter().enumerate() {
+            let prod = fm.mul(ai, fm.reduce_u64(bj_raw));
+            out[i + j] = fm.add(out[i + j], prod);
+        }
+        for (k, &bj_raw) in b[split..].iter().enumerate() {
+            let prod = fm.mul(ai, fm.reduce_u64(bj_raw));
+            out[k] = fm.sub(out[k], prod);
         }
     }
     out

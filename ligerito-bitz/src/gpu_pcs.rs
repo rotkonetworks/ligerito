@@ -8,7 +8,7 @@
 //! Produces [`BitzMultiClaimProof`] and [`BitzTensorIpProof`] outputs bit-for-bit
 //! identical to CPU [`crate::BitzPcs`], verified by standard `BitzPcs::verify_*`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ligerito::gpu::GpuDevice;
 use ligerito::{
@@ -35,6 +35,9 @@ pub struct WebGpuBitzPcs {
     gpu: Arc<GpuDevice>,
     ligerito: WebGpuProver,
     gkr: WebGpuGkrProver,
+    /// Persistent reusable GPU buffer for packed `nib16` nibbles shared across claims
+    /// and reused across commitments/openings (`STORAGE | COPY_DST`).
+    nib16_scratch: Mutex<Option<(Arc<wgpu::Buffer>, u64)>>,
 }
 
 impl WebGpuBitzPcs {
@@ -59,7 +62,90 @@ impl WebGpuBitzPcs {
     pub fn from_gpu_device(gpu: Arc<GpuDevice>) -> Self {
         let ligerito = WebGpuProver::from_device(Arc::clone(&gpu));
         let gkr = WebGpuGkrProver::from_gpu_device(Arc::clone(&gpu));
-        Self { gpu, ligerito, gkr }
+        Self {
+            gpu,
+            ligerito,
+            gkr,
+            nib16_scratch: Mutex::new(None),
+        }
+    }
+
+    /// Reuse or grow the persistent `nib16` GPU scratch buffer and upload packed nibbles
+    /// via `queue.write_buffer` instead of allocating a new `wgpu::Buffer` per commitment.
+    ///
+    /// Falls back to a standalone buffer only if a concurrent caller already holds a live
+    /// `Arc` reference to the cached buffer, avoiding cross-call overwrite races.
+    /// The `Mutex` guard is dropped before returning so it is never held across `.await`.
+    fn acquire_nib16_gpu(
+        gpu: &GpuDevice,
+        gkr: &WebGpuGkrProver,
+        scratch: &Mutex<Option<(Arc<wgpu::Buffer>, u64)>>,
+        nib16: &[u16],
+    ) -> Result<Arc<wgpu::Buffer>, BitzError> {
+        let word_count = nib16.len().div_ceil(2).max(1);
+        let min_bytes = (word_count as u64) * 4;
+        let limit = (gkr.limits().max_storage_buffer_binding_size() as u64)
+            .min(gkr.limits().max_buffer_size());
+        if min_bytes > limit {
+            return Err(BitzError::PcsError(format!(
+                "gpu gkr nib16 buffer size {min_bytes} exceeds device limit {limit}"
+            )));
+        }
+
+        let buf = {
+            let mut slot = scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached, cap)) = slot.as_ref() {
+                if *cap >= min_bytes && Arc::strong_count(cached) == 1 {
+                    Arc::clone(cached)
+                } else {
+                    let prev_cap = *cap;
+                    let mut alloc_bytes = min_bytes
+                        .max(prev_cap.saturating_mul(2))
+                        .checked_next_power_of_two()
+                        .unwrap_or(limit);
+                    if alloc_bytes > limit && limit >= min_bytes {
+                        alloc_bytes = (limit & !3).max(min_bytes);
+                    }
+                    let new_buf = Arc::new(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("bitz_pcs_nib16_scratch"),
+                        size: alloc_bytes,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                    if *cap < min_bytes {
+                        *slot = Some((Arc::clone(&new_buf), alloc_bytes));
+                    }
+                    new_buf
+                }
+            } else {
+                let mut alloc_bytes = min_bytes.checked_next_power_of_two().unwrap_or(limit);
+                if alloc_bytes > limit && limit >= min_bytes {
+                    alloc_bytes = (limit & !3).max(min_bytes);
+                }
+                let new_buf = Arc::new(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("bitz_pcs_nib16_scratch"),
+                    size: alloc_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                *slot = Some((Arc::clone(&new_buf), alloc_bytes));
+                new_buf
+            }
+        };
+
+        #[cfg(target_endian = "little")]
+        if nib16.len() % 2 == 0 && !nib16.is_empty() {
+            gpu.queue
+                .write_buffer(&buf, 0, bytemuck::cast_slice::<u16, u8>(nib16));
+            return Ok(buf);
+        }
+        let mut packed = vec![0u32; word_count];
+        for (i, &w) in nib16.iter().enumerate() {
+            packed[i >> 1] |= (w as u32) << ((i & 1) * 16);
+        }
+        gpu.queue
+            .write_buffer(&buf, 0, bytemuck::cast_slice(&packed));
+        Ok(buf)
     }
 
     /// Access the shared [`GpuDevice`].
@@ -177,18 +263,18 @@ impl WebGpuBitzPcs {
 
         let mut fs = FiatShamir::new_sha256(0);
         fs.absorb_bytes(b"ligerito-bitz-post-commit-v2", context);
-        let mut shape = Vec::with_capacity(13);
-        shape.extend_from_slice(&[
-            bits_per_elem as u8,
-            r1 as u8,
-            r2 as u8,
-            log_poly as u8,
-            log_inv_rate as u8,
-        ]);
-        shape.extend_from_slice(&(rows_f as u64).to_le_bytes());
+        let mut shape = [0u8; 13];
+        shape[0] = bits_per_elem as u8;
+        shape[1] = r1 as u8;
+        shape[2] = r2 as u8;
+        shape[3] = log_poly as u8;
+        shape[4] = log_inv_rate as u8;
+        shape[5..13].copy_from_slice(&(rows_f as u64).to_le_bytes());
         fs.absorb_bytes(b"bitz-shape", &shape);
 
+        let gpu = &self.gpu;
         let gkr = &self.gkr;
+        let nib16_scratch = &self.nib16_scratch;
         let bits_arc = Arc::clone(&bits);
 
         let _p_core = prof::start("gpu: ligerito prove (commit+sumcheck+open+claims)");
@@ -224,14 +310,20 @@ impl WebGpuBitzPcs {
                     } else {
                         None
                     };
-                    let nib16_gpu = if claims.len() > 1 && l1.saturating_mul(l2) >= gkr.gpu_cutoff()
+                    let nib16_gpu = if gkr.fast_gpu_gkr()
+                        && claims.len() > 1
+                        && l1.saturating_mul(l2) >= gkr.gpu_cutoff()
                     {
                         match nib16.as_deref() {
-                            Some(n) => Some(gkr.upload_nib16_buffer(n).map_err(|e| {
-                                ligerito::LigeritoError::InvalidConfig(format!(
-                                    "gpu gkr nib16 upload: {e}"
-                                ))
-                            })?),
+                            Some(n) => {
+                                Some(Self::acquire_nib16_gpu(gpu, gkr, nib16_scratch, n).map_err(
+                                    |e| {
+                                        ligerito::LigeritoError::InvalidConfig(format!(
+                                            "gpu gkr nib16 upload: {e}"
+                                        ))
+                                    },
+                                )?)
+                            }
                             None => None,
                         }
                     } else {
@@ -241,6 +333,7 @@ impl WebGpuBitzPcs {
                     let mut lin_claims: Vec<LinearClaim<F>> =
                         Vec::with_capacity(claims.len() + extra_claims.len());
                     let mut openings: Vec<BitzClaimOpening> = Vec::with_capacity(claims.len());
+                    let mut mu_buf = Vec::with_capacity(if claims.is_empty() { 0 } else { l2 * 16 });
                     let active_rows = rows_f * bits_per_elem;
 
                     for cl in &claims {
@@ -305,7 +398,7 @@ impl WebGpuBitzPcs {
                         #[cfg(not(feature = "parallel"))]
                         let g_mu: Vec<F> = col_mu.iter().map(|&m| pow_g(m)).collect();
 
-                        let mut mu_buf = Vec::with_capacity(col_mu.len() * 16);
+                        mu_buf.clear();
                         for &m in &col_mu {
                             mu_buf.extend_from_slice(&m.to_le_bytes());
                         }
@@ -319,7 +412,7 @@ impl WebGpuBitzPcs {
                                 r1,
                                 r2,
                                 nib16.as_deref(),
-                                nib16_gpu.as_ref(),
+                                nib16_gpu.as_deref(),
                                 &mut fs,
                             )
                             .await

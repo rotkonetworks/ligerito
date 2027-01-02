@@ -91,24 +91,31 @@ fn gkr_fold_b_rows(
     let idx = linear_wg * 128u + lid;
     let l2 = params.l2;
     let total = params.next_rows * l2;
-    if (idx >= total) {
-        return;
+    if (idx < total) {
+        var b: u32;
+        var c: u32;
+        if ((l2 & (l2 - 1u)) == 0u) {
+            let shift = countTrailingZeros(l2);
+            b = idx >> shift;
+            c = idx & (l2 - 1u);
+        } else {
+            b = idx / l2;
+            c = idx - b * l2;
+        }
+        let s = params.stride;
+        let off1 = s - 1u;
+
+        let ra0 = ((2u * b) * s) * l2 + c;
+        let ra1 = ((2u * b + 1u) * s) * l2 + c;
+        let rb0 = ((2u * b) * s + off1) * l2 + c;
+        let rb1 = ((2u * b + 1u) * s + off1) * l2 + c;
+
+        let a0 = p0_in[ra0];
+        let a1 = p0_in[ra1];
+        let b0 = p1_in[rb0];
+        let b1 = p1_in[rb1];
+
+        p0_out[idx] = a0 ^ mul_r_lut(a0 ^ a1);
+        p1_out[idx] = b0 ^ mul_r_lut(b0 ^ b1);
     }
-    let b = idx / l2;
-    let c = idx - b * l2;
-    let s = params.stride;
-    let off1 = s - 1u;
-
-    let ra0 = ((2u * b) * s) * l2 + c;
-    let ra1 = ((2u * b + 1u) * s) * l2 + c;
-    let rb0 = ((2u * b) * s + off1) * l2 + c;
-    let rb1 = ((2u * b + 1u) * s + off1) * l2 + c;
-
-    let a0 = p0_in[ra0];
-    let a1 = p0_in[ra1];
-    let b0 = p1_in[rb0];
-    let b1 = p1_in[rb1];
-
-    p0_out[idx] = a0 ^ mul_r_lut(a0 ^ a1);
-    p1_out[idx] = b0 ^ mul_r_lut(b0 ^ b1);
 }

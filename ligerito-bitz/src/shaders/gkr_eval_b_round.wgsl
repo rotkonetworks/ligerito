@@ -29,78 +29,79 @@ fn gkr_eval_b_round(
     @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
     let br = wg_id.y * params.grid_x + wg_id.x;
-    if (br >= params.next_rows) {
-        return;
-    }
+    let in_bounds = br < params.next_rows;
     let lid = local_id.x;
-    let l2 = params.l2;
-    let s = params.stride;
-    let off1 = s - 1u;
-
-    let ra0 = ((2u * br) * s) * l2;
-    let ra1 = ((2u * br + 1u) * s) * l2;
-    let rb0 = ((2u * br) * s + off1) * l2;
-    let rb1 = ((2u * br + 1u) * s + off1) * l2;
 
     var acc0 = U256(ZERO, ZERO);
     var acc2 = U256(ZERO, ZERO);
-    var c = lid;
-    while (c + 128u < l2) {
-        let c1 = c + 128u;
-        // 2x software-pipelined unroll: issue global loads for c and c + 128u ahead of GF(2^128) math.
-        let ec0 = eq_c[c];
-        let a0_0 = p0[ra0 + c];
-        let a1_0 = p0[ra1 + c];
-        let b0_0 = p1[rb0 + c];
-        let b1_0 = p1[rb1 + c];
+    if (in_bounds) {
+        let l2 = params.l2;
+        let s = params.stride;
+        let off1 = s - 1u;
 
-        let ec1 = eq_c[c1];
-        let a0_1 = p0[ra0 + c1];
-        let a1_1 = p0[ra1 + c1];
-        let b0_1 = p1[rb0 + c1];
-        let b1_1 = p1[rb1 + c1];
+        let ra0 = ((2u * br) * s) * l2;
+        let ra1 = ((2u * br + 1u) * s) * l2;
+        let rb0 = ((2u * br) * s + off1) * l2;
+        let rb1 = ((2u * br + 1u) * s + off1) * l2;
 
-        let da0 = a0_0 ^ a1_0;
-        let db0 = b0_0 ^ b1_0;
-        let q0_0 = gf128_mul_raw(gf128_mul(ec0, a0_0), b0_0);
-        acc0.lo ^= q0_0.lo;
-        acc0.hi ^= q0_0.hi;
-        let q2_0 = gf128_mul_raw(gf128_mul(ec0, da0), db0);
-        acc2.lo ^= q2_0.lo;
-        acc2.hi ^= q2_0.hi;
+        var c = lid;
+        while (c + 128u < l2) {
+            let c1 = c + 128u;
+            // 2x software-pipelined unroll: issue global loads for c and c + 128u ahead of GF(2^128) math.
+            let ec0 = eq_c[c];
+            let a0_0 = p0[ra0 + c];
+            let a1_0 = p0[ra1 + c];
+            let b0_0 = p1[rb0 + c];
+            let b1_0 = p1[rb1 + c];
 
-        let da1 = a0_1 ^ a1_1;
-        let db1 = b0_1 ^ b1_1;
-        let q0_1 = gf128_mul_raw(gf128_mul(ec1, a0_1), b0_1);
-        acc0.lo ^= q0_1.lo;
-        acc0.hi ^= q0_1.hi;
-        let q2_1 = gf128_mul_raw(gf128_mul(ec1, da1), db1);
-        acc2.lo ^= q2_1.lo;
-        acc2.hi ^= q2_1.hi;
+            let ec1 = eq_c[c1];
+            let a0_1 = p0[ra0 + c1];
+            let a1_1 = p0[ra1 + c1];
+            let b0_1 = p1[rb0 + c1];
+            let b1_1 = p1[rb1 + c1];
 
-        c += 256u;
-    }
-    if (c < l2) {
-        let ec = eq_c[c];
-        let a0 = p0[ra0 + c];
-        let a1 = p0[ra1 + c];
-        let b0 = p1[rb0 + c];
-        let b1 = p1[rb1 + c];
-        let da = a0 ^ a1;
-        let db = b0 ^ b1;
-        let q0 = gf128_mul_raw(gf128_mul(ec, a0), b0);
-        acc0.lo ^= q0.lo;
-        acc0.hi ^= q0.hi;
-        let q2 = gf128_mul_raw(gf128_mul(ec, da), db);
-        acc2.lo ^= q2.lo;
-        acc2.hi ^= q2.hi;
+            let da0 = a0_0 ^ a1_0;
+            let db0 = b0_0 ^ b1_0;
+            let q0_0 = gf128_mul_raw(gf128_mul(ec0, a0_0), b0_0);
+            acc0.lo ^= q0_0.lo;
+            acc0.hi ^= q0_0.hi;
+            let q2_0 = gf128_mul_raw(gf128_mul(ec0, da0), db0);
+            acc2.lo ^= q2_0.lo;
+            acc2.hi ^= q2_0.hi;
+
+            let da1 = a0_1 ^ a1_1;
+            let db1 = b0_1 ^ b1_1;
+            let q0_1 = gf128_mul_raw(gf128_mul(ec1, a0_1), b0_1);
+            acc0.lo ^= q0_1.lo;
+            acc0.hi ^= q0_1.hi;
+            let q2_1 = gf128_mul_raw(gf128_mul(ec1, da1), db1);
+            acc2.lo ^= q2_1.lo;
+            acc2.hi ^= q2_1.hi;
+
+            c += 256u;
+        }
+        if (c < l2) {
+            let ec = eq_c[c];
+            let a0 = p0[ra0 + c];
+            let a1 = p0[ra1 + c];
+            let b0 = p1[rb0 + c];
+            let b1 = p1[rb1 + c];
+            let da = a0 ^ a1;
+            let db = b0 ^ b1;
+            let q0 = gf128_mul_raw(gf128_mul(ec, a0), b0);
+            acc0.lo ^= q0.lo;
+            acc0.hi ^= q0.hi;
+            let q2 = gf128_mul_raw(gf128_mul(ec, da), db);
+            acc2.lo ^= q2.lo;
+            acc2.hi ^= q2.hi;
+        }
     }
     sh_s0[lid] = gf128_reduce_256(acc0);
     sh_s2[lid] = gf128_reduce_256(acc2);
     workgroupBarrier();
 
     var step: u32 = 64u;
-    while (step > 0u) {
+    while (step > 1u) {
         if (lid < step) {
             sh_s0[lid] ^= sh_s0[lid + step];
             sh_s2[lid] ^= sh_s2[lid + step];
@@ -109,9 +110,11 @@ fn gkr_eval_b_round(
         step = step >> 1u;
     }
 
-    if (lid == 0u) {
+    if (in_bounds && lid == 0u) {
         let eb = eq_b_rest[br];
-        out_pairs[2u * br] = gf128_mul(eb, sh_s0[0]);
-        out_pairs[2u * br + 1u] = gf128_mul(eb, sh_s2[0]);
+        let s0 = sh_s0[0] ^ sh_s0[1];
+        let s2 = sh_s2[0] ^ sh_s2[1];
+        out_pairs[2u * br] = gf128_mul(eb, s0);
+        out_pairs[2u * br + 1u] = gf128_mul(eb, s2);
     }
 }

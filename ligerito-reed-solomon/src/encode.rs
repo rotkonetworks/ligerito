@@ -1,7 +1,5 @@
 // reed-solomon/src/encode.rs
 #[cfg(not(feature = "std"))]
-use alloc::slice;
-#[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
 use crate::{fft, short_from_long_twiddles, ReedSolomon};
@@ -9,8 +7,9 @@ use ligerito_binary_fields::BinaryFieldElement;
 
 /// Encode a message using Reed-Solomon
 pub fn encode<F: BinaryFieldElement + 'static>(rs: &ReedSolomon<F>, message: &[F]) -> Vec<F> {
-    let mut encoded = vec![F::zero(); rs.block_length()];
-    encoded[..message.len()].copy_from_slice(message);
+    let mut encoded = Vec::with_capacity(rs.block_length());
+    encoded.extend_from_slice(message);
+    encoded.resize(rs.block_length(), F::zero());
 
     encode_in_place(rs, &mut encoded);
     encoded
@@ -33,30 +32,13 @@ pub fn encode_in_place_with_parallel<F: BinaryFieldElement + 'static>(
     // Fast path for BinaryElem32 using SIMD
     if TypeId::of::<F>() == TypeId::of::<BinaryElem32>() {
         let data_gf32 = unsafe {
-            #[cfg(feature = "std")]
-            {
-                std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut BinaryElem32, data.len())
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                slice::from_raw_parts_mut(data.as_mut_ptr() as *mut BinaryElem32, data.len())
-            }
+            core::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut BinaryElem32, data.len())
         };
         let twiddles_gf32 = unsafe {
-            #[cfg(feature = "std")]
-            {
-                std::slice::from_raw_parts(
-                    rs.twiddles.as_ptr() as *const BinaryElem32,
-                    rs.twiddles.len(),
-                )
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                slice::from_raw_parts(
-                    rs.twiddles.as_ptr() as *const BinaryElem32,
-                    rs.twiddles.len(),
-                )
-            }
+            core::slice::from_raw_parts(
+                rs.twiddles.as_ptr() as *const BinaryElem32,
+                rs.twiddles.len(),
+            )
         };
 
         let message_len = rs.message_length();
@@ -98,37 +80,23 @@ pub fn encode_non_systematic_with_parallel<F: BinaryFieldElement + 'static>(
 
     // Scale by pi polynomials before FFT
     let message_len = rs.message_length();
-    for i in 0..message_len {
-        data[i] = data[i].mul(&rs.pis[i]);
+    for (d, p) in data[..message_len]
+        .iter_mut()
+        .zip(&rs.pis[..message_len])
+    {
+        *d = d.mul(p);
     }
 
     // Fast path for BinaryElem32 using SIMD
     if TypeId::of::<F>() == TypeId::of::<BinaryElem32>() {
         let data_gf32 = unsafe {
-            #[cfg(feature = "std")]
-            {
-                std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut BinaryElem32, data.len())
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                slice::from_raw_parts_mut(data.as_mut_ptr() as *mut BinaryElem32, data.len())
-            }
+            core::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut BinaryElem32, data.len())
         };
         let twiddles_gf32 = unsafe {
-            #[cfg(feature = "std")]
-            {
-                std::slice::from_raw_parts(
-                    rs.twiddles.as_ptr() as *const BinaryElem32,
-                    rs.twiddles.len(),
-                )
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                slice::from_raw_parts(
-                    rs.twiddles.as_ptr() as *const BinaryElem32,
-                    rs.twiddles.len(),
-                )
-            }
+            core::slice::from_raw_parts(
+                rs.twiddles.as_ptr() as *const BinaryElem32,
+                rs.twiddles.len(),
+            )
         };
         crate::fft_gf32::fft_gf32(data_gf32, twiddles_gf32, parallel);
         return;

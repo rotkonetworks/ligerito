@@ -76,27 +76,59 @@ fn gkr_materialize_t16(
     @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
     let br = wg_id.y * params.grid_x + wg_id.x;
-    if (br >= params.rem_rows) {
-        return;
-    }
+    let in_bounds = br < params.rem_rows;
     let lid = local_id.x;
-    if (lid < 16u) {
-        let base0 = (2u * br) * 16u + lid;
-        let base1 = (2u * br + 1u) * 16u + lid;
-        sh_a0[lid] = gf128_mul(params.one_m, t_p0[base0]);
-        sh_a1[lid] = gf128_mul(params.r_fold, t_p0[base1]);
-        sh_b0[lid] = gf128_mul(params.one_m, t_p1[base0]);
-        sh_b1[lid] = gf128_mul(params.r_fold, t_p1[base1]);
+    if (in_bounds) {
+        let slot = lid >> 4u;
+        let k = lid & 15u;
+        let is_odd = (slot & 1u) != 0u;
+        let is_p1 = (slot & 2u) != 0u;
+        let base = (2u * br + select(0u, 1u, is_odd)) * 16u + k;
+        let factor = select(params.one_m, params.r_fold, is_odd);
+        var raw: vec4<u32>;
+        if (is_p1) {
+            raw = t_p1[base];
+        } else {
+            raw = t_p0[base];
+        }
+        let val = gf128_mul(factor, raw);
+        switch (slot) {
+            case 0u: { sh_a0[k] = val; }
+            case 1u: { sh_a1[k] = val; }
+            case 2u: { sh_b0[k] = val; }
+            default: { sh_b1[k] = val; }
+        }
     }
     workgroupBarrier();
 
-    let row_base = br * params.l2;
-    var c = lid;
-    while (c < params.l2) {
-        let idx = row_base + c;
-        let sp = split_nib16(read_nib16(idx), params.mode);
-        p0_out[idx] = sh_a0[sp.x] ^ sh_a1[sp.z];
-        p1_out[idx] = sh_b0[sp.y] ^ sh_b1[sp.w];
-        c += 64u;
+    if (in_bounds) {
+        let l2 = params.l2;
+        let row_base = br * l2;
+        if ((l2 & 1u) == 0u) {
+            let half_l2 = l2 >> 1u;
+            let pair_base = row_base >> 1u;
+            var p = lid;
+            while (p < half_l2) {
+                let word = nib16_packed[pair_base + p];
+                let c0 = p << 1u;
+                let c1 = c0 | 1u;
+                let sp0 = split_nib16(word & 0xFFFFu, params.mode);
+                let sp1 = split_nib16(word >> 16u, params.mode);
+                p0_out[row_base + c0] = sh_a0[sp0.x] ^ sh_a1[sp0.z];
+                p1_out[row_base + c0] = sh_b0[sp0.y] ^ sh_b1[sp0.w];
+                p0_out[row_base + c1] = sh_a0[sp1.x] ^ sh_a1[sp1.z];
+                p1_out[row_base + c1] = sh_b0[sp1.y] ^ sh_b1[sp1.w];
+                p += 64u;
+            }
+        } else {
+            var c = lid;
+            while (c < l2) {
+                let idx = row_base + c;
+                let sp = split_nib16(read_nib16(idx), params.mode);
+                p0_out[idx] = sh_a0[sp.x] ^ sh_a1[sp.z];
+                p1_out[idx] = sh_b0[sp.y] ^ sh_b1[sp.w];
+                c += 64u;
+            }
+        }
     }
 }

@@ -1,9 +1,5 @@
 // Specialized SIMD FFT for BinaryElem32
-#[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
-
-use ligerito_binary_fields::BinaryElem32;
-
+use ligerito_binary_fields::{BinaryElem32, BinaryFieldElement};
 
 /// FFT butterfly using SIMD for GF(2^32)
 #[inline(always)]
@@ -35,10 +31,18 @@ impl<S: ligerito_binary_fields::simd::BinarySimd> ligerito_binary_fields::simd::
             twiddles: &[BinaryElem32],
             idx: usize,
         ) {
-            if v.len() == 1 {
+            let len = v.len();
+            if len <= 1 {
                 return;
             }
-            let mid = v.len() / 2;
+            if len == 2 {
+                let lambda = twiddles[idx - 1];
+                let u0 = v[0].add(&lambda.mul(&v[1]));
+                v[0] = u0;
+                v[1] = v[1].add(&u0);
+                return;
+            }
+            let mid = len / 2;
             let (u, w) = v.split_at_mut(mid);
             simd.fft_butterfly_gf32(u, w, twiddles[idx - 1]);
             go(simd, u, twiddles, 2 * idx);
@@ -51,7 +55,8 @@ impl<S: ligerito_binary_fields::simd::BinarySimd> ligerito_binary_fields::simd::
 /// Monomorphic recursive FFT for GF(2^32) with SIMD.
 /// Enters the active SIMD target-feature scope ONCE for the entire sequential subtree.
 fn fft_twiddles_gf32(v: &mut [BinaryElem32], twiddles: &[BinaryElem32], idx: usize) {
-    if v.len() == 1 {
+    let len = v.len();
+    if len <= 1 {
         return;
     }
 
@@ -63,9 +68,16 @@ fn fft_twiddles_gf32(v: &mut [BinaryElem32], twiddles: &[BinaryElem32], idx: usi
 
     #[cfg(not(feature = "hardware-accel"))]
     {
+        if len == 2 {
+            let lambda = twiddles[idx - 1];
+            let u0 = v[0].add(&lambda.mul(&v[1]));
+            v[0] = u0;
+            v[1] = v[1].add(&u0);
+            return;
+        }
         fft_mul_simd(v, twiddles[idx - 1]);
 
-        let mid = v.len() / 2;
+        let mid = len / 2;
         let (u, w) = v.split_at_mut(mid);
 
         fft_twiddles_gf32(u, twiddles, 2 * idx);
@@ -84,7 +96,7 @@ fn fft_twiddles_gf32_parallel(
     const MIN_PARALLEL_SIZE: usize = 16384; // Reduce task spawning overhead
 
     let len = v.len();
-    if len == 1 {
+    if len <= 1 {
         return;
     }
 
@@ -106,7 +118,7 @@ fn fft_twiddles_gf32_parallel(
 
 /// Public API: optimized FFT for GF(2^32)
 pub fn fft_gf32(v: &mut [BinaryElem32], twiddles: &[BinaryElem32], parallel: bool) {
-    if v.len() == 1 {
+    if v.len() <= 1 {
         return;
     }
 
@@ -115,7 +127,7 @@ pub fn fft_gf32(v: &mut [BinaryElem32], twiddles: &[BinaryElem32], parallel: boo
         if parallel {
             let thread_count = rayon::current_num_threads();
             // Limit depth to reduce task overhead - only create ~2x threads worth of tasks
-            let thread_depth = (thread_count as f64).log2().ceil() as usize;
+            let thread_depth = thread_count.max(1).next_power_of_two().trailing_zeros() as usize;
             fft_twiddles_gf32_parallel(v, twiddles, 1, thread_depth);
         } else {
             fft_twiddles_gf32(v, twiddles, 1);
@@ -132,13 +144,14 @@ pub fn fft_gf32(v: &mut [BinaryElem32], twiddles: &[BinaryElem32], parallel: boo
 /// Public API: optimized IFFT for GF(2^32)
 pub fn ifft_gf32(v: &mut [BinaryElem32], twiddles: &[BinaryElem32]) {
     let n = v.len();
-    if n == 1 {
+    if n <= 1 {
         return;
     }
 
     // Reverse order
+    let shift = usize::BITS - n.trailing_zeros();
     for i in 1..n {
-        let rev_i = i.reverse_bits() >> (usize::BITS as usize - n.trailing_zeros() as usize);
+        let rev_i = i.reverse_bits() >> shift;
         if i < rev_i {
             v.swap(i, rev_i);
         }
