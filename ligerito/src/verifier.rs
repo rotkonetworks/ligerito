@@ -27,11 +27,30 @@ fn subspace_evals<F: BinaryFieldElement>(x: F, k: usize, sks_vks: &[F]) -> Vec<F
 }
 
 /// `⟨y, ⊗_j (1, a_j)⟩` with `a_0` on the lsb of the index.
+/// Uses a single scratch buffer (or stack fold) with zero per-level heap churn.
 fn tensor_inner<U: BinaryFieldElement>(y: &[U], a: &[U]) -> U {
     debug_assert_eq!(y.len(), 1 << a.len());
-    let mut cur: Vec<U> = y.chunks_exact(2).map(|p| p[0].add(&a[0].mul(&p[1]))).collect();
+    if a.is_empty() {
+        return y[0];
+    }
+    let half = y.len() / 2;
+    let a0 = a[0];
+    if half == 1 {
+        return y[0].add(&a0.mul(&y[1]));
+    }
+    let mut cur = Vec::with_capacity(half);
+    for p in y.chunks_exact(2) {
+        cur.push(p[0].add(&a0.mul(&p[1])));
+    }
+    let mut len = half;
     for &aj in &a[1..] {
-        cur = cur.chunks_exact(2).map(|p| p[0].add(&aj.mul(&p[1]))).collect();
+        let next = len / 2;
+        for i in 0..next {
+            let v0 = cur[2 * i];
+            let v1 = cur[2 * i + 1];
+            cur[i] = v0.add(&aj.mul(&v1));
+        }
+        len = next;
     }
     cur[0]
 }
@@ -62,19 +81,46 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
         scale: U,
     ) -> U
     where
-        F: BinaryFieldElement,
-        U: From<F>,
+        F: BinaryFieldElement + Sync,
+        U: From<F> + Send + Sync,
     {
         let sks_vks: Vec<F> = eval_sk_at_vks(1 << log_m);
         let alpha_pows = precompute_alpha_powers(alpha, queries.len());
+        #[cfg(feature = "parallel")]
+        let items: Vec<(U, (U, Vec<U>, usize))> = {
+            use rayon::prelude::*;
+            rows.par_iter()
+                .zip(queries.par_iter())
+                .zip(alpha_pows.par_iter())
+                .map(|((row, &q), &ak)| {
+                    let dot = ak.mul(&tensorized_dot_product(row, rs));
+                    let a = subspace_evals(F::from_bits(q as u64), log_m, &sks_vks)
+                        .into_iter()
+                        .map(U::from)
+                        .collect();
+                    (dot, (scale.mul(&ak), a, 0))
+                })
+                .collect()
+        };
+        #[cfg(not(feature = "parallel"))]
+        let items: Vec<(U, (U, Vec<U>, usize))> = rows
+            .iter()
+            .zip(queries)
+            .zip(&alpha_pows)
+            .map(|((row, &q), &ak)| {
+                let dot = ak.mul(&tensorized_dot_product(row, rs));
+                let a = subspace_evals(F::from_bits(q as u64), log_m, &sks_vks)
+                    .into_iter()
+                    .map(U::from)
+                    .collect();
+                (dot, (scale.mul(&ak), a, 0))
+            })
+            .collect();
         let mut sum = U::zero();
-        for ((row, &q), &ak) in rows.iter().zip(queries).zip(&alpha_pows) {
-            sum = sum.add(&ak.mul(&tensorized_dot_product(row, rs)));
-            let a = subspace_evals(F::from_bits(q as u64), log_m, &sks_vks)
-                .into_iter()
-                .map(U::from)
-                .collect();
-            self.rows.push((scale.mul(&ak), a, 0));
+        self.rows.reserve(items.len());
+        for (dot, entry) in items {
+            sum = sum.add(&dot);
+            self.rows.push(entry);
         }
         sum
     }
@@ -125,7 +171,7 @@ pub fn verify<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     verify_blake3(config, proof)
 }
@@ -137,7 +183,7 @@ pub fn verify_blake3<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     let fs = FiatShamir::new_blake3();
     verify_with_transcript(config, proof, fs)
@@ -148,7 +194,7 @@ where
 ///
 /// Returns `None` if the grinding nonce fails, or if the opened rows do not have
 /// the expected count and width or do not open `root` at the transcript-chosen positions.
-fn open_round_grinded<F: BinaryFieldElement>(
+fn open_round_grinded<F: BinaryFieldElement + Sync>(
     fs: &mut impl Transcript,
     config: &VerifierConfig,
     root: &MerkleRoot,
@@ -171,11 +217,17 @@ fn open_round_grinded<F: BinaryFieldElement>(
     {
         return None;
     }
+    #[cfg(feature = "parallel")]
+    let hashed: Vec<Hash> = {
+        use rayon::prelude::*;
+        opened_rows.par_iter().map(|row| hash_row(row)).collect()
+    };
+    #[cfg(not(feature = "parallel"))]
     let hashed: Vec<Hash> = opened_rows.iter().map(|row| hash_row(row)).collect();
     ligerito_merkle::verify(root, merkle_proof, log_rows, &hashed, &queries).then_some(queries)
 }
 
-fn open_round<F: BinaryFieldElement>(
+fn open_round<F: BinaryFieldElement + Sync>(
     fs: &mut impl Transcript,
     config: &VerifierConfig,
     root: &MerkleRoot,
@@ -211,7 +263,7 @@ fn verify_inner<T, U, F, S>(
 ) -> crate::Result<Option<Vec<EvalClaim<T>>>>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
     F: Transcript,
     S: FnOnce(&mut F) -> Option<Vec<EvalClaim<T>>>,
 {
@@ -358,18 +410,46 @@ where
 
             // every opened row of the final commitment must agree with yr:
             // ⟨row_q, eq(rs)⟩ = Enc(yr)[q] = ⟨yr, ⊗_j (1, s_j(ω_q))⟩
-            let sks_vks: Vec<U> = eval_sk_at_vks(1 << config.log_dims[i]);
-            let row_ok = |(&q, row): (&usize, &Vec<U>)| {
-                let a = subspace_evals(U::from_bits(q as u64), config.log_dims[i], &sks_vks);
-                tensorized_dot_product(row, &rs) == tensor_inner(&fin.yr, &a)
-            };
-            #[cfg(feature = "parallel")]
+            #[cfg(feature = "prover")]
             let all_ok = {
-                use rayon::prelude::*;
-                queries.par_iter().zip(fin.opened_rows.par_iter()).all(row_ok)
+                let mut encoded_yr = vec![U::zero(); 1usize << log_rows];
+                encoded_yr[..fin.yr.len()].copy_from_slice(&fin.yr);
+                let rs_code = reed_solomon::reed_solomon::<U>(fin.yr.len(), encoded_yr.len());
+                reed_solomon::encode_non_systematic_with_parallel(
+                    &rs_code,
+                    &mut encoded_yr,
+                    cfg!(feature = "parallel"),
+                );
+                let row_ok = |(&q, row): (&usize, &Vec<U>)| {
+                    tensorized_dot_product(row, &rs) == encoded_yr[q]
+                };
+                #[cfg(feature = "parallel")]
+                {
+                    use rayon::prelude::*;
+                    queries.par_iter().zip(fin.opened_rows.par_iter()).all(row_ok)
+                }
+                #[cfg(not(feature = "parallel"))]
+                {
+                    queries.iter().zip(&fin.opened_rows).all(row_ok)
+                }
             };
-            #[cfg(not(feature = "parallel"))]
-            let all_ok = queries.iter().zip(&fin.opened_rows).all(row_ok);
+            #[cfg(not(feature = "prover"))]
+            let all_ok = {
+                let sks_vks: Vec<U> = eval_sk_at_vks(1 << config.log_dims[i]);
+                let row_ok = |(&q, row): (&usize, &Vec<U>)| {
+                    let a = subspace_evals(U::from_bits(q as u64), config.log_dims[i], &sks_vks);
+                    tensorized_dot_product(row, &rs) == tensor_inner(&fin.yr, &a)
+                };
+                #[cfg(feature = "parallel")]
+                {
+                    use rayon::prelude::*;
+                    queries.par_iter().zip(fin.opened_rows.par_iter()).all(row_ok)
+                }
+                #[cfg(not(feature = "parallel"))]
+                {
+                    queries.iter().zip(&fin.opened_rows).all(row_ok)
+                }
+            };
             if !all_ok {
                 return Ok(None);
             }
@@ -419,7 +499,7 @@ pub fn verify_with_transcript<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     verify_inner(config, proof, &mut fs, |_| Some(Vec::new())).map(|r| r.is_some())
 }
@@ -434,7 +514,7 @@ pub fn verify_with_evaluations<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     if claims.is_empty() {
         return Err(crate::LigeritoError::InvalidProof);
@@ -454,7 +534,7 @@ pub fn verify_with_post_commit_claims<T, U, F, S>(
 ) -> crate::Result<Option<Vec<EvalClaim<T>>>>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
     F: Transcript,
     S: FnOnce(&mut F) -> Vec<usize>,
 {
@@ -487,7 +567,7 @@ fn verify_linear_claims_inner<T, U, F, S>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
     F: Transcript,
     S: FnOnce(&mut F, &[u8; 32]) -> Option<Vec<LinearClaim<U>>>,
 {
@@ -684,18 +764,46 @@ where
             if basis.inner(&fin.yr) != sum {
                 return Ok(false);
             }
-            let sks_vks: Vec<U> = eval_sk_at_vks(1 << config.log_dims[i]);
-            let row_ok = |(&q, row): (&usize, &Vec<U>)| {
-                let a = subspace_evals(U::from_bits(q as u64), config.log_dims[i], &sks_vks);
-                tensorized_dot_product(row, &rs) == tensor_inner(&fin.yr, &a)
-            };
-            #[cfg(feature = "parallel")]
+            #[cfg(feature = "prover")]
             let all_ok = {
-                use rayon::prelude::*;
-                queries.par_iter().zip(fin.opened_rows.par_iter()).all(row_ok)
+                let mut encoded_yr = vec![U::zero(); 1usize << log_rows];
+                encoded_yr[..fin.yr.len()].copy_from_slice(&fin.yr);
+                let rs_code = reed_solomon::reed_solomon::<U>(fin.yr.len(), encoded_yr.len());
+                reed_solomon::encode_non_systematic_with_parallel(
+                    &rs_code,
+                    &mut encoded_yr,
+                    cfg!(feature = "parallel"),
+                );
+                let row_ok = |(&q, row): (&usize, &Vec<U>)| {
+                    tensorized_dot_product(row, &rs) == encoded_yr[q]
+                };
+                #[cfg(feature = "parallel")]
+                {
+                    use rayon::prelude::*;
+                    queries.par_iter().zip(fin.opened_rows.par_iter()).all(row_ok)
+                }
+                #[cfg(not(feature = "parallel"))]
+                {
+                    queries.iter().zip(&fin.opened_rows).all(row_ok)
+                }
             };
-            #[cfg(not(feature = "parallel"))]
-            let all_ok = queries.iter().zip(&fin.opened_rows).all(row_ok);
+            #[cfg(not(feature = "prover"))]
+            let all_ok = {
+                let sks_vks: Vec<U> = eval_sk_at_vks(1 << config.log_dims[i]);
+                let row_ok = |(&q, row): (&usize, &Vec<U>)| {
+                    let a = subspace_evals(U::from_bits(q as u64), config.log_dims[i], &sks_vks);
+                    tensorized_dot_product(row, &rs) == tensor_inner(&fin.yr, &a)
+                };
+                #[cfg(feature = "parallel")]
+                {
+                    use rayon::prelude::*;
+                    queries.par_iter().zip(fin.opened_rows.par_iter()).all(row_ok)
+                }
+                #[cfg(not(feature = "parallel"))]
+                {
+                    queries.iter().zip(&fin.opened_rows).all(row_ok)
+                }
+            };
             return Ok(all_ok);
         }
 
@@ -746,7 +854,7 @@ pub fn verify_with_post_commit_linear_claims<T, U, F, S>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
     F: Transcript,
     S: FnOnce(&mut F, &[u8; 32]) -> Option<Vec<LinearClaim<U>>>,
 {
@@ -762,7 +870,7 @@ pub fn verify_grinded<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     crate::security::admit(config, proof.grind_bits, policy).map_err(|_| {
         crate::LigeritoError::InvalidConfig("config rejected by admission policy".into())
@@ -789,7 +897,7 @@ pub fn verify_grinded_with_post_commit_linear_claims<T, U, F, S>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
     F: Transcript,
     S: FnOnce(&mut F, &[u8; 32]) -> Option<Vec<LinearClaim<U>>>,
 {
@@ -843,7 +951,7 @@ pub fn verify_sha256<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     let fs = FiatShamir::new_sha256(1234);
     verify_with_transcript(config, proof, fs)
@@ -856,7 +964,7 @@ pub fn verify_debug<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     verify(config, proof)
 }
@@ -869,7 +977,7 @@ pub fn verify_complete_with_transcript<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     verify_with_transcript(config, proof, fs)
 }
@@ -881,7 +989,7 @@ pub fn verify_complete<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     verify_complete_blake3(config, proof)
 }
@@ -893,7 +1001,7 @@ pub fn verify_complete_blake3<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     let fs = FiatShamir::new_blake3();
     verify_complete_with_transcript(config, proof, fs)
@@ -906,7 +1014,7 @@ pub fn verify_complete_sha256<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     let fs = FiatShamir::new_sha256(1234);
     verify_complete_with_transcript(config, proof, fs)
@@ -923,7 +1031,7 @@ pub fn verify_blake2b<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     let fs = FiatShamir::new_blake2b();
     verify_with_transcript(config, proof, fs)
@@ -937,7 +1045,7 @@ pub fn verify_complete_blake2b<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     let fs = FiatShamir::new_blake2b();
     verify_complete_with_transcript(config, proof, fs)
@@ -965,7 +1073,7 @@ pub fn verify_bytes<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync + serde::de::DeserializeOwned,
-    U: BinaryFieldElement + Send + Sync + From<T> + serde::de::DeserializeOwned,
+    U: BinaryFieldElement + Send + Sync + From<T> + serde::de::DeserializeOwned + 'static,
 {
     let proof: FinalizedLigeritoProof<T, U> =
         postcard::from_bytes(proof_bytes).map_err(|_| crate::LigeritoError::InvalidProof)?;
@@ -990,7 +1098,7 @@ pub fn verify_bytes_admitted<T, U>(
 ) -> crate::Result<bool>
 where
     T: BinaryFieldElement + Send + Sync + serde::de::DeserializeOwned,
-    U: BinaryFieldElement + Send + Sync + From<T> + serde::de::DeserializeOwned,
+    U: BinaryFieldElement + Send + Sync + From<T> + serde::de::DeserializeOwned + 'static,
 {
     crate::security::admit(config, 0, policy).map_err(|_| {
         crate::LigeritoError::InvalidConfig("config rejected by admission policy".into())

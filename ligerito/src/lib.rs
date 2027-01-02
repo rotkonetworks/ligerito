@@ -313,7 +313,7 @@ where
 pub fn verifier<T, U>(config: &VerifierConfig, proof: &FinalizedLigeritoProof<T, U>) -> Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
 {
     verifier::verify(config, proof)
 }
