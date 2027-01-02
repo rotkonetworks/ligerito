@@ -28,55 +28,37 @@ fn gf128_sub(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
 // Multiplication (Carryless)
 //
 
-// Carryless 32x32 -> 64-bit multiplication
-// Returns [low, high] as vec2<u32>
+// Branchless 16x16 -> 32-bit carryless multiplication using hardware u32 multiplies.
+// Assumes a, b <= 0xFFFFu. Grouping bits by residue mod 4 guarantees each bit-column
+// sum is at most 4 (< 16), so arithmetic carries stay strictly inside the 3-bit gaps.
+// Max product is 0x8888 * 0x8888 = 0x48D0C840 < 2^32 (zero overflow).
+fn carryless_mul_16(a: u32, b: u32) -> u32 {
+    let a0 = a & 0x1111u;
+    let a1 = a & 0x2222u;
+    let a2 = a & 0x4444u;
+    let a3 = a & 0x8888u;
+    let b0 = b & 0x1111u;
+    let b1 = b & 0x2222u;
+    let b2 = b & 0x4444u;
+    let b3 = b & 0x8888u;
+    let s0 = ((a0 * b0) ^ (a1 * b3) ^ (a2 * b2) ^ (a3 * b1)) & 0x11111111u;
+    let s1 = ((a0 * b1) ^ (a1 * b0) ^ (a2 * b3) ^ (a3 * b2)) & 0x22222222u;
+    let s2 = ((a0 * b2) ^ (a1 * b1) ^ (a2 * b0) ^ (a3 * b3)) & 0x44444444u;
+    let s3 = ((a0 * b3) ^ (a1 * b2) ^ (a2 * b1) ^ (a3 * b0)) & 0x88888888u;
+    return s0 | s1 | s2 | s3;
+}
+
+// Carryless 32x32 -> 64-bit multiplication using branchless 3-way Karatsuba over carryless_mul_16.
+// Returns [low, high] as vec2<u32>.
 fn carryless_mul_32(a: u32, b: u32) -> vec2<u32> {
-    var result_lo: u32 = 0u;
-    var result_hi: u32 = 0u;
-
-    // Process in 4-bit nibbles for better GPU performance
-    for (var nibble = 0u; nibble < 8u; nibble++) {
-        let shift_base = nibble * 4u;
-        let b_nibble = (b >> shift_base) & 0xFu;
-
-        // Unroll the 4 bits
-        if ((b_nibble & 1u) != 0u) {
-            let shifted = a << shift_base;
-            result_lo ^= shifted;
-            if (shift_base > 0u) {
-                result_hi ^= a >> (32u - shift_base);
-            }
-        }
-
-        if ((b_nibble & 2u) != 0u) {
-            let shift = shift_base + 1u;
-            let shifted = a << shift;
-            result_lo ^= shifted;
-            if (shift > 0u) {
-                result_hi ^= a >> (32u - shift);
-            }
-        }
-
-        if ((b_nibble & 4u) != 0u) {
-            let shift = shift_base + 2u;
-            let shifted = a << shift;
-            result_lo ^= shifted;
-            if (shift > 0u) {
-                result_hi ^= a >> (32u - shift);
-            }
-        }
-
-        if ((b_nibble & 8u) != 0u) {
-            let shift = shift_base + 3u;
-            let shifted = a << shift;
-            result_lo ^= shifted;
-            if (shift > 0u) {
-                result_hi ^= a >> (32u - shift);
-            }
-        }
-    }
-
-    return vec2<u32>(result_lo, result_hi);
+    let a_lo = a & 0xFFFFu;
+    let a_hi = a >> 16u;
+    let b_lo = b & 0xFFFFu;
+    let b_hi = b >> 16u;
+    let z0 = carryless_mul_16(a_lo, b_lo);
+    let z2 = carryless_mul_16(a_hi, b_hi);
+    let z1 = carryless_mul_16(a_lo ^ a_hi, b_lo ^ b_hi) ^ z0 ^ z2;
+    return vec2<u32>(z0 ^ (z1 << 16u), z2 ^ (z1 >> 16u));
 }
 
 // Carryless 64x64 -> 128-bit multiplication using Karatsuba
@@ -109,50 +91,21 @@ fn carryless_mul_64(a: vec2<u32>, b: vec2<u32>) -> vec4<u32> {
 }
 
 // GF(2^128) multiplication with FULL reduction (consensus-critical!)
-// Optimized 4-multiplication approach mirroring PCLMULQDQ hardware
-// Faster than bit-by-bit, more auditable than Karatsuba
+// Branchless 3-way Karatsuba over carryless_mul_64 (27 branchless carryless_mul_16 total).
 // Irreducible: x^128 + x^7 + x^2 + x + 1 (0b10000111)
 fn gf128_mul(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
-    // Split into 64-bit halves for 4× 64x64 → 128-bit multiplications
-    // This mirrors the PCLMULQDQ implementation (simd.rs:229-280)
     let a_lo = vec2<u32>(a.x, a.y);  // bits 0-63
     let a_hi = vec2<u32>(a.z, a.w);  // bits 64-127
     let b_lo = vec2<u32>(b.x, b.y);
     let b_hi = vec2<u32>(b.z, b.w);
 
-    // Four 64x64 → 128-bit carryless multiplications
-    let lo_lo = carryless_mul_64(a_lo, b_lo);  // a_lo * b_lo
-    let lo_hi = carryless_mul_64(a_lo, b_hi);  // a_lo * b_hi
-    let hi_lo = carryless_mul_64(a_hi, b_lo);  // a_hi * b_lo
-    let hi_hi = carryless_mul_64(a_hi, b_hi);  // a_hi * b_hi
+    let z0 = carryless_mul_64(a_lo, b_lo);
+    let z2 = carryless_mul_64(a_hi, b_hi);
+    let z1 = carryless_mul_64(a_lo ^ a_hi, b_lo ^ b_hi) ^ z0 ^ z2;
 
-    // Combine into 256-bit result: lo_lo + (lo_hi << 64) + (hi_lo << 64) + (hi_hi << 128)
-    // Following CPU implementation (simd.rs:264-279)
-    var product_lo = lo_lo;
-    var product_hi = vec4<u32>(0u, 0u, 0u, 0u);
-
-    // Add (lo_hi << 64): shift left by 64 bits = 2 words
-    product_lo.z ^= lo_hi.x;
-    product_lo.w ^= lo_hi.y;
-    product_hi.x ^= lo_hi.z;
-    product_hi.y ^= lo_hi.w;
-
-    // Add (hi_lo << 64)
-    product_lo.z ^= hi_lo.x;
-    product_lo.w ^= hi_lo.y;
-    product_hi.x ^= hi_lo.z;
-    product_hi.y ^= hi_lo.w;
-
-    // Add (hi_hi << 128): entire value goes to high half
-    product_hi.x ^= hi_hi.x;
-    product_hi.y ^= hi_hi.y;
-    product_hi.z ^= hi_hi.z;
-    product_hi.w ^= hi_hi.w;
-
-    // Step 2: Modular reduction by x^128 + x^7 + x^2 + x + 1
-    // Verified correct in previous version
-    let high = product_hi;
-    let low = product_lo;
+    // Combine into 256-bit result: z0 + (z1 << 64) + (z2 << 128)
+    let low = vec4<u32>(z0.x, z0.y, z0.z ^ z1.x, z0.w ^ z1.y);
+    let high = vec4<u32>(z2.x ^ z1.z, z2.y ^ z1.w, z2.z, z2.w);
 
     let tmp_0 = high;
     let tmp_127 = vec4<u32>(high.w >> 31u, 0u, 0u, 0u);
