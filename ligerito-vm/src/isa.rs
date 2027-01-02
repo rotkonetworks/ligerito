@@ -84,7 +84,44 @@ pub struct DecodedFields {
     pub imm: u32,
 }
 
+/// Lookup table of deterministic weighted gas costs indexed by decoded opcode `0..NUM_OPCODES`.
+const GAS_COST_LUT: [u32; NUM_OPCODES] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0..=9:   ADD..SLTU
+    1, 1, 1, 1, 1, 1, 1, 1, 1,    // 10..=18: ADDI..SLTIU
+    1,                            // 19:      LUI
+    2, 2, 2, 2, 2, 2,             // 20..=25: BEQ..BGEU
+    2, 2,                         // 26..=27: JAL, JALR
+    3, 3,                         // 28..=29: LW, SW
+    0,                            // 30:      HALT
+    3, 3, 3, 3, 3, 3,             // 31..=36: LB, LH, LBU, LHU, SB, SH
+    3, 3, 3, 3, 3, 3, 3, 3,       // 37..=44: MUL..REMU
+];
+
+/// Lookup table indicating whether decoded opcode `0..NUM_OPCODES` writes to `rd`.
+const WRITES_RD_LUT: [bool; NUM_OPCODES] = [
+    true, true, true, true, true, true, true, true, true, true, // 0..=9:   ADD..SLTU
+    true, true, true, true, true, true, true, true, true,       // 10..=18: ADDI..SLTIU
+    true,                                                       // 19:      LUI
+    false, false, false, false, false, false,                   // 20..=25: BEQ..BGEU
+    true, true,                                                 // 26..=27: JAL, JALR
+    true, false,                                                // 28..=29: LW, SW
+    false,                                                      // 30:      HALT
+    true, true, true, true, false, false,                       // 31..=36: LB, LH, LBU, LHU, SB, SH
+    true, true, true, true, true, true, true, true,             // 37..=44: MUL..REMU
+];
+
+#[inline(always)]
+const fn gas_cost_for_op(op: usize) -> u32 {
+    GAS_COST_LUT[op]
+}
+
+#[inline(always)]
+const fn writes_rd_for_op(op: usize) -> bool {
+    WRITES_RD_LUT[op]
+}
+
 impl Instr {
+    #[inline(always)]
     pub fn decode(self) -> DecodedFields {
         let (op, rd, rs1, rs2, imm): (usize, u8, u8, u8, i32) = match self {
             Instr::Add { rd, rs1, rs2 } => (0, rd, rs1, rs2, 0),
@@ -144,6 +181,7 @@ impl Instr {
 
     /// Injectively encode an instruction's opcode tag, registers, and immediate into `u128`.
     /// Bit layout: `op[0..6) | rd[6..11) | rs1[11..16) | rs2[16..21) | imm[21..53)`.
+    #[inline(always)]
     pub fn encode_u128(self) -> u128 {
         let d = self.decode();
         (d.op as u128)
@@ -154,23 +192,13 @@ impl Instr {
     }
 
     /// True if the instruction writes its result to `rd`.
+    #[inline(always)]
     pub fn writes_rd(self) -> bool {
-        !matches!(
-            self,
-            Instr::Beq { .. }
-                | Instr::Bne { .. }
-                | Instr::Blt { .. }
-                | Instr::Bge { .. }
-                | Instr::Bltu { .. }
-                | Instr::Bgeu { .. }
-                | Instr::Sw { .. }
-                | Instr::Sb { .. }
-                | Instr::Sh { .. }
-                | Instr::Halt
-        )
+        writes_rd_for_op(self.decode().op)
     }
 
     /// True if the instruction is part of the RV32M multiply/divide extension.
+    #[inline(always)]
     pub const fn is_muldiv(self) -> bool {
         matches!(
             self,
@@ -190,6 +218,7 @@ impl Instr {
     /// - ALU / shifts / compares / `Lui`: `1`
     /// - Branches / `Jal` / `Jalr`: `2`
     /// - RAM loads & stores and RV32M mul/div/rem: `3`
+    #[inline(always)]
     pub const fn gas_cost(self) -> u32 {
         match self {
             Instr::Halt => 0,
@@ -222,6 +251,7 @@ impl Instr {
     }
 
     /// Validate register indices (< 32) and aligned offsets for jumps.
+    #[inline]
     pub fn validate(self) -> Result<(), VmError> {
         let d = self.decode();
         if d.rd >= 32 || d.rs1 >= 32 || d.rs2 >= 32 {
@@ -410,29 +440,52 @@ impl Statement {
         let in_advice = |addr: u32| {
             self.advice_words > 0 && addr >= self.advice_base_addr && addr < adv_end
         };
-        let mut seen_init = BTreeMap::new();
-        for &(addr, _) in &self.public_initial_ram {
-            if addr & 3 != 0 || in_advice(addr) || seen_init.insert(addr, ()).is_some() {
-                return Err(VmError::InvalidStatement(format!(
-                    "invalid or overlapping public_initial_ram addr {addr:#x}"
-                )));
+        // Fast path: sorted unique `public_initial_ram` matching `expected_public_final_ram`
+        // element-by-element (the standard output of `simulate`) needs zero heap allocations.
+        let fast_ok = self.public_initial_ram.len() == self.expected_public_final_ram.len() && {
+            let mut prev: Option<u32> = None;
+            let mut ok = true;
+            for (&(ia, _), &(fa, _)) in self
+                .public_initial_ram
+                .iter()
+                .zip(self.expected_public_final_ram.iter())
+            {
+                if ia != fa || (ia & 3) != 0 || in_advice(ia) || prev.is_some_and(|p| ia <= p) {
+                    ok = false;
+                    break;
+                }
+                prev = Some(ia);
             }
-        }
-        let mut seen_fin = BTreeMap::new();
-        for &(addr, _) in &self.expected_public_final_ram {
-            if addr & 3 != 0 || in_advice(addr) || seen_fin.insert(addr, ()).is_some() {
-                return Err(VmError::InvalidStatement(format!(
-                    "invalid or overlapping expected_public_final_ram addr {addr:#x}"
-                )));
+            ok
+        };
+        if !fast_ok {
+            let mut seen_init =
+                std::collections::HashSet::with_capacity(self.public_initial_ram.len());
+            for &(addr, _) in &self.public_initial_ram {
+                if addr & 3 != 0 || in_advice(addr) || !seen_init.insert(addr) {
+                    return Err(VmError::InvalidStatement(format!(
+                        "invalid or overlapping public_initial_ram addr {addr:#x}"
+                    )));
+                }
             }
-        }
-        // Every address in `expected_public_final_ram` must be initialized in `public_initial_ram`
-        // (so the RAM write-set and read-set have matching cardinalities with no free addresses).
-        if seen_init.len() != seen_fin.len() || seen_fin.keys().any(|k| !seen_init.contains_key(k)) {
-            return Err(VmError::InvalidStatement(
-                "expected_public_final_ram addresses must match public_initial_ram addresses"
-                    .into(),
-            ));
+            let mut seen_fin =
+                std::collections::HashSet::with_capacity(self.expected_public_final_ram.len());
+            for &(addr, _) in &self.expected_public_final_ram {
+                if addr & 3 != 0 || in_advice(addr) || !seen_fin.insert(addr) {
+                    return Err(VmError::InvalidStatement(format!(
+                        "invalid or overlapping expected_public_final_ram addr {addr:#x}"
+                    )));
+                }
+            }
+            // Every address in `expected_public_final_ram` must be initialized in `public_initial_ram`
+            // (so the RAM write-set and read-set have matching cardinalities with no free addresses).
+            if seen_init.len() != seen_fin.len() || seen_fin.iter().any(|k| !seen_init.contains(k))
+            {
+                return Err(VmError::InvalidStatement(
+                    "expected_public_final_ram addresses must match public_initial_ram addresses"
+                        .into(),
+                ));
+            }
         }
         if self.expected_gas_used > self.gas_limit {
             return Err(VmError::InvalidStatement(format!(
@@ -615,7 +668,7 @@ pub fn execute(
         let halted_before = halted;
         let oog_before = out_of_gas;
         let live = !halted;
-        let cost = if live { instr.gas_cost() } else { 0 };
+        let cost = if live { gas_cost_for_op(d.op) } else { 0 };
         let (tentative_gas, gas_ovf) = gas_used.overflowing_add(cost);
         let fits = !gas_ovf && tentative_gas <= stmt.gas_limit;
         let exec_ok = live && fits;
@@ -703,15 +756,16 @@ pub fn execute(
                     if addr & 3 != 0 {
                         return Err(VmError::InvalidRamAccess { cycle: t, addr });
                     }
-                    let &(v, prev) = ram
-                        .get(&addr)
+                    let entry = ram
+                        .get_mut(&addr)
                         .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                    let (v, prev) = *entry;
+                    entry.1 = (t + 1) as u32;
                     mem_active = true;
                     mem_addr = addr;
                     mem_old_val = v;
                     mem_new_val = v;
                     mem_prev_ts = prev;
-                    ram.insert(addr, (v, (t + 1) as u32));
                     rd_write_val = v;
                 }
                 Instr::Sw { .. } => {
@@ -719,23 +773,26 @@ pub fn execute(
                     if addr & 3 != 0 {
                         return Err(VmError::InvalidRamAccess { cycle: t, addr });
                     }
-                    let &(old, prev) = ram
-                        .get(&addr)
+                    let entry = ram
+                        .get_mut(&addr)
                         .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                    let (old, prev) = *entry;
+                    *entry = (rs2_val, (t + 1) as u32);
                     mem_active = true;
                     mem_addr = addr;
                     mem_old_val = old;
                     mem_new_val = rs2_val;
                     mem_prev_ts = prev;
-                    ram.insert(addr, (rs2_val, (t + 1) as u32));
                 }
                 Instr::Lb { .. } | Instr::Lbu { .. } => {
                     let addr = rs1_val.wrapping_add(imm_u);
                     let aligned = addr & !3;
                     let shift = (addr & 3) * 8;
-                    let &(old, prev) = ram
-                        .get(&aligned)
+                    let entry = ram
+                        .get_mut(&aligned)
                         .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                    let (old, prev) = *entry;
+                    entry.1 = (t + 1) as u32;
                     let byte = ((old >> shift) & 0xff) as u8;
                     rd_write_val = if matches!(instr, Instr::Lb { .. }) {
                         (byte as i8) as i32 as u32
@@ -747,7 +804,6 @@ pub fn execute(
                     mem_old_val = old;
                     mem_new_val = old;
                     mem_prev_ts = prev;
-                    ram.insert(aligned, (old, (t + 1) as u32));
                 }
                 Instr::Lh { .. } | Instr::Lhu { .. } => {
                     let addr = rs1_val.wrapping_add(imm_u);
@@ -756,9 +812,11 @@ pub fn execute(
                     }
                     let aligned = addr & !3;
                     let shift = (addr & 2) * 8;
-                    let &(old, prev) = ram
-                        .get(&aligned)
+                    let entry = ram
+                        .get_mut(&aligned)
                         .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                    let (old, prev) = *entry;
+                    entry.1 = (t + 1) as u32;
                     let half = ((old >> shift) & 0xffff) as u16;
                     rd_write_val = if matches!(instr, Instr::Lh { .. }) {
                         (half as i16) as i32 as u32
@@ -770,23 +828,23 @@ pub fn execute(
                     mem_old_val = old;
                     mem_new_val = old;
                     mem_prev_ts = prev;
-                    ram.insert(aligned, (old, (t + 1) as u32));
                 }
                 Instr::Sb { .. } => {
                     let addr = rs1_val.wrapping_add(imm_u);
                     let aligned = addr & !3;
                     let shift = (addr & 3) * 8;
-                    let &(old, prev) = ram
-                        .get(&aligned)
+                    let entry = ram
+                        .get_mut(&aligned)
                         .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                    let (old, prev) = *entry;
                     let mask = 0xffu32 << shift;
                     let new_val = (old & !mask) | ((rs2_val & 0xff) << shift);
+                    *entry = (new_val, (t + 1) as u32);
                     mem_active = true;
                     mem_addr = aligned;
                     mem_old_val = old;
                     mem_new_val = new_val;
                     mem_prev_ts = prev;
-                    ram.insert(aligned, (new_val, (t + 1) as u32));
                 }
                 Instr::Sh { .. } => {
                     let addr = rs1_val.wrapping_add(imm_u);
@@ -795,17 +853,18 @@ pub fn execute(
                     }
                     let aligned = addr & !3;
                     let shift = (addr & 2) * 8;
-                    let &(old, prev) = ram
-                        .get(&aligned)
+                    let entry = ram
+                        .get_mut(&aligned)
                         .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                    let (old, prev) = *entry;
                     let mask = 0xffffu32 << shift;
                     let new_val = (old & !mask) | ((rs2_val & 0xffff) << shift);
+                    *entry = (new_val, (t + 1) as u32);
                     mem_active = true;
                     mem_addr = aligned;
                     mem_old_val = old;
                     mem_new_val = new_val;
                     mem_prev_ts = prev;
-                    ram.insert(aligned, (new_val, (t + 1) as u32));
                 }
                 Instr::Mul { .. } => rd_write_val = rs1_val.wrapping_mul(rs2_val),
                 Instr::Mulh { .. } => {
@@ -869,7 +928,7 @@ pub fn execute(
         let rd_ts = (3 * t + 3) as u32;
         let rd_old_val = regs[rd_idx];
         let rd_prev_ts = reg_ts[rd_idx];
-        let rd_new_val = if exec_ok && instr.writes_rd() && rd_idx != 0 {
+        let rd_new_val = if exec_ok && writes_rd_for_op(d.op) && rd_idx != 0 {
             rd_write_val
         } else {
             rd_old_val
@@ -993,20 +1052,19 @@ pub fn simulate(
         }
         let instr = program.instrs[pc_idx];
         let live = !halted;
-        let cost = if live { instr.gas_cost() } else { 0 };
+        if !live {
+            continue;
+        }
+        let d = instr.decode();
+        let cost = gas_cost_for_op(d.op);
         let (tentative, ovf) = gas_used.overflowing_add(cost);
         let fits = !ovf && tentative <= gas_limit;
-        let exec_ok = live && fits;
-        let oog_now = live && !fits;
-        if !exec_ok {
-            if oog_now {
-                halted = true;
-                out_of_gas = true;
-            }
+        if !fits {
+            halted = true;
+            out_of_gas = true;
             continue;
         }
         gas_used = tentative;
-        let d = instr.decode();
         let rs1_val = regs[d.rs1 as usize];
         let rs2_val = regs[d.rs2 as usize];
         let imm_u = d.imm;
@@ -1071,10 +1129,13 @@ pub fn simulate(
             }
             Instr::Sw { .. } => {
                 let addr = rs1_val.wrapping_add(imm_u);
-                if addr & 3 != 0 || !ram.contains_key(&addr) {
+                if addr & 3 != 0 {
                     return Err(VmError::InvalidRamAccess { cycle: t, addr });
                 }
-                ram.insert(addr, rs2_val);
+                let entry = ram
+                    .get_mut(&addr)
+                    .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
+                *entry = rs2_val;
             }
             Instr::Lb { .. } | Instr::Lbu { .. } => {
                 let addr = rs1_val.wrapping_add(imm_u);
@@ -1111,11 +1172,11 @@ pub fn simulate(
                 let addr = rs1_val.wrapping_add(imm_u);
                 let aligned = addr & !3;
                 let shift = (addr & 3) * 8;
-                let old = *ram
-                    .get(&aligned)
+                let entry = ram
+                    .get_mut(&aligned)
                     .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
                 let mask = 0xffu32 << shift;
-                ram.insert(aligned, (old & !mask) | ((rs2_val & 0xff) << shift));
+                *entry = (*entry & !mask) | ((rs2_val & 0xff) << shift);
             }
             Instr::Sh { .. } => {
                 let addr = rs1_val.wrapping_add(imm_u);
@@ -1124,11 +1185,11 @@ pub fn simulate(
                 }
                 let aligned = addr & !3;
                 let shift = (addr & 2) * 8;
-                let old = *ram
-                    .get(&aligned)
+                let entry = ram
+                    .get_mut(&aligned)
                     .ok_or(VmError::InvalidRamAccess { cycle: t, addr })?;
                 let mask = 0xffffu32 << shift;
-                ram.insert(aligned, (old & !mask) | ((rs2_val & 0xffff) << shift));
+                *entry = (*entry & !mask) | ((rs2_val & 0xffff) << shift);
             }
             Instr::Mul { .. } => rd_write_val = rs1_val.wrapping_mul(rs2_val),
             Instr::Mulh { .. } => {
@@ -1184,7 +1245,7 @@ pub fn simulate(
                 next_pc = pc;
             }
         }
-        if instr.writes_rd() && d.rd != 0 {
+        if writes_rd_for_op(d.op) && d.rd != 0 {
             regs[d.rd as usize] = rd_write_val;
         }
         regs[0] = 0;

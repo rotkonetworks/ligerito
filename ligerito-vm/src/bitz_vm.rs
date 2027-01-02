@@ -3002,19 +3002,6 @@ pub(crate) fn cm2_log_for_shape(
     Phase2Layout::try_new(num_cycles, num_prog, num_pub_ram).map(|l| l.log2)
 }
 
-fn push_elem_weights(weights: &mut Vec<(usize, F)>, f_idx: usize, coeff: F, b: &[F; 4]) {
-    if coeff == F::zero() {
-        return;
-    }
-    let base = f_idx * 4;
-    for j in 0..4 {
-        let w = coeff.mul(&b[j]);
-        if w != F::zero() {
-            weights.push((base + j, w));
-        }
-    }
-}
-
 fn pack_f_vec(elems: &[F], log2: u32) -> Vec<T> {
     let mut out = vec![T::zero(); 1usize << log2];
     let used = elems.len() * 4;
@@ -3300,7 +3287,13 @@ fn build_factor_consistency_claim(
     let a3 = a2.mul(&alpha);
     let a4 = a3.mul(&alpha);
 
-    let mut elems: Vec<(usize, F)> = Vec::new();
+    let est_elems = 66
+        + 10 * l2
+        + 2 * program.instrs.len()
+        + 2 * stmt.public_initial_ram.len()
+        + 2 * m.saturating_sub(lay.ram_cyc_off + l2)
+        + NUM_IF * l2;
+    let mut elems: Vec<(usize, F)> = Vec::with_capacity(est_elems);
     let mut const_rhs = F::zero();
     let mut if_w = vec![F::zero(); NUM_IF * l2];
 
@@ -3421,17 +3414,18 @@ fn build_factor_consistency_claim(
         );
     }
     let sh32 = fe(1u128 << 32);
+    let alpha_sh32 = alpha.mul(&sh32);
     for t in 0..l2 {
         add_eq(
             lay.rs_f_off + lay.rom_cyc_off + t,
             gamma,
-            &[(0, F::one()), (2, alpha), (3, alpha.mul(&sh32)), (4, beta_c)],
+            &[(0, F::one()), (2, alpha), (3, alpha_sh32), (4, beta_c)],
             t,
         );
         add_eq(
             lay.ws_f_off + lay.rom_cyc_off + t,
             fe((t + 1) as u128).mul(&beta_c).add(&gamma),
-            &[(0, F::one()), (2, alpha), (3, alpha.mul(&sh32))],
+            &[(0, F::one()), (2, alpha), (3, alpha_sh32)],
             t,
         );
     }
@@ -3471,6 +3465,7 @@ fn build_factor_consistency_claim(
     // Check `ma == 1 => addr + alpha*old + beta*prev_ts + gamma`!!
     // Same for writes: `addr + alpha*new + ma*(beta*(t+1) + gamma) + (1 - ma)`!!
     // ZERO extra quadratic zerocheck needed!!
+    let gamma_p1 = gamma.add(&F::one());
     for t in 0..l2 {
         add_eq(
             lay.rs_f_off + lay.ram_cyc_off + t,
@@ -3479,7 +3474,7 @@ fn build_factor_consistency_claim(
                 (22, F::one()),
                 (23, alpha),
                 (25, beta_c),
-                (21, gamma.add(&F::one())),
+                (21, gamma_p1),
             ],
             t,
         );
@@ -3489,7 +3484,7 @@ fn build_factor_consistency_claim(
             &[
                 (22, F::one()),
                 (24, alpha),
-                (21, fe((t + 1) as u128).mul(&beta_c).add(&gamma).add(&F::one())),
+                (21, fe((t + 1) as u128).mul(&beta_c).add(&gamma_p1)),
             ],
             t,
         );
@@ -5094,6 +5089,8 @@ fn verify_vm_bitz_with_shape(
             fs2.absorb_bytes(b"bitz-vm-cm2-domain", &ctx);
             let mut captured_batch_if = F::zero();
             let mut captured_root2 = [0u8; 32];
+            let if_col_claims: Vec<F> =
+                proof.if_col_claims.iter().map(|&x| fe(x)).collect();
             let cm2_ok = verify_grinded_with_post_commit_linear_claims(
                 &shape.vcfg2,
                 &proof.cm2_proof,
@@ -5134,8 +5131,6 @@ fn verify_vm_bitz_with_shape(
                     for i in 1..NUM_IF {
                         b_pows[i] = b_pows[i - 1].mul(&batch_if);
                     }
-                    let if_col_claims: Vec<F> =
-                        proof.if_col_claims.iter().map(|&x| fe(x)).collect();
                     absorb_f(fs2, b"bitz-vm-if-cc", &if_col_claims);
                     let r_if_lane: Vec<F> = (0..shape.r2).map(|_| chal(fs2)).collect();
                     let eq_if = eq_table(&r_if_lane);
@@ -5155,7 +5150,6 @@ fn verify_vm_bitz_with_shape(
                 return None;
             }
 
-            let if_col_claims: Vec<F> = proof.if_col_claims.iter().map(|&x| fe(x)).collect();
             lig_fs.absorb_bytes(b"bitz-vm-cm2-root-bind", &captured_root2);
             absorb_f(lig_fs, b"bitz-vm-if-cc-bind", &if_col_claims);
             let if_rs_alpha = chal(lig_fs);

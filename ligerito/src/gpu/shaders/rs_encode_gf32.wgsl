@@ -76,8 +76,15 @@ fn clmul32_by_irr(x: u32) -> vec2<u32> {
 fn gf32_mul(a: u32, b: u32) -> u32 {
     let prod = clmul32(a, b);
     let r1 = clmul32_by_irr(prod.y);
-    let r2 = clmul32_by_irr(r1.y);
-    return prod.x ^ r1.x ^ r2.x;
+    let r1_hi = r1.y;
+    // deg(r1_hi) <= 13, so all high-word terms (>> 17..29) are identically 0.
+    let r2_lo = r1_hi
+        ^ (r1_hi << 3u)
+        ^ (r1_hi << 4u)
+        ^ (r1_hi << 7u)
+        ^ (r1_hi << 9u)
+        ^ (r1_hi << 15u);
+    return prod.x ^ r1.x ^ r2_lo;
 }
 
 @compute @workgroup_size(256)
@@ -101,7 +108,16 @@ fn pi_scale_gf32(
         row = tid / cols;
     }
 
-    matrix[tid] = gf32_mul(matrix[tid], aux[row]);
+    let pi = aux[row];
+    if (pi == 0u) {
+        matrix[tid] = 0u;
+        return;
+    }
+    if (pi == 1u) {
+        return;
+    }
+
+    matrix[tid] = gf32_mul(matrix[tid], pi);
 }
 
 @compute @workgroup_size(256)
@@ -135,32 +151,25 @@ fn fft_pass_gf32(
     }
 
     var block: u32;
-    var offset: u32;
     var r0: u32;
     if ((stride & (stride - 1u)) == 0u) {
-        let stride_shift = countTrailingZeros(stride);
-        block = b_flat >> stride_shift;
-        offset = b_flat & (stride - 1u);
-        if (stride_shift < 31u) {
-            r0 = (block << (stride_shift + 1u)) + offset;
-        } else {
-            r0 = block * (stride << 1u) + offset;
-        }
+        let stride_mask = stride - 1u;
+        block = b_flat >> countTrailingZeros(stride);
+        r0 = ((b_flat & ~stride_mask) << 1u) | (b_flat & stride_mask);
     } else {
         block = b_flat / stride;
-        offset = b_flat % stride;
-        r0 = block * (stride << 1u) + offset;
+        let offset = b_flat - block * stride;
+        r0 = (block << 1u) * stride + offset;
     }
 
-    let r1 = r0 + stride;
     var idx0: u32;
     var idx1: u32;
     if (cols_is_pow2) {
-        idx0 = (r0 << cols_shift) + col;
-        idx1 = (r1 << cols_shift) + col;
+        idx0 = (r0 << cols_shift) | col;
+        idx1 = idx0 + (stride << cols_shift);
     } else {
         idx0 = r0 * cols + col;
-        idx1 = r1 * cols + col;
+        idx1 = idx0 + stride * cols;
     }
 
     let lambda = aux[params.twiddle_base + block];
@@ -169,6 +178,11 @@ fn fft_pass_gf32(
 
     if (lambda == 0u) {
         matrix[idx1] = w ^ u;
+        return;
+    }
+    if (lambda == 1u) {
+        matrix[idx0] = u ^ w;
+        matrix[idx1] = u;
         return;
     }
 

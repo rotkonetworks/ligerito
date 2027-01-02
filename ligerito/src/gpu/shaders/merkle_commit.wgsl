@@ -62,10 +62,10 @@ fn rotr32(x: u32, n: u32) -> u32 {
 }
 
 fn bswap32(x: u32) -> u32 {
-    return ((x & 0x000000ffu) << 24u)
+    return (x << 24u)
         | ((x & 0x0000ff00u) << 8u)
         | ((x & 0x00ff0000u) >> 8u)
-        | ((x & 0xff000000u) >> 24u);
+        | (x >> 24u);
 }
 
 fn sha256_schedule_word(w16: u32, w15: u32, w7: u32, w2: u32) -> u32 {
@@ -76,13 +76,15 @@ fn sha256_schedule_word(w16: u32, w15: u32, w7: u32, w2: u32) -> u32 {
 
 fn sha256_t1(e: u32, f: u32, g: u32, h: u32, k: u32, w: u32) -> u32 {
     let s1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
-    let ch = (e & f) ^ ((~e) & g);
+    // ch = (e & f) ^ ((~e) & g) == g ^ (e & (f ^ g)) (3 ops vs 4, drops ~e temp)
+    let ch = g ^ (e & (f ^ g));
     return h + s1 + ch + k + w;
 }
 
 fn sha256_t2(a: u32, b: u32, c: u32) -> u32 {
     let s0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
-    let maj = (a & b) ^ (a & c) ^ (b & c);
+    // maj = (a & b) ^ (a & c) ^ (b & c) == (a & b) ^ (c & (a ^ b)) (4 ops vs 5)
+    let maj = (a & b) ^ (c & (a ^ b));
     return s0 + maj;
 }
 
@@ -251,6 +253,42 @@ fn blake3_g(a_in: u32, b_in: u32, c_in: u32, d_in: u32, mx: u32, my: u32) -> vec
     return vec4<u32>(a, b, c, d);
 }
 
+fn blake3_g_m0(a_in: u32, b_in: u32, c_in: u32, d_in: u32, mx: u32) -> vec4<u32> {
+    var a = a_in + b_in + mx;
+    var d = rotr32(d_in ^ a, 16u);
+    var c = c_in + d;
+    var b = rotr32(b_in ^ c, 12u);
+    a = a + b;
+    d = rotr32(d ^ a, 8u);
+    c = c + d;
+    b = rotr32(b ^ c, 7u);
+    return vec4<u32>(a, b, c, d);
+}
+
+fn blake3_g_0m(a_in: u32, b_in: u32, c_in: u32, d_in: u32, my: u32) -> vec4<u32> {
+    var a = a_in + b_in;
+    var d = rotr32(d_in ^ a, 16u);
+    var c = c_in + d;
+    var b = rotr32(b_in ^ c, 12u);
+    a = a + b + my;
+    d = rotr32(d ^ a, 8u);
+    c = c + d;
+    b = rotr32(b ^ c, 7u);
+    return vec4<u32>(a, b, c, d);
+}
+
+fn blake3_g_00(a_in: u32, b_in: u32, c_in: u32, d_in: u32) -> vec4<u32> {
+    var a = a_in + b_in;
+    var d = rotr32(d_in ^ a, 16u);
+    var c = c_in + d;
+    var b = rotr32(b_in ^ c, 12u);
+    a = a + b;
+    d = rotr32(d ^ a, 8u);
+    c = c + d;
+    b = rotr32(b ^ c, 7u);
+    return vec4<u32>(a, b, c, d);
+}
+
 fn blake3_compress_single_root(msg: array<u32, 16>, block_len: u32) -> array<u32, 8> {
     var v0 = BLAKE3_IV[0];
     var v1 = BLAKE3_IV[1];
@@ -334,6 +372,105 @@ fn blake3_compress_single_root(msg: array<u32, 16>, block_len: u32) -> array<u32
     t = blake3_g(v1, v6, v11, v12, msg[2], msg[12]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
     t = blake3_g(v2, v7, v8, v13, msg[3], msg[4]); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
     t = blake3_g(v3, v4, v9, v14, msg[7], msg[13]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+
+    return array<u32, 8>(
+        v0 ^ v8,
+        v1 ^ v9,
+        v2 ^ v10,
+        v3 ^ v11,
+        v4 ^ v12,
+        v5 ^ v13,
+        v6 ^ v14,
+        v7 ^ v15,
+    );
+}
+
+// Specialized single-block BLAKE3 root compression for 32-byte leaves where
+// msg[8..15] are statically zero. Halves live message registers (8 vs 16)
+// and eliminates 56 redundant +0u additions across the 7 rounds.
+fn blake3_compress_leaf(msg: array<u32, 8>) -> array<u32, 8> {
+    var v0 = BLAKE3_IV[0];
+    var v1 = BLAKE3_IV[1];
+    var v2 = BLAKE3_IV[2];
+    var v3 = BLAKE3_IV[3];
+    var v4 = BLAKE3_IV[4];
+    var v5 = BLAKE3_IV[5];
+    var v6 = BLAKE3_IV[6];
+    var v7 = BLAKE3_IV[7];
+    var v8 = BLAKE3_IV[0];
+    var v9 = BLAKE3_IV[1];
+    var v10 = BLAKE3_IV[2];
+    var v11 = BLAKE3_IV[3];
+    var v12 = 0u;
+    var v13 = 0u;
+    var v14 = 32u;
+    var v15 = BLAKE3_FLAGS_SINGLE_ROOT;
+
+    var t: vec4<u32>;
+
+    // Round 0
+    t = blake3_g(v0, v4, v8, v12, msg[0], msg[1]); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g(v1, v5, v9, v13, msg[2], msg[3]); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g(v2, v6, v10, v14, msg[4], msg[5]); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g(v3, v7, v11, v15, msg[6], msg[7]); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g_00(v0, v5, v10, v15); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g_00(v1, v6, v11, v12); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g_00(v2, v7, v8, v13); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g_00(v3, v4, v9, v14); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+    // Round 1
+    t = blake3_g(v0, v4, v8, v12, msg[2], msg[6]); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g_m0(v1, v5, v9, v13, msg[3]); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g(v2, v6, v10, v14, msg[7], msg[0]); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g_m0(v3, v7, v11, v15, msg[4]); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g_m0(v0, v5, v10, v15, msg[1]); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g_0m(v1, v6, v11, v12, msg[5]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g_00(v2, v7, v8, v13); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g_00(v3, v4, v9, v14); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+    // Round 2
+    t = blake3_g(v0, v4, v8, v12, msg[3], msg[4]); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g_00(v1, v5, v9, v13); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g_0m(v2, v6, v10, v14, msg[2]); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g_m0(v3, v7, v11, v15, msg[7]); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g(v0, v5, v10, v15, msg[6], msg[5]); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g_0m(v1, v6, v11, v12, msg[0]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g_00(v2, v7, v8, v13); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g_0m(v3, v4, v9, v14, msg[1]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+    // Round 3
+    t = blake3_g_0m(v0, v4, v8, v12, msg[7]); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g_00(v1, v5, v9, v13); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g_0m(v2, v6, v10, v14, msg[3]); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g_00(v3, v7, v11, v15); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g(v0, v5, v10, v15, msg[4], msg[0]); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g_0m(v1, v6, v11, v12, msg[2]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g_m0(v2, v7, v8, v13, msg[5]); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g(v3, v4, v9, v14, msg[1], msg[6]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+    // Round 4
+    t = blake3_g_00(v0, v4, v8, v12); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g_00(v1, v5, v9, v13); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g_00(v2, v6, v10, v14); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g_00(v3, v7, v11, v15); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g(v0, v5, v10, v15, msg[7], msg[2]); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g(v1, v6, v11, v12, msg[5], msg[3]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g(v2, v7, v8, v13, msg[0], msg[1]); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g(v3, v4, v9, v14, msg[6], msg[4]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+    // Round 5
+    t = blake3_g_00(v0, v4, v8, v12); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g_0m(v1, v5, v9, v13, msg[5]); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g_00(v2, v6, v10, v14); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g_0m(v3, v7, v11, v15, msg[1]); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g_0m(v0, v5, v10, v15, msg[3]); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g_m0(v1, v6, v11, v12, msg[0]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g(v2, v7, v8, v13, msg[2], msg[6]); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g(v3, v4, v9, v14, msg[4], msg[7]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
+    // Round 6
+    t = blake3_g_00(v0, v4, v8, v12); v0 = t.x; v4 = t.y; v8 = t.z; v12 = t.w;
+    t = blake3_g(v1, v5, v9, v13, msg[5], msg[0]); v1 = t.x; v5 = t.y; v9 = t.z; v13 = t.w;
+    t = blake3_g_m0(v2, v6, v10, v14, msg[1]); v2 = t.x; v6 = t.y; v10 = t.z; v14 = t.w;
+    t = blake3_g_0m(v3, v7, v11, v15, msg[6]); v3 = t.x; v7 = t.y; v11 = t.z; v15 = t.w;
+    t = blake3_g_00(v0, v5, v10, v15); v0 = t.x; v5 = t.y; v10 = t.z; v15 = t.w;
+    t = blake3_g_m0(v1, v6, v11, v12, msg[2]); v1 = t.x; v6 = t.y; v11 = t.z; v12 = t.w;
+    t = blake3_g(v2, v7, v8, v13, msg[3], msg[4]); v2 = t.x; v7 = t.y; v8 = t.z; v13 = t.w;
+    t = blake3_g_m0(v3, v4, v9, v14, msg[7]); v3 = t.x; v4 = t.y; v9 = t.z; v14 = t.w;
 
     return array<u32, 8>(
         v0 ^ v8,
@@ -454,7 +591,7 @@ fn hash_rows_to_leaves(
 
     // Convert SHA-256 big-endian words to raw digest byte order (little-endian u32 words)
     // and immediately apply BLAKE3 leaf hash (32-byte input).
-    let leaf_msg = array<u32, 16>(
+    let leaf_msg = array<u32, 8>(
         bswap32(state[0]),
         bswap32(state[1]),
         bswap32(state[2]),
@@ -463,10 +600,9 @@ fn hash_rows_to_leaves(
         bswap32(state[5]),
         bswap32(state[6]),
         bswap32(state[7]),
-        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
     );
 
-    let leaf = blake3_compress_single_root(leaf_msg, 32u);
+    let leaf = blake3_compress_leaf(leaf_msg);
     let dst_base = row * 8u;
     merkle_nodes[dst_base] = leaf[0];
     merkle_nodes[dst_base + 1u] = leaf[1];

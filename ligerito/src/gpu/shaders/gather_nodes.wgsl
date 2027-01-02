@@ -8,9 +8,9 @@ struct GatherParams {
     _pad2: u32,
 }
 
-@group(0) @binding(0) var<storage, read> merkle_nodes: array<u32>;
+@group(0) @binding(0) var<storage, read> merkle_nodes: array<vec4<u32>>;
 @group(0) @binding(1) var<storage, read> node_indices: array<u32>;
-@group(0) @binding(2) var<storage, read_write> out_nodes: array<u32>;
+@group(0) @binding(2) var<storage, read_write> out_nodes: array<vec4<u32>>;
 @group(0) @binding(3) var<uniform> params: GatherParams;
 
 @compute @workgroup_size(256)
@@ -25,14 +25,9 @@ fn gather_merkle_nodes(
         return;
     }
 
-    let src_base = node_indices[i] * 8u;
-    let dst_base = i * 8u;
-    out_nodes[dst_base + 0u] = merkle_nodes[src_base + 0u];
+    // Each 32-byte Merkle node is 2 x vec4<u32> (16-byte aligned).
+    let src_base = node_indices[i] << 1u;
+    let dst_base = i << 1u;
+    out_nodes[dst_base] = merkle_nodes[src_base];
     out_nodes[dst_base + 1u] = merkle_nodes[src_base + 1u];
-    out_nodes[dst_base + 2u] = merkle_nodes[src_base + 2u];
-    out_nodes[dst_base + 3u] = merkle_nodes[src_base + 3u];
-    out_nodes[dst_base + 4u] = merkle_nodes[src_base + 4u];
-    out_nodes[dst_base + 5u] = merkle_nodes[src_base + 5u];
-    out_nodes[dst_base + 6u] = merkle_nodes[src_base + 6u];
-    out_nodes[dst_base + 7u] = merkle_nodes[src_base + 7u];
 }

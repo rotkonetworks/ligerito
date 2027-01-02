@@ -161,27 +161,76 @@ fn sumcheck_round_reduce_gf128(
         acc2_hi ^= p2.hi;
     }
 
-    sh_s0[lid] = gf128_reduce_256(U256(acc0_lo, acc0_hi));
-    sh_s1[lid] = gf128_reduce_256(U256(acc1_lo, acc1_hi));
-    sh_s2[lid] = gf128_reduce_256(U256(acc2_lo, acc2_hi));
+    var s0 = gf128_reduce_256(U256(acc0_lo, acc0_hi));
+    var s1 = gf128_reduce_256(U256(acc1_lo, acc1_hi));
+    var s2 = gf128_reduce_256(U256(acc2_lo, acc2_hi));
+    sh_s0[lid] = s0;
+    sh_s1[lid] = s1;
+    sh_s2[lid] = s2;
     workgroupBarrier();
 
-    var stride: u32 = 64u;
-    while (stride > 0u) {
-        if (lid < stride) {
-            sh_s0[lid] ^= sh_s0[lid + stride];
-            sh_s1[lid] ^= sh_s1[lid + stride];
-            sh_s2[lid] ^= sh_s2[lid + stride];
-        }
-        workgroupBarrier();
-        stride = stride >> 1u;
+    // Unrolled register-cached tree reduction: halves shared-memory reads and
+    // drops the redundant final barrier after stride == 1u.
+    if (lid < 64u) {
+        s0 ^= sh_s0[lid + 64u];
+        s1 ^= sh_s1[lid + 64u];
+        s2 ^= sh_s2[lid + 64u];
+        sh_s0[lid] = s0;
+        sh_s1[lid] = s1;
+        sh_s2[lid] = s2;
     }
+    workgroupBarrier();
+    if (lid < 32u) {
+        s0 ^= sh_s0[lid + 32u];
+        s1 ^= sh_s1[lid + 32u];
+        s2 ^= sh_s2[lid + 32u];
+        sh_s0[lid] = s0;
+        sh_s1[lid] = s1;
+        sh_s2[lid] = s2;
+    }
+    workgroupBarrier();
+    if (lid < 16u) {
+        s0 ^= sh_s0[lid + 16u];
+        s1 ^= sh_s1[lid + 16u];
+        s2 ^= sh_s2[lid + 16u];
+        sh_s0[lid] = s0;
+        sh_s1[lid] = s1;
+        sh_s2[lid] = s2;
+    }
+    workgroupBarrier();
+    if (lid < 8u) {
+        s0 ^= sh_s0[lid + 8u];
+        s1 ^= sh_s1[lid + 8u];
+        s2 ^= sh_s2[lid + 8u];
+        sh_s0[lid] = s0;
+        sh_s1[lid] = s1;
+        sh_s2[lid] = s2;
+    }
+    workgroupBarrier();
+    if (lid < 4u) {
+        s0 ^= sh_s0[lid + 4u];
+        s1 ^= sh_s1[lid + 4u];
+        s2 ^= sh_s2[lid + 4u];
+        sh_s0[lid] = s0;
+        sh_s1[lid] = s1;
+        sh_s2[lid] = s2;
+    }
+    workgroupBarrier();
+    if (lid < 2u) {
+        s0 ^= sh_s0[lid + 2u];
+        s1 ^= sh_s1[lid + 2u];
+        s2 ^= sh_s2[lid + 2u];
+        sh_s0[lid] = s0;
+        sh_s1[lid] = s1;
+        sh_s2[lid] = s2;
+    }
+    workgroupBarrier();
 
     if (lid == 0u) {
         let out_base = linear_wg * 3u;
-        v_dst[out_base] = sh_s0[0];
-        v_dst[out_base + 1u] = sh_s1[0];
-        v_dst[out_base + 2u] = sh_s2[0];
+        v_dst[out_base] = s0 ^ sh_s0[1u];
+        v_dst[out_base + 1u] = s1 ^ sh_s1[1u];
+        v_dst[out_base + 2u] = s2 ^ sh_s2[1u];
     }
 }
 
@@ -273,26 +322,75 @@ fn fold_and_sumcheck_round_reduce_gf128(
         acc2_hi ^= p2.hi;
     }
 
-    sh_s0[lid] = gf128_reduce_256(U256(acc0_lo, acc0_hi));
-    sh_s1[lid] = gf128_reduce_256(U256(acc1_lo, acc1_hi));
-    sh_s2[lid] = gf128_reduce_256(U256(acc2_lo, acc2_hi));
+    var s0 = gf128_reduce_256(U256(acc0_lo, acc0_hi));
+    var s1 = gf128_reduce_256(U256(acc1_lo, acc1_hi));
+    var s2 = gf128_reduce_256(U256(acc2_lo, acc2_hi));
+    sh_s0[lid] = s0;
+    sh_s1[lid] = s1;
+    sh_s2[lid] = s2;
     workgroupBarrier();
 
-    var stride: u32 = 64u;
-    while (stride > 0u) {
-        if (lid < stride) {
-            sh_s0[lid] ^= sh_s0[lid + stride];
-            sh_s1[lid] ^= sh_s1[lid + stride];
-            sh_s2[lid] ^= sh_s2[lid + stride];
-        }
-        workgroupBarrier();
-        stride = stride >> 1u;
+    // Unrolled register-cached tree reduction: halves shared-memory reads and
+    // drops the redundant final barrier after stride == 1u.
+    if (lid < 64u) {
+        s0 ^= sh_s0[lid + 64u];
+        s1 ^= sh_s1[lid + 64u];
+        s2 ^= sh_s2[lid + 64u];
+        sh_s0[lid] = s0;
+        sh_s1[lid] = s1;
+        sh_s2[lid] = s2;
     }
+    workgroupBarrier();
+    if (lid < 32u) {
+        s0 ^= sh_s0[lid + 32u];
+        s1 ^= sh_s1[lid + 32u];
+        s2 ^= sh_s2[lid + 32u];
+        sh_s0[lid] = s0;
+        sh_s1[lid] = s1;
+        sh_s2[lid] = s2;
+    }
+    workgroupBarrier();
+    if (lid < 16u) {
+        s0 ^= sh_s0[lid + 16u];
+        s1 ^= sh_s1[lid + 16u];
+        s2 ^= sh_s2[lid + 16u];
+        sh_s0[lid] = s0;
+        sh_s1[lid] = s1;
+        sh_s2[lid] = s2;
+    }
+    workgroupBarrier();
+    if (lid < 8u) {
+        s0 ^= sh_s0[lid + 8u];
+        s1 ^= sh_s1[lid + 8u];
+        s2 ^= sh_s2[lid + 8u];
+        sh_s0[lid] = s0;
+        sh_s1[lid] = s1;
+        sh_s2[lid] = s2;
+    }
+    workgroupBarrier();
+    if (lid < 4u) {
+        s0 ^= sh_s0[lid + 4u];
+        s1 ^= sh_s1[lid + 4u];
+        s2 ^= sh_s2[lid + 4u];
+        sh_s0[lid] = s0;
+        sh_s1[lid] = s1;
+        sh_s2[lid] = s2;
+    }
+    workgroupBarrier();
+    if (lid < 2u) {
+        s0 ^= sh_s0[lid + 2u];
+        s1 ^= sh_s1[lid + 2u];
+        s2 ^= sh_s2[lid + 2u];
+        sh_s0[lid] = s0;
+        sh_s1[lid] = s1;
+        sh_s2[lid] = s2;
+    }
+    workgroupBarrier();
 
     if (lid == 0u) {
         let out_base = linear_wg * 3u;
-        partials_out[out_base] = sh_s0[0];
-        partials_out[out_base + 1u] = sh_s1[0];
-        partials_out[out_base + 2u] = sh_s2[0];
+        partials_out[out_base] = s0 ^ sh_s0[1u];
+        partials_out[out_base + 1u] = s1 ^ sh_s1[1u];
+        partials_out[out_base + 2u] = s2 ^ sh_s2[1u];
     }
 }

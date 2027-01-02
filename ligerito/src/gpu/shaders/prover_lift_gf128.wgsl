@@ -23,30 +23,47 @@ fn partial_eval_lift_gf128_to_gf128(
     @builtin(num_workgroups) num_wg: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
+    let lid = local_id.x;
     let linear_wg = wg_id.y * num_wg.x + wg_id.x;
-    let row = linear_wg * 256u + local_id.x;
+    let row = linear_wg * 256u + lid;
+    let num_cols = params.num_cols;
     let is_active = row < params.num_rows;
-    let base = row * params.num_cols;
+    let base = row * num_cols;
 
-    var acc_lo = vec4<u32>(0u);
-    var acc_hi = vec4<u32>(0u);
+    var acc_lo = ZERO;
+    var acc_hi = ZERO;
 
-    for (var tile_start: u32 = 0u; tile_start < params.num_cols; tile_start = tile_start + 256u) {
-        let tile_len = min(256u, params.num_cols - tile_start);
-        if (local_id.x < tile_len) {
-            sh_eq[local_id.x] = eq_table[tile_start + local_id.x];
+    for (var tile_start: u32 = 0u; tile_start < num_cols; tile_start = tile_start + 256u) {
+        let tile_len = min(256u, num_cols - tile_start);
+        if (lid < tile_len) {
+            sh_eq[lid] = eq_table[tile_start + lid];
         }
         workgroupBarrier();
 
         if (is_active) {
             let tile_base = base + tile_start;
-            for (var t: u32 = 0u; t < tile_len; t = t + 1u) {
+            var t: u32 = 0u;
+            let tile_len4 = tile_len & ~3u;
+            while (t < tile_len4) {
+                let idx = tile_base + t;
+                let p0 = gf128_mul_raw(raw_poly[idx], sh_eq[t]);
+                let p1 = gf128_mul_raw(raw_poly[idx + 1u], sh_eq[t + 1u]);
+                let p2 = gf128_mul_raw(raw_poly[idx + 2u], sh_eq[t + 2u]);
+                let p3 = gf128_mul_raw(raw_poly[idx + 3u], sh_eq[t + 3u]);
+                acc_lo ^= p0.lo ^ p1.lo ^ p2.lo ^ p3.lo;
+                acc_hi ^= p0.hi ^ p1.hi ^ p2.hi ^ p3.hi;
+                t = t + 4u;
+            }
+            while (t < tile_len) {
                 let p = gf128_mul_raw(raw_poly[tile_base + t], sh_eq[t]);
                 acc_lo ^= p.lo;
                 acc_hi ^= p.hi;
+                t = t + 1u;
             }
         }
-        workgroupBarrier();
+        if (tile_start + 256u < num_cols) {
+            workgroupBarrier();
+        }
     }
 
     if (is_active) {

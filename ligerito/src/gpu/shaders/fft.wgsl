@@ -23,32 +23,38 @@ struct FFTParams {
 // No twiddle factors needed! This is the power of additive FFT.
 //
 
-@compute @workgroup_size(256)
-fn fft_butterfly(@builtin(global_invocation_id) id: vec3<u32>) {
-    let idx = id.x;
-    let half_size = params.size / 2u;
+fn additive_butterfly(idx: u32) {
+    let half_size = params.size >> 1u;
 
     // Early exit for out-of-bounds threads
     if (idx >= half_size) {
         return;
     }
 
-    // Calculate butterfly indices
-    // Each thread handles one butterfly operation
-    let block_size = params.stride * 2u;
-    let block = idx / params.stride;
-    let offset = idx % params.stride;
+    // Calculate butterfly indices without integer div/mod on power-of-two strides
+    let stride = params.stride;
+    var i: u32;
+    if ((stride & (stride - 1u)) == 0u) {
+        let mask = stride - 1u;
+        i = ((idx & ~mask) << 1u) | (idx & mask);
+    } else {
+        let block = idx / stride;
+        let offset = idx - block * stride;
+        i = (block << 1u) * stride + offset;
+    }
+    let j = i + stride;
 
-    let i = block * block_size + offset;
-    let j = i + params.stride;
-
-    // Load values
+    // Vectorized 128-bit (vec4<u32>) load, XOR butterfly, and store
     let lo = data[i];
     let hi = data[j];
 
-    // Butterfly operation (just XOR!)
     data[i] = lo ^ hi;  // Addition in GF(2^n)
     data[j] = lo;       // Keep original
+}
+
+@compute @workgroup_size(256)
+fn fft_butterfly(@builtin(global_invocation_id) id: vec3<u32>) {
+    additive_butterfly(id.x);
 }
 
 //
@@ -56,11 +62,10 @@ fn fft_butterfly(@builtin(global_invocation_id) id: vec3<u32>) {
 //
 
 fn bit_reverse(x: u32, bits: u32) -> u32 {
-    var result: u32 = 0u;
-    for (var i = 0u; i < bits; i++) {
-        result = (result << 1u) | ((x >> i) & 1u);
+    if (bits == 0u) {
+        return 0u;
     }
-    return result;
+    return reverseBits(x) >> (32u - bits);
 }
 
 @compute @workgroup_size(256)
@@ -89,24 +94,5 @@ fn bit_reversal_permutation(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn ifft_butterfly(@builtin(global_invocation_id) id: vec3<u32>) {
-    // Same as fft_butterfly!
-    let idx = id.x;
-    let half_size = params.size / 2u;
-
-    if (idx >= half_size) {
-        return;
-    }
-
-    let block_size = params.stride * 2u;
-    let block = idx / params.stride;
-    let offset = idx % params.stride;
-
-    let i = block * block_size + offset;
-    let j = i + params.stride;
-
-    let lo = data[i];
-    let hi = data[j];
-
-    data[i] = lo ^ hi;
-    data[j] = lo;
+    additive_butterfly(id.x);
 }

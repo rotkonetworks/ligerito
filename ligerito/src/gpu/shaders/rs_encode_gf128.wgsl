@@ -36,7 +36,16 @@ fn pi_scale_gf128(
         row = tid / cols;
     }
 
-    matrix[tid] = gf128_mul(matrix[tid], aux[row]);
+    let pi = aux[row];
+    if (gf128_is_zero(pi)) {
+        matrix[tid] = vec4<u32>(0u);
+        return;
+    }
+    if (pi.x == 1u && (pi.y | pi.z | pi.w) == 0u) {
+        return;
+    }
+
+    matrix[tid] = gf128_mul(matrix[tid], pi);
 }
 
 @compute @workgroup_size(256)
@@ -70,32 +79,25 @@ fn fft_pass_gf128(
     }
 
     var block: u32;
-    var offset: u32;
     var r0: u32;
     if ((stride & (stride - 1u)) == 0u) {
-        let stride_shift = countTrailingZeros(stride);
-        block = b_flat >> stride_shift;
-        offset = b_flat & (stride - 1u);
-        if (stride_shift < 31u) {
-            r0 = (block << (stride_shift + 1u)) + offset;
-        } else {
-            r0 = block * (stride << 1u) + offset;
-        }
+        let stride_mask = stride - 1u;
+        block = b_flat >> countTrailingZeros(stride);
+        r0 = ((b_flat & ~stride_mask) << 1u) | (b_flat & stride_mask);
     } else {
         block = b_flat / stride;
-        offset = b_flat % stride;
-        r0 = block * (stride << 1u) + offset;
+        let offset = b_flat - block * stride;
+        r0 = (block << 1u) * stride + offset;
     }
 
-    let r1 = r0 + stride;
     var idx0: u32;
     var idx1: u32;
     if (cols_is_pow2) {
-        idx0 = (r0 << cols_shift) + col;
-        idx1 = (r1 << cols_shift) + col;
+        idx0 = (r0 << cols_shift) | col;
+        idx1 = idx0 + (stride << cols_shift);
     } else {
         idx0 = r0 * cols + col;
-        idx1 = r1 * cols + col;
+        idx1 = idx0 + stride * cols;
     }
 
     let lambda = aux[params.twiddle_base + block];
@@ -104,6 +106,11 @@ fn fft_pass_gf128(
 
     if (gf128_is_zero(lambda)) {
         matrix[idx1] = w ^ u;
+        return;
+    }
+    if (lambda.x == 1u && (lambda.y | lambda.z | lambda.w) == 0u) {
+        matrix[idx0] = u ^ w;
+        matrix[idx1] = u;
         return;
     }
 
