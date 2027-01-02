@@ -11,6 +11,7 @@
 //! - Produces bit-for-bit identical [`GkrGrandProductProof`] and [`GkrReduction`]
 //!   outputs to CPU [`crate::gkr::prove_batched_grand_product`].
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -199,6 +200,7 @@ pub struct WebGpuGkrProver {
     pair_staging: wgpu::Buffer,
     gpu_cutoff: usize,
     b_round_gpu_cutoff: usize,
+    fast_gpu_gkr: AtomicBool,
 }
 
 impl WebGpuGkrProver {
@@ -248,6 +250,7 @@ impl WebGpuGkrProver {
             pair_staging,
             gpu_cutoff: DEFAULT_GKR_GPU_CUTOFF,
             b_round_gpu_cutoff: DEFAULT_GKR_B_ROUND_GPU_CUTOFF,
+            fast_gpu_gkr: AtomicBool::new(true),
         }
     }
 
@@ -293,6 +296,7 @@ impl WebGpuGkrProver {
             pair_staging,
             gpu_cutoff: DEFAULT_GKR_GPU_CUTOFF,
             b_round_gpu_cutoff: DEFAULT_GKR_B_ROUND_GPU_CUTOFF,
+            fast_gpu_gkr: AtomicBool::new(true),
         }
     }
 
@@ -318,6 +322,17 @@ impl WebGpuGkrProver {
     /// Current GPU dispatch threshold (`l1 * l2`) for bucketed GKR layers.
     pub fn gpu_cutoff(&self) -> usize {
         self.gpu_cutoff
+    }
+
+    /// Toggle GPU-accelerated bucketed GKR execution live (without restarting WebGPU).
+    /// When `false`, falls back cleanly to CPU bucketed GKR for A/B comparison.
+    pub fn set_fast_gpu_gkr(&self, enabled: bool) {
+        self.fast_gpu_gkr.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether GPU-accelerated bucketed GKR execution is currently enabled.
+    pub fn fast_gpu_gkr(&self) -> bool {
+        self.fast_gpu_gkr.load(Ordering::Relaxed)
     }
 
     /// Pre-upload packed `nib16` nibbles once so multiple primes sharing the same
@@ -408,9 +423,10 @@ impl WebGpuGkrProver {
             ));
         }
 
-        // Hybrid cutoff: for small bit matrices, CPU bucketed GKR avoids ~6-12 blocking
-        // Vulkan/WebGPU fence round-trips and produces bit-identical proofs.
-        if l1.saturating_mul(l2) < self.gpu_cutoff {
+        // Hybrid cutoff / live toggle: when disabled or for small bit matrices,
+        // CPU bucketed GKR avoids blocking Vulkan/WebGPU fence round-trips and
+        // produces bit-identical proofs.
+        if !self.fast_gpu_gkr() || l1.saturating_mul(l2) < self.gpu_cutoff {
             return Ok(crate::gkr::prove_batched_grand_product_with_nibbles(
                 bits, y, g_mu, r1, r2, nib16_opt, fs,
             ));

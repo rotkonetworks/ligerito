@@ -82,6 +82,16 @@ impl WebGpuBitzPcs {
         &self.gkr
     }
 
+    /// Toggle GPU-accelerated bucketed GKR execution live on the resident prover.
+    pub fn set_fast_gpu_gkr(&self, enabled: bool) {
+        self.gkr.set_fast_gpu_gkr(enabled);
+    }
+
+    /// Whether GPU-accelerated bucketed GKR execution is currently enabled.
+    pub fn fast_gpu_gkr(&self) -> bool {
+        self.gkr.fast_gpu_gkr()
+    }
+
     /// Async WebGPU equivalent of [`crate::BitzPcs::prove_post_commit_hybrid_claims_with_rate`]
     /// with an **async** post-commit claim callback (used by `ligerito-vm` to run nested
     /// GPU commitments like `cm_2` on the same shared `GpuDevice` inside `cm_1`'s callback).
