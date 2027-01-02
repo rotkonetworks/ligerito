@@ -277,7 +277,7 @@ pub fn verify_zk_with_evaluations<T, U, F>(
 ) -> Result<bool>
 where
     T: BinaryFieldElement + Send + Sync,
-    U: BinaryFieldElement + Send + Sync + From<T>,
+    U: BinaryFieldElement + Send + Sync + From<T> + 'static,
     F: Transcript,
 {
     if claims.iter().any(|c| !layout.is_public_index(c.index)) {
