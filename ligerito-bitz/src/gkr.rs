@@ -480,21 +480,6 @@ fn extract_even_nibble(byte: u8) -> usize {
         | (((byte & 0x40) >> 3) as usize)
 }
 
-/// Fold one level of a 2-entry -> 4-entry -> 16-entry low-entropy lookup table.
-#[cfg_attr(not(feature = "webgpu"), allow(dead_code))]
-#[inline]
-pub(crate) fn fold_entry_table(t_lo: &[F], t_hi: &[F], r: F) -> Vec<F> {
-    let one_m = F::one().add(&r);
-    let mut out = Vec::with_capacity(t_lo.len() * t_hi.len());
-    for &b in t_hi {
-        let rb = r.mul(&b);
-        for &a in t_lo {
-            out.push(one_m.mul(&a).add(&rb));
-        }
-    }
-    out
-}
-
 /// Build a 16-entry product table over 4 consecutive `y` values (LSB-first indexing).
 #[inline]
 pub(crate) fn quad_entry_table(ys: &[F]) -> [F; 16] {
@@ -511,7 +496,7 @@ pub(crate) fn quad_entry_table(ys: &[F]) -> [F; 16] {
 
 /// Fold two 2-entry lookup tables into a 4-entry lookup table at challenge `r`.
 #[inline]
-fn fold_2_to_4(lo: [F; 2], hi: [F; 2], r: F) -> [F; 4] {
+pub(crate) fn fold_2_to_4(lo: [F; 2], hi: [F; 2], r: F) -> [F; 4] {
     let one_m = F::one().add(&r);
     let r_hi0 = r.mul(&hi[0]);
     let r_hi1 = r.mul(&hi[1]);

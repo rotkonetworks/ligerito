@@ -920,15 +920,13 @@ where
         return vec![U::zero()];
     }
     let mut out = Vec::with_capacity(queries.len() * log_dim);
-    let mut sks_x = vec![F::zero(); log_dim];
     for &query in queries {
-        sks_x[0] = F::from_bits(query as u64);
-        for j in 1..log_dim {
-            let s_prev = sks_x[j - 1];
-            sks_x[j] = s_prev.mul(&s_prev).add(&sks_vks[j - 1].mul(&s_prev));
-        }
-        for &val in &sks_x {
-            out.push(U::from(val));
+        let mut s_prev = F::from_bits(query as u64);
+        out.push(U::from(s_prev));
+        for &vk in &sks_vks[..log_dim - 1] {
+            let s_next = s_prev.mul(&s_prev).add(&vk.mul(&s_prev));
+            out.push(U::from(s_next));
+            s_prev = s_next;
         }
     }
     out
@@ -1368,8 +1366,8 @@ impl WebGpuProver {
             let cm_1 = RecursiveLigeroCommitment {
                 root: wtns_1.tree.get_root(),
             };
-            proof.recursive_commitments.push(cm_1.clone());
             fs.absorb_root(&cm_1.root);
+            proof.recursive_commitments.push(cm_1);
 
             if grind_bits > 0 {
                 grind_nonces.push(fs.grind(QUERY_GRIND_DOMAIN, grind_bits));
@@ -1465,8 +1463,8 @@ impl WebGpuProver {
         let cm_1 = RecursiveLigeroCommitment {
             root: wtns_prev.root(),
         };
-        proof.recursive_commitments.push(cm_1.clone());
         fs.absorb_root(&cm_1.root);
+        proof.recursive_commitments.push(cm_1);
 
         if grind_bits > 0 {
             grind_nonces.push(fs.grind(QUERY_GRIND_DOMAIN, grind_bits));
@@ -1676,8 +1674,8 @@ impl WebGpuProver {
             let cm_next = RecursiveLigeroCommitment {
                 root: wtns_next.root(),
             };
-            proof.recursive_commitments.push(cm_next.clone());
             fs.absorb_root(&cm_next.root);
+            proof.recursive_commitments.push(cm_next);
 
             if grind_bits > 0 {
                 grind_nonces.push(fs.grind(QUERY_GRIND_DOMAIN, grind_bits));
@@ -1896,8 +1894,8 @@ impl WebGpuProver {
             let cm_1 = RecursiveLigeroCommitment {
                 root: wtns_1.tree.get_root(),
             };
-            proof.recursive_commitments.push(cm_1.clone());
             fs.absorb_root(&cm_1.root);
+            proof.recursive_commitments.push(cm_1);
 
             let queries_0 = fs.get_distinct_queries(wtns_0.num_rows(), config.num_queries);
             let alpha_0 = fs.get_challenge::<U>();
@@ -1970,8 +1968,8 @@ impl WebGpuProver {
         let cm_1 = RecursiveLigeroCommitment {
             root: wtns_prev.root(),
         };
-        proof.recursive_commitments.push(cm_1.clone());
         fs.absorb_root(&cm_1.root);
+        proof.recursive_commitments.push(cm_1);
 
         // Open `wtns_0` (reads back ONLY `Q` rows + deduplicated Merkle siblings).
         let queries_0 = fs.get_distinct_queries(wtns_0.num_rows(), config.num_queries);
@@ -2176,8 +2174,8 @@ impl WebGpuProver {
             let cm_next = RecursiveLigeroCommitment {
                 root: wtns_next.root(),
             };
-            proof.recursive_commitments.push(cm_next.clone());
             fs.absorb_root(&cm_next.root);
+            proof.recursive_commitments.push(cm_next);
 
             let queries = fs.get_distinct_queries(rows, config.num_queries);
             let alpha = fs.get_challenge::<U>();
@@ -2880,8 +2878,8 @@ where
         let cm_next = RecursiveLigeroCommitment {
             root: wtns_next.tree.get_root(),
         };
-        proof.recursive_commitments.push(cm_next.clone());
         fs.absorb_root(&cm_next.root);
+        proof.recursive_commitments.push(cm_next);
 
         if grind_bits > 0 {
             grind_nonces.push(fs.grind(QUERY_GRIND_DOMAIN, grind_bits));
@@ -2983,8 +2981,8 @@ where
         let cm_next = RecursiveLigeroCommitment {
             root: wtns_next.tree.get_root(),
         };
-        proof.recursive_commitments.push(cm_next.clone());
         fs.absorb_root(&cm_next.root);
+        proof.recursive_commitments.push(cm_next);
 
         let queries = fs.get_distinct_queries(rows, config.num_queries);
         let alpha = fs.get_challenge::<U>();

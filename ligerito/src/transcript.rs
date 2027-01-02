@@ -103,6 +103,7 @@ pub trait Transcript {
 /// string of the right length is a valid element and all elements are
 /// equally likely for uniform input. (Building the high half by repeated
 /// `add`-doubling is wrong in characteristic 2: `x + x = 0`.)
+#[inline(always)]
 fn elem_from_le_bytes<F: BinaryFieldElement>(bytes: &[u8]) -> F {
     assert!(bytes.len() >= core::mem::size_of::<F>());
     // SAFETY: F is a transparent wrapper over a primitive integer; every bit
@@ -277,7 +278,12 @@ impl Blake3Squeeze {
     #[inline]
     fn next_u64(&mut self) -> u64 {
         let mut b = [0u8; 8];
-        self.fill_bytes(&mut b);
+        if self.pos <= 56 {
+            b.copy_from_slice(&self.buf[self.pos..self.pos + 8]);
+            self.pos += 8;
+        } else {
+            self.fill_bytes(&mut b);
+        }
         u64::from_le_bytes(b)
     }
 }
@@ -790,22 +796,9 @@ impl Blake2bTranscript {
     }
 
     /// Hash input data with BLAKE2b-256
+    #[cfg(not(feature = "std"))]
     fn hash(data: &[u8]) -> [u8; 32] {
-        #[cfg(feature = "std")]
-        {
-            use blake2::digest::consts::U32;
-            use blake2::{Blake2b, Digest};
-            type Blake2b256 = Blake2b<U32>;
-            let hash = Blake2b256::digest(data);
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&hash);
-            arr
-        }
-
-        #[cfg(not(feature = "std"))]
-        {
-            sp_io::hashing::blake2_256(data)
-        }
+        sp_io::hashing::blake2_256(data)
     }
 
     /// Absorb data into the transcript state

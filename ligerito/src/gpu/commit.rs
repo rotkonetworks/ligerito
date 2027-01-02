@@ -81,6 +81,58 @@ struct GatherParams {
 unsafe impl Pod for GatherParams {}
 unsafe impl Zeroable for GatherParams {}
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+struct GatherRowsParams {
+    num_queries: u32,
+    row_words: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+unsafe impl Pod for GatherRowsParams {}
+unsafe impl Zeroable for GatherRowsParams {}
+
+/// Self-contained WGSL compute shader to gather `Q` queried rows from the
+/// resident row-major encoded matrix into a compact contiguous output buffer
+/// in a single dispatch (replacing `Q` separate `copy_buffer_to_buffer` calls).
+const GATHER_ROWS_SHADER: &str = r#"
+struct GatherRowsParams {
+    num_queries: u32,
+    row_words: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+@group(0) @binding(0) var<storage, read> matrix_words: array<u32>;
+@group(0) @binding(1) var<storage, read> row_indices: array<u32>;
+@group(0) @binding(2) var<storage, read_write> out_words: array<u32>;
+@group(0) @binding(3) var<uniform> params: GatherRowsParams;
+
+@compute @workgroup_size(256)
+fn gather_matrix_rows(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+) {
+    let q_idx = wg_id.y * num_wg.x + wg_id.x;
+    if (q_idx >= params.num_queries) {
+        return;
+    }
+
+    let row_words = params.row_words;
+    let src_base = row_indices[q_idx] * row_words;
+    let dst_base = q_idx * row_words;
+    var col = local_id.x;
+    loop {
+        if (col >= row_words) {
+            break;
+        }
+        out_words[dst_base + col] = matrix_words[src_base + col];
+        col = col + 256u;
+    }
+}
+"#;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FieldKind {
     Gf32,
@@ -249,6 +301,7 @@ struct CommitPipelines {
 
     gather_layout: BindGroupLayout,
     gather_merkle_nodes: ComputePipeline,
+    gather_rows: ComputePipeline,
 }
 
 impl CommitPipelines {
@@ -485,6 +538,19 @@ impl CommitPipelines {
                 cache: None,
             });
 
+        let gather_rows_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ligerito_gather_rows"),
+            source: wgpu::ShaderSource::Wgsl(GATHER_ROWS_SHADER.into()),
+        });
+        let gather_rows = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gather_matrix_rows"),
+            layout: Some(&gather_pipeline_layout),
+            module: &gather_rows_module,
+            entry_point: Some("gather_matrix_rows"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Self {
             rs_layout,
             pi_scale_gf32,
@@ -496,6 +562,7 @@ impl CommitPipelines {
             merkle_reduce_level,
             gather_layout,
             gather_merkle_nodes,
+            gather_rows,
         }
     }
 }
@@ -519,6 +586,9 @@ struct CommitScratchPool {
     rows_staging: Option<(Arc<Buffer>, u64, u64)>,
     gather_idx_gpu: Option<(Arc<Buffer>, u64, u64)>,
     gather_out_gpu: Option<(Arc<Buffer>, u64, u64)>,
+    gather_rows_idx_gpu: Option<(Arc<Buffer>, u64, u64)>,
+    gather_rows_out_gpu: Option<(Arc<Buffer>, u64, u64)>,
+    row_indices_scratch: Vec<u32>,
     pis_buf: Option<(Arc<Buffer>, u64, u64)>,
     pis_cached_bytes: Vec<u8>,
     twiddles_buf: Option<(Arc<Buffer>, u64, u64)>,
@@ -842,6 +912,76 @@ impl CommitScratchPool {
             31,
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
             "ligerito_gathered_siblings",
+        );
+        (buf, id)
+    }
+
+    fn acquire_gather_rows_idx(
+        pool: &Mutex<Self>,
+        gpu: &GpuDevice,
+        queries: &[usize],
+    ) -> (Arc<Buffer>, u64) {
+        let limit = Self::storage_buffer_limit(gpu);
+        let byte_len = (queries.len() * core::mem::size_of::<u32>()) as u64;
+        let (buf, id) = {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let CommitScratchPool {
+                next_buf_id,
+                bind_groups,
+                gather_rows_idx_gpu,
+                row_indices_scratch,
+                ..
+            } = &mut *guard;
+            row_indices_scratch.clear();
+            row_indices_scratch.reserve(queries.len());
+            for &q in queries {
+                row_indices_scratch.push(q as u32);
+            }
+            let (buf, id, _) = Self::acquire_slot(
+                next_buf_id,
+                bind_groups,
+                &gpu.device,
+                limit,
+                gather_rows_idx_gpu,
+                byte_len,
+                16,
+                3,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                "ligerito_gather_row_indices",
+            );
+            if !row_indices_scratch.is_empty() {
+                gpu.queue
+                    .write_buffer(&buf, 0, bytemuck::cast_slice(row_indices_scratch));
+            }
+            (buf, id)
+        };
+        (buf, id)
+    }
+
+    fn acquire_gather_rows_out(
+        pool: &Mutex<Self>,
+        gpu: &GpuDevice,
+        min_bytes: u64,
+    ) -> (Arc<Buffer>, u64) {
+        let limit = Self::storage_buffer_limit(gpu);
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let CommitScratchPool {
+            next_buf_id,
+            bind_groups,
+            gather_rows_out_gpu,
+            ..
+        } = &mut *guard;
+        let (buf, id, _) = Self::acquire_slot(
+            next_buf_id,
+            bind_groups,
+            &gpu.device,
+            limit,
+            gather_rows_out_gpu,
+            min_bytes,
+            16,
+            3,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            "ligerito_gathered_rows",
         );
         (buf, id)
     }
@@ -1547,20 +1687,81 @@ impl<F: BinaryFieldElement + Pod + 'static> GpuCommitment<F> {
                 label: Some("ligerito_open_queries_encoder"),
             });
 
-        // Copy only the `Q` queried rows (contiguous in row-major `matrix_buf`).
-        for (out_idx, &row) in queries.iter().enumerate() {
-            encoder.copy_buffer_to_buffer(
-                &self.matrix_buf,
-                (row as u64) * row_bytes,
-                &combined_staging,
-                (out_idx as u64) * row_bytes,
-                row_bytes,
-            );
-        }
+        let num_queries = queries.len();
+        let row_words = (row_bytes / 4) as u32;
+        let (rows_idx_buf, rows_idx_id) =
+            CommitScratchPool::acquire_gather_rows_idx(&self.scratch, &self.gpu, queries);
+        let (rows_out_gpu, rows_out_id) =
+            CommitScratchPool::acquire_gather_rows_out(&self.scratch, &self.gpu, total_rows_bytes);
+        let rows_params = GatherRowsParams {
+            num_queries: num_queries as u32,
+            row_words,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let (rows_params_buf, rows_params_id) = CommitScratchPool::acquire_uniform(
+            &self.scratch,
+            &self.gpu,
+            4,
+            bytemuck::bytes_of(&rows_params),
+        );
+        let gather_param_size = NonZeroU64::new(core::mem::size_of::<GatherRowsParams>() as u64);
+        let rows_bg = CommitScratchPool::get_or_create_bg(
+            &self.scratch,
+            CommitBgKey {
+                kind: 4,
+                ids: [self.matrix_id, rows_idx_id, rows_out_id, rows_params_id],
+            },
+            || {
+                self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ligerito_gather_rows_bg"),
+                    layout: &self.pipelines.gather_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.matrix_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: rows_idx_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: rows_out_gpu.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &*rows_params_buf,
+                                offset: 0,
+                                size: gather_param_size,
+                            }),
+                        },
+                    ],
+                })
+            },
+        );
 
-        // Gather only the deduplicated Merkle sibling hashes in one compute pass
-        // and copy them into the tail of `combined_staging` for a single map_async.
-        if sib_count > 0 {
+        let max_wg_dim = self.gpu.limits.max_compute_workgroups_per_dimension() as u64;
+        let q_u64 = num_queries as u64;
+        let (rows_wx, rows_wy) = if q_u64 <= max_wg_dim {
+            (q_u64 as u32, 1u32)
+        } else {
+            let x = max_wg_dim;
+            let y = q_u64.div_ceil(x);
+            if y > max_wg_dim {
+                return Err(GpuError::WorkgroupLimitExceeded {
+                    requested_workgroups: q_u64,
+                    max_per_dim: self.gpu.limits.max_compute_workgroups_per_dimension(),
+                });
+            }
+            (x as u32, y as u32)
+        };
+
+        // Gather both the `Q` queried rows and the deduplicated Merkle sibling
+        // hashes in one compute pass, then copy each compact block once into
+        // `combined_staging` for a single `map_async` readback.
+        let sib_gather = if sib_count > 0 {
             let (idx_buf, idx_id) = CommitScratchPool::acquire_gather_idx(
                 &self.scratch,
                 &self.gpu,
@@ -1581,7 +1782,7 @@ impl<F: BinaryFieldElement + Pod + 'static> GpuCommitment<F> {
                 bytemuck::bytes_of(&params),
             );
 
-            let gather_param_size = NonZeroU64::new(core::mem::size_of::<GatherParams>() as u64);
+            let sib_param_size = NonZeroU64::new(core::mem::size_of::<GatherParams>() as u64);
             let bg = CommitScratchPool::get_or_create_bg(
                 &self.scratch,
                 CommitBgKey {
@@ -1610,7 +1811,7 @@ impl<F: BinaryFieldElement + Pod + 'static> GpuCommitment<F> {
                                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                                     buffer: &*params_buf,
                                     offset: 0,
-                                    size: gather_param_size,
+                                    size: sib_param_size,
                                 }),
                             },
                         ],
@@ -1619,23 +1820,35 @@ impl<F: BinaryFieldElement + Pod + 'static> GpuCommitment<F> {
             );
 
             let (wx, wy) = self.gpu.limits.dispatch_2d(sib_count as u64)?;
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("gather_merkle_nodes"),
-                    timestamp_writes: None,
-                });
+            Some((out_gpu, bg, wx, wy))
+        } else {
+            None
+        };
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gather_rows_and_merkle_nodes"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.gather_rows);
+            pass.set_bind_group(0, &*rows_bg, &[]);
+            pass.dispatch_workgroups(rows_wx, rows_wy, 1);
+
+            if let Some((_, ref bg, wx, wy)) = sib_gather {
                 pass.set_pipeline(&self.pipelines.gather_merkle_nodes);
-                pass.set_bind_group(0, &*bg, &[]);
+                pass.set_bind_group(0, &**bg, &[]);
                 pass.dispatch_workgroups(wx, wy, 1);
             }
+        }
 
+        encoder.copy_buffer_to_buffer(&rows_out_gpu, 0, &combined_staging, 0, total_rows_bytes);
+        if let Some((out_gpu, _, _, _)) = sib_gather {
             encoder.copy_buffer_to_buffer(&out_gpu, 0, &combined_staging, sib_offset, sib_bytes);
         }
 
         self.gpu.queue.submit(Some(encoder.finish()));
 
         let row_bytes_usize = row_bytes as usize;
-        let num_queries = queries.len();
         let (opened_rows, siblings) = map_staging_and_decode(
             &self.gpu.device,
             &combined_staging,

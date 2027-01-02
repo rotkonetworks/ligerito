@@ -15,8 +15,6 @@ use binary_fields::{
 };
 use merkle_tree::{BatchedMerkleProof, Hash, MerkleRoot};
 
-use crate::security::LOG_INV_RATE;
-
 #[inline(always)]
 fn u_to_gf128<U: 'static>(x: U) -> BinaryElem128 {
     *(&x as &dyn Any)
@@ -377,21 +375,25 @@ fn accumulate_outer_wide<U: BinaryFieldElement + 'static>(
         return;
     }
 
+    let zero = U::zero();
     for b in 0..blocks {
-        let mut d = U::zero();
+        let mut d = zero;
         let off = b * width;
-        for col in 0..width {
-            d = d.add(&col_w[off + col].mul(&eq[col]));
+        for (&cw, &ev) in col_w[off..off + width].iter().zip(&eq[..width]) {
+            d = d.add(&cw.mul(&ev));
         }
         dot_scratch[b] = d;
     }
     for (i, &rw) in row_w.iter().enumerate() {
-        if rw == U::zero() {
+        if rw == zero {
             continue;
         }
         let dst_row = base_row + i * blocks;
-        for b in 0..blocks {
-            row_acc[dst_row + b] = row_acc[dst_row + b].add(&rw.mul(&dot_scratch[b]));
+        for (dst, &sd) in row_acc[dst_row..dst_row + blocks]
+            .iter_mut()
+            .zip(&dot_scratch[..blocks])
+        {
+            *dst = dst.add(&rw.mul(&sd));
         }
     }
 }
@@ -433,16 +435,17 @@ fn accumulate_outer_narrow<U: BinaryFieldElement + 'static>(
         return;
     }
 
+    let zero = U::zero();
     for r in 0..rpl {
-        let mut d = U::zero();
+        let mut d = zero;
         let off = r * cols;
-        for col in 0..cols {
-            d = d.add(&col_w[col].mul(&eq[off + col]));
+        for (&cw, &ev) in col_w.iter().zip(&eq[off..off + cols]) {
+            d = d.add(&cw.mul(&ev));
         }
         dot_scratch[r] = d;
     }
     for (i, &rw) in row_w.iter().enumerate() {
-        if rw == U::zero() {
+        if rw == zero {
             continue;
         }
         let dst_row = base_row + i / rpl;
@@ -866,12 +869,18 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
         let zero = U::zero();
         let one_r = U::one().add(&r);
         let a_slab = &self.a_slab;
-        for (c, start, _end) in &mut self.rows {
-            if *c != zero {
-                // `1 + r * (a + 1) == (1 + r) + r * a` in characteristic 2.
-                *c = c.mul(&one_r.add(&r.mul(&a_slab[*start])));
+        if r == zero {
+            for (_, start, _end) in &mut self.rows {
+                *start += 1;
             }
-            *start += 1;
+        } else {
+            for (c, start, _end) in &mut self.rows {
+                if *c != zero {
+                    // `1 + r * (a + 1) == (1 + r) + r * a` in characteristic 2.
+                    *c = c.mul(&one_r.add(&r.mul(&a_slab[*start])));
+                }
+                *start += 1;
+            }
         }
         // `sparse` is maintained in non-decreasing index order, so after `i >>= 1`
         // equal indices are always adjacent and can be coalesced in O(n).
@@ -896,6 +905,16 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
 
     #[inline]
     fn scale(&mut self, beta: U) {
+        if beta == U::one() {
+            return;
+        }
+        if beta == U::zero() {
+            for (c, _, _) in &mut self.rows {
+                *c = beta;
+            }
+            self.sparse.clear();
+            return;
+        }
         for (c, _, _) in &mut self.rows {
             *c = c.mul(&beta);
         }
@@ -910,16 +929,17 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
     {
         let scratch_cap = y.len() / 2;
         let a_slab = &self.a_slab;
+        let zero = U::zero();
         #[cfg(feature = "parallel")]
         let rows = if self.rows.len() >= 16 {
             use rayon::prelude::*;
             self.rows
                 .par_iter()
                 .fold(
-                    || (U::zero(), Vec::with_capacity(scratch_cap)),
+                    || (zero, Vec::with_capacity(scratch_cap)),
                     |(acc, mut scratch), (c, start, end)| {
-                        let term = if *c == U::zero() {
-                            U::zero()
+                        let term = if *c == zero {
+                            zero
                         } else {
                             c.mul(&tensor_inner_with_scratch(
                                 y,
@@ -934,8 +954,8 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
                 .reduce(U::zero, |x, z| x.add(&z))
         } else {
             let mut scratch = Vec::with_capacity(scratch_cap);
-            self.rows.iter().fold(U::zero(), |acc, (c, start, end)| {
-                if *c == U::zero() {
+            self.rows.iter().fold(zero, |acc, (c, start, end)| {
+                if *c == zero {
                     acc
                 } else {
                     acc.add(&c.mul(&tensor_inner_with_scratch(
@@ -949,8 +969,8 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
         #[cfg(not(feature = "parallel"))]
         let rows = {
             let mut scratch = Vec::with_capacity(scratch_cap);
-            self.rows.iter().fold(U::zero(), |acc, (c, start, end)| {
-                if *c == U::zero() {
+            self.rows.iter().fold(zero, |acc, (c, start, end)| {
+                if *c == zero {
                     acc
                 } else {
                     acc.add(&c.mul(&tensor_inner_with_scratch(
@@ -986,9 +1006,13 @@ impl<U: BinaryFieldElement> FactoredBasis<U> {
             )));
             return rows.add(&sparse_sum);
         }
-        self.sparse
-            .iter()
-            .fold(rows, |acc, &(i, w)| acc.add(&w.mul(&y[i])))
+        self.sparse.iter().fold(rows, |acc, &(i, w)| {
+            if w == zero || y[i] == zero {
+                acc
+            } else {
+                acc.add(&w.mul(&y[i]))
+            }
+        })
     }
 }
 

@@ -84,6 +84,7 @@ fn fft_bottom_stages_gf32(
 }
 
 /// FFT butterfly using SIMD for GF(2^32)
+#[cfg(any(not(feature = "hardware-accel"), feature = "parallel"))]
 #[inline(always)]
 fn fft_mul_simd(v: &mut [BinaryElem32], lambda: BinaryElem32) {
     let (u, w) = v.split_at_mut(v.len() / 2);

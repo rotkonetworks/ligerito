@@ -248,6 +248,8 @@ impl WebGpuBitzPcs {
                     let mut mu_buf = Vec::with_capacity(if claims.is_empty() { 0 } else { l2 * 16 });
                     let mut g_mu: Vec<F> = Vec::with_capacity(if claims.is_empty() { 0 } else { l2 });
                     let active_rows = rows_f * bits_per_elem;
+                    #[cfg(feature = "parallel")]
+                    let mut col_mu_partials: Vec<u128> = Vec::new();
 
                     for cl in &claims {
                         if cl.v1.len() != rows_f || cl.v2.len() != l2 {
@@ -260,44 +262,68 @@ impl WebGpuBitzPcs {
 
                         let (u1, y) = expand_u1_and_y_from_v1(&cl.v1, bits_per_elem, l1, cl.q);
 
-                        let fold_mu_row = |mut acc: Vec<u128>, i: usize| {
-                            let ui = u1[i] as u128;
-                            if ui != 0 {
-                                let row = &bits_ref[i * l2..(i + 1) * l2];
-                                for (a, &bit) in acc.iter_mut().zip(row.iter()) {
-                                    let mask = ((bit & 1) as u128).wrapping_neg();
-                                    *a += ui & mask;
+                        let accumulate_range = |acc: &mut [u128], start: usize, end: usize| {
+                            for i in start..end {
+                                let ui = u1[i] as u128;
+                                if ui != 0 {
+                                    let row = &bits_ref[i * l2..(i + 1) * l2];
+                                    for (a, &bit) in acc.iter_mut().zip(row.iter()) {
+                                        let mask = ((bit & 1) as u128).wrapping_neg();
+                                        *a += ui & mask;
+                                    }
                                 }
                             }
-                            acc
                         };
+
                         #[cfg(feature = "parallel")]
                         let col_mu = if active_rows * l2 >= 8192 {
-                            (0..active_rows)
-                                .into_par_iter()
-                                .fold(|| vec![0u128; l2], fold_mu_row)
-                                .reduce(
-                                    || vec![0u128; l2],
-                                    |mut a, b| {
-                                        for (dst, &src) in a.iter_mut().zip(b.iter()) {
-                                            *dst += src;
-                                        }
-                                        a
-                                    },
-                                )
+                            let n_chunks = rayon::current_num_threads()
+                                .max(1)
+                                .min(active_rows.max(1));
+                            let chunk_rows = active_rows.div_ceil(n_chunks);
+                            let actual_chunks = active_rows.div_ceil(chunk_rows);
+                            let needed = actual_chunks * l2;
+                            col_mu_partials.clear();
+                            col_mu_partials.resize(needed, 0u128);
+                            col_mu_partials
+                                .par_chunks_mut(l2)
+                                .enumerate()
+                                .for_each(|(c, acc)| {
+                                    let start = c * chunk_rows;
+                                    let end = (start + chunk_rows).min(active_rows);
+                                    accumulate_range(acc, start, end);
+                                });
+                            let mut out = vec![0u128; l2];
+                            for partial in col_mu_partials.chunks_exact(l2) {
+                                for (dst, &src) in out.iter_mut().zip(partial.iter()) {
+                                    *dst += src;
+                                }
+                            }
+                            out
                         } else {
-                            (0..active_rows).fold(vec![0u128; l2], fold_mu_row)
+                            let mut out = vec![0u128; l2];
+                            accumulate_range(&mut out, 0, active_rows);
+                            out
                         };
                         #[cfg(not(feature = "parallel"))]
-                        let col_mu = (0..active_rows).fold(vec![0u128; l2], fold_mu_row);
+                        let col_mu = {
+                            let mut out = vec![0u128; l2];
+                            accumulate_range(&mut out, 0, active_rows);
+                            out
+                        };
 
                         let q = cl.q;
                         let q_u128 = q as u128;
                         let mut check_mu = 0u64;
                         mu_buf.clear();
                         for (&m, &v2j) in col_mu.iter().zip(cl.v2.iter()) {
-                            let s_mod = (m % q_u128) as u64;
-                            check_mu = mod_add(check_mu, mod_mul(s_mod, v2j % q, q), q);
+                            let s_mod = if m < q_u128 {
+                                m as u64
+                            } else {
+                                (m % q_u128) as u64
+                            };
+                            let v2j_mod = if v2j < q { v2j } else { v2j % q };
+                            check_mu = mod_add(check_mu, mod_mul(s_mod, v2j_mod, q), q);
                             mu_buf.extend_from_slice(&m.to_le_bytes());
                         }
                         if check_mu != cl.mu % q {
@@ -307,7 +333,11 @@ impl WebGpuBitzPcs {
                         g_mu.clear();
                         #[cfg(feature = "parallel")]
                         if l2 >= 128 {
-                            col_mu.par_iter().map(|&m| pow_g(m)).collect_into_vec(&mut g_mu);
+                            col_mu
+                                .par_iter()
+                                .with_min_len(32)
+                                .map(|&m| pow_g(m))
+                                .collect_into_vec(&mut g_mu);
                         } else {
                             g_mu.extend(col_mu.iter().map(|&m| pow_g(m)));
                         }

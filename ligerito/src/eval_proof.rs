@@ -214,15 +214,25 @@ impl<U: BinaryFieldElement> LinearClaim<U> {
                 }
             }
             LinearClaimForm::Elem4Sparse { elems, basis } => {
+                let mut nz_basis = [(0usize, U::zero()); 4];
+                let mut nz_len = 0usize;
+                for d in 0..4 {
+                    if basis[d] != U::zero() {
+                        nz_basis[nz_len] = (d, basis[d]);
+                        nz_len += 1;
+                    }
+                }
+                if nz_len == 0 {
+                    return;
+                }
+                let nz_b = &nz_basis[..nz_len];
                 for &(e, coeff) in elems {
                     if coeff == U::zero() {
                         continue;
                     }
                     let base = e * 4;
-                    for d in 0..4 {
-                        if basis[d] != U::zero() {
-                            f(base + d, coeff.mul(&basis[d]));
-                        }
+                    for &(d, b) in nz_b {
+                        f(base + d, coeff.mul(&b));
                     }
                 }
             }
@@ -233,6 +243,18 @@ impl<U: BinaryFieldElement> LinearClaim<U> {
                 basis,
                 ..
             } => {
+                let mut nz_basis = [(0usize, U::zero()); 4];
+                let mut nz_len = 0usize;
+                for d in 0..4 {
+                    if basis[d] != U::zero() {
+                        nz_basis[nz_len] = (d, basis[d]);
+                        nz_len += 1;
+                    }
+                }
+                if nz_len == 0 {
+                    return;
+                }
+                let nz_b = &nz_basis[..nz_len];
                 let cols = col_w.len();
                 for (s, &rw) in row_w.iter().enumerate() {
                     if rw == U::zero() {
@@ -245,10 +267,8 @@ impl<U: BinaryFieldElement> LinearClaim<U> {
                         }
                         let coeff = rw.mul(&cw);
                         let base = (row_base + t) * 4;
-                        for d in 0..4 {
-                            if basis[d] != U::zero() {
-                                f(base + d, coeff.mul(&basis[d]));
-                            }
+                        for &(d, b) in nz_b {
+                            f(base + d, coeff.mul(&b));
                         }
                     }
                 }
@@ -366,19 +386,28 @@ where
         let mut s2 = U::zero();
 
         for (pc, qc) in p.chunks_exact(2).zip(q.chunks_exact(2)) {
-            let p0 = pc[0];
-            let p1 = pc[1];
             let q0 = qc[0];
             let q1 = qc[1];
+            if q0 == U::zero() && q1 == U::zero() {
+                continue;
+            }
+            let p0 = pc[0];
+            let p1 = pc[1];
 
             // s0 = Σ P_even · Q_even (x_i = 0)
-            s0 = s0.add(&p0.mul(&q0));
+            if q0 != U::zero() {
+                s0 = s0.add(&p0.mul(&q0));
+            }
             // s1 = Σ P_odd · Q_odd (x_i = 1)
-            s1 = s1.add(&p1.mul(&q1));
+            if q1 != U::zero() {
+                s1 = s1.add(&p1.mul(&q1));
+            }
             // s2 = Σ (P_odd + P_even)(Q_odd + Q_even) = coeff of X²
-            let dp = p1.add(&p0);
-            let dq = q1.add(&q0);
-            s2 = s2.add(&dp.mul(&dq));
+            if q0 != q1 && p0 != p1 {
+                let dp = p1.add(&p0);
+                let dq = q1.add(&q0);
+                s2 = s2.add(&dp.mul(&dq));
+            }
         }
 
         let round = EvalSumcheckRound { s0, s1, s2 };
@@ -399,8 +428,16 @@ where
             let q0 = q[idx];
             let q1 = q[idx + 1];
             // p_new[j] = p[2j] + r·(p[2j+1] + p[2j])
-            p[j] = p0.add(&r.mul(&p1.add(&p0)));
-            q[j] = q0.add(&r.mul(&q1.add(&q0)));
+            p[j] = if p0 == p1 {
+                p0
+            } else {
+                p0.add(&r.mul(&p1.add(&p0)))
+            };
+            q[j] = if q0 == q1 {
+                q0
+            } else {
+                q0.add(&r.mul(&q1.add(&q0)))
+            };
         }
         p.truncate(half);
         q.truncate(half);

@@ -468,18 +468,25 @@ where
                         alpha.mul(&basis[3])
                     },
                 ];
-                if basis_a.iter().all(|&b| b == U::zero()) {
+                let mut nz_basis = [(0usize, U::zero()); 4];
+                let mut nz_len = 0usize;
+                for d in 0..4 {
+                    if basis_a[d] != U::zero() {
+                        nz_basis[nz_len] = (d, basis_a[d]);
+                        nz_len += 1;
+                    }
+                }
+                if nz_len == 0 {
                     continue;
                 }
+                let nz_b = &nz_basis[..nz_len];
                 for &(elem_idx, coeff) in elems {
                     if coeff == U::zero() {
                         continue;
                     }
                     let base = elem_idx * 4;
-                    for d in 0..4 {
-                        if basis_a[d] != U::zero() {
-                            q_mat[base + d] = q_mat[base + d].add(&coeff.mul(&basis_a[d]));
-                        }
+                    for &(d, b) in nz_b {
+                        q_mat[base + d] = q_mat[base + d].add(&coeff.mul(&b));
                     }
                 }
             }
@@ -632,10 +639,31 @@ where
     };
     #[cfg(feature = "parallel")]
     let (mut v_cur, mut q_cur): (Vec<U>, Vec<U>) = if poly.len() >= 4096 {
-        (
-            poly.par_chunks_exact(2).map(fold_v0).collect(),
-            q_mat.par_chunks_exact(2).map(fold_q0).collect(),
-        )
+        let half0 = poly.len() / 2;
+        let mut vc = vec![U::zero(); half0];
+        let mut qc = vec![U::zero(); half0];
+        const CHUNK: usize = 2048;
+        rayon::join(
+            || {
+                vc.par_chunks_mut(CHUNK)
+                    .zip(poly.par_chunks(CHUNK * 2))
+                    .for_each(|(out, src)| {
+                        for (dst, vp) in out.iter_mut().zip(src.chunks_exact(2)) {
+                            *dst = fold_v0(vp);
+                        }
+                    });
+            },
+            || {
+                qc.par_chunks_mut(CHUNK)
+                    .zip(q_mat.par_chunks(CHUNK * 2))
+                    .for_each(|(out, src)| {
+                        for (dst, qp) in out.iter_mut().zip(src.chunks_exact(2)) {
+                            *dst = fold_q0(qp);
+                        }
+                    });
+            },
+        );
+        (vc, qc)
     } else {
         (
             poly.chunks_exact(2).map(fold_v0).collect(),
@@ -773,31 +801,11 @@ where
 
         #[cfg(feature = "parallel")]
         if v_cur.len() >= 8192 {
-            let half = v_cur.len() / 2;
-            v_next.truncate(half);
-            v_next
-                .par_iter_mut()
-                .zip(v_cur.par_chunks_exact(2))
-                .for_each(|(dst, p)| {
-                    *dst = if p[0] == p[1] {
-                        p[0]
-                    } else {
-                        p[0].add(&r.mul(&p[1].add(&p[0])))
-                    };
-                });
+            rayon::join(
+                || fold_lsb_into_fast(&v_cur, &mut v_next, r),
+                || fold_lsb_into_fast(&q_cur, &mut q_next, r),
+            );
             core::mem::swap(&mut v_cur, &mut v_next);
-
-            q_next.truncate(half);
-            q_next
-                .par_iter_mut()
-                .zip(q_cur.par_chunks_exact(2))
-                .for_each(|(dst, p)| {
-                    *dst = if p[0] == p[1] {
-                        p[0]
-                    } else {
-                        p[0].add(&r.mul(&p[1].add(&p[0])))
-                    };
-                });
             core::mem::swap(&mut q_cur, &mut q_next);
         } else {
             fold_lsb_in_place_skip_eq(&mut v_cur, r);

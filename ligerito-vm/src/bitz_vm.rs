@@ -2544,6 +2544,18 @@ fn eval_bw_h(cols: &[Vec<F>; 5], idx0: usize, lam: F, lam2: F) -> [F; 3] {
     let o0 = cols[4][idx0];
     let do_ = cols[4][idx1].add(&o0);
 
+    if (val(da) | val(db) | val(dx) | val(dn) | val(do_)) == 0 {
+        if (val(a0) | val(b0) | val(x0) | val(n0) | val(o0)) == 0 {
+            return [F::zero(); 3];
+        }
+        let f1_0 = x0.add(&a0).add(&b0);
+        let f3_0 = o0.add(&x0).add(&n0);
+        let lin0 = f1_0.add(&lam2.mul(&f3_0));
+        let f2_0 = a0.mul(&b0).add(&n0);
+        let h0 = lin0.add(&lam.mul(&f2_0));
+        return [h0, h0, h0];
+    }
+
     let f1_0 = x0.add(&a0).add(&b0);
     let df1 = dx.add(&da).add(&db);
     let f3_0 = o0.add(&x0).add(&n0);
@@ -2704,6 +2716,9 @@ fn prove_bitwise_zerocheck(
             let mut row_acc = [Acc256::default(); 3];
             for j in 0..lane_half {
                 let [h0, h2, h3] = eval_bw_h(&cols, row_base + 2 * j, lam, lam2);
+                if (val(h0) | val(h2) | val(h3)) == 0 {
+                    continue;
+                }
                 let e0 = eq_lane[2 * j];
                 let de = eq_lane[2 * j + 1].add(&e0);
                 let e2 = e0.add(&mul_x_f(de));
@@ -3007,22 +3022,27 @@ fn pack_f_vec(elems: &[F], log2: u32) -> Vec<T> {
     let used = elems.len() * 4;
     #[cfg(feature = "parallel")]
     if elems.len() >= 1024 {
+        const CHUNK: usize = 512;
         out[..used]
-            .par_chunks_mut(4)
-            .zip(elems.par_iter())
-            .for_each(|(dst, &x)| {
-                let d = decompose_bits_128(x);
-                for j in 0..4 {
-                    dst[j] = T::from(d[j]);
+            .par_chunks_mut(4 * CHUNK)
+            .zip(elems.par_chunks(CHUNK))
+            .for_each(|(dst_chunk, src_chunk)| {
+                for (dst, &x) in dst_chunk.chunks_exact_mut(4).zip(src_chunk.iter()) {
+                    let d = decompose_bits_128(x);
+                    dst[0] = T::from(d[0]);
+                    dst[1] = T::from(d[1]);
+                    dst[2] = T::from(d[2]);
+                    dst[3] = T::from(d[3]);
                 }
             });
         return out;
     }
-    for (dst, &x) in out[..used].chunks_mut(4).zip(elems.iter()) {
+    for (dst, &x) in out[..used].chunks_exact_mut(4).zip(elems.iter()) {
         let d = decompose_bits_128(x);
-        for j in 0..4 {
-            dst[j] = T::from(d[j]);
-        }
+        dst[0] = T::from(d[0]);
+        dst[1] = T::from(d[1]);
+        dst[2] = T::from(d[2]);
+        dst[3] = T::from(d[3]);
     }
     out
 }
@@ -3160,35 +3180,21 @@ fn build_cm2_elems(
     for t in 0..l2 {
         let base = lay.reg_cyc_off + 3 * t;
         // rs1
-        e[lay.rs_f_off + base] = fp_mem(get_if(11, t), get_if(12, t), get_if(13, t), alpha, beta_c, gamma);
-        e[lay.ws_f_off + base] = fp_mem(
-            get_if(11, t),
-            get_if(12, t),
-            fe((3 * t + 1) as u128),
-            alpha,
-            beta_c,
-            gamma,
-        );
+        let rs1_base = get_if(11, t).add(&get_if(12, t).mul(&alpha)).add(&gamma);
+        e[lay.rs_f_off + base] = rs1_base.add(&get_if(13, t).mul(&beta_c));
+        e[lay.ws_f_off + base] = rs1_base.add(&fe((3 * t + 1) as u128).mul(&beta_c));
         // rs2
-        e[lay.rs_f_off + base + 1] = fp_mem(get_if(14, t), get_if(15, t), get_if(16, t), alpha, beta_c, gamma);
-        e[lay.ws_f_off + base + 1] = fp_mem(
-            get_if(14, t),
-            get_if(15, t),
-            fe((3 * t + 2) as u128),
-            alpha,
-            beta_c,
-            gamma,
-        );
+        let rs2_base = get_if(14, t).add(&get_if(15, t).mul(&alpha)).add(&gamma);
+        e[lay.rs_f_off + base + 1] = rs2_base.add(&get_if(16, t).mul(&beta_c));
+        e[lay.ws_f_off + base + 1] = rs2_base.add(&fe((3 * t + 2) as u128).mul(&beta_c));
         // rd
-        e[lay.rs_f_off + base + 2] = fp_mem(get_if(17, t), get_if(18, t), get_if(20, t), alpha, beta_c, gamma);
-        e[lay.ws_f_off + base + 2] = fp_mem(
-            get_if(17, t),
-            get_if(19, t),
-            fe((3 * t + 3) as u128),
-            alpha,
-            beta_c,
-            gamma,
-        );
+        let rd_addr_g = get_if(17, t).add(&gamma);
+        e[lay.rs_f_off + base + 2] = rd_addr_g
+            .add(&get_if(18, t).mul(&alpha))
+            .add(&get_if(20, t).mul(&beta_c));
+        e[lay.ws_f_off + base + 2] = rd_addr_g
+            .add(&get_if(19, t).mul(&alpha))
+            .add(&fe((3 * t + 3) as u128).mul(&beta_c));
     }
 
     // 3. Offline ROM lookup (O(T + |ROM|)).
@@ -3205,17 +3211,12 @@ fn build_cm2_elems(
             gamma,
         );
     }
+    let sh32 = fe(1u128 << 32);
     for t in 0..l2 {
-        let instr_f = get_if(2, t).add(&get_if(3, t).mul(&fe(1u128 << 32)));
-        e[lay.rs_f_off + lay.rom_cyc_off + t] = fp_mem(get_if(0, t), instr_f, get_if(4, t), alpha, beta_c, gamma);
-        e[lay.ws_f_off + lay.rom_cyc_off + t] = fp_mem(
-            get_if(0, t),
-            instr_f,
-            fe((t + 1) as u128),
-            alpha,
-            beta_c,
-            gamma,
-        );
+        let instr_f = get_if(2, t).add(&get_if(3, t).mul(&sh32));
+        let rom_base = get_if(0, t).add(&instr_f.mul(&alpha)).add(&gamma);
+        e[lay.rs_f_off + lay.rom_cyc_off + t] = rom_base.add(&get_if(4, t).mul(&beta_c));
+        e[lay.ws_f_off + lay.rom_cyc_off + t] = rom_base.add(&fe((t + 1) as u128).mul(&beta_c));
     }
 
     // 4. Public RAM offline memory checking.
@@ -3240,12 +3241,17 @@ fn build_cm2_elems(
     }
     for t in 0..l2 {
         let ma = get_if(21, t);
-        let addr = get_if(22, t);
-        let old_v = get_if(23, t);
-        let new_v = get_if(24, t);
-        let prev_ts = get_if(25, t);
-        let rh = fp_mem(addr, old_v, prev_ts, alpha, beta_c, gamma);
-        let wh = fp_mem(addr, new_v, fe((t + 1) as u128), alpha, beta_c, gamma);
+        if ma == F::zero() {
+            // `ws_f` / `rs_f` slots are already initialized to `F::one()`.
+            continue;
+        }
+        let addr_g = get_if(22, t).add(&gamma);
+        let rh = addr_g
+            .add(&get_if(23, t).mul(&alpha))
+            .add(&get_if(25, t).mul(&beta_c));
+        let wh = addr_g
+            .add(&get_if(24, t).mul(&alpha))
+            .add(&fe((t + 1) as u128).mul(&beta_c));
         e[lay.rs_f_off + lay.ram_cyc_off + t] = F::one().add(&ma.mul(&rh.add(&F::one())));
         e[lay.ws_f_off + lay.ram_cyc_off + t] = F::one().add(&ma.mul(&wh.add(&F::one())));
     }
@@ -3254,8 +3260,14 @@ fn build_cm2_elems(
     let mut pw = F::one();
     let mut pr = F::one();
     for k in 0..m {
-        pw = pw.mul(&e[lay.ws_f_off + k]);
-        pr = pr.mul(&e[lay.rs_f_off + k]);
+        let wf = e[lay.ws_f_off + k];
+        if wf != F::one() {
+            pw = pw.mul(&wf);
+        }
+        let rf = e[lay.rs_f_off + k];
+        if rf != F::one() {
+            pr = pr.mul(&rf);
+        }
         e[lay.ws_p_off + k] = pw;
         e[lay.rs_p_off + k] = pr;
     }
@@ -3288,7 +3300,7 @@ fn build_factor_consistency_claim(
     let a4 = a3.mul(&alpha);
 
     let est_elems = 66
-        + 10 * l2
+        + 12 * l2
         + 2 * program.instrs.len()
         + 2 * stmt.public_initial_ram.len()
         + 2 * m.saturating_sub(lay.ram_cyc_off + l2)
@@ -3298,26 +3310,53 @@ fn build_factor_consistency_claim(
     let mut if_w = vec![F::zero(); NUM_IF * l2];
 
     let mut p_pow = F::one();
-    let mut add_eq = |f_idx: usize, rhs_const: F, if_terms: &[(usize, F)], t: usize| {
-        let coeff = p_pow;
-        p_pow = p_pow.mul(&chi);
+    #[inline(always)]
+    fn next_coeff(p_pow: &mut F, chi: F) -> F {
+        let c = *p_pow;
+        *p_pow = c.mul(&chi);
+        c
+    }
+    #[inline(always)]
+    fn add_init_eq(
+        p_pow: &mut F,
+        chi: F,
+        elems: &mut Vec<(usize, F)>,
+        const_rhs: &mut F,
+        f_idx: usize,
+        rhs_const: F,
+    ) {
+        let coeff = next_coeff(p_pow, chi);
         if coeff != F::zero() {
             elems.push((f_idx, coeff));
         }
-        const_rhs = const_rhs.add(&coeff.mul(&rhs_const));
-        for &(slot, c) in if_terms {
-            if_w[slot * l2 + t] = if_w[slot * l2 + t].add(&coeff.mul(&c));
-        }
-    };
+        *const_rhs = const_rhs.add(&coeff.mul(&rhs_const));
+    }
 
     // State init & final
-    add_eq(
+    add_init_eq(
+        &mut p_pow,
+        chi,
+        &mut elems,
+        &mut const_rhs,
         lay.ws_f_off + lay.st_off,
-        fp_state(F::zero(), fe(program.entry_pc as u128), F::zero(), F::zero(), F::zero(), alpha, a2, a3, a4, gamma),
-        &[],
-        0,
+        fp_state(
+            F::zero(),
+            fe(program.entry_pc as u128),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            alpha,
+            a2,
+            a3,
+            a4,
+            gamma,
+        ),
     );
-    add_eq(
+    add_init_eq(
+        &mut p_pow,
+        chi,
+        &mut elems,
+        &mut const_rhs,
         lay.rs_f_off + lay.st_off,
         fp_state(
             fe(l2 as u128),
@@ -3331,33 +3370,51 @@ fn build_factor_consistency_claim(
             a4,
             gamma,
         ),
-        &[],
-        0,
     );
     for t in 0..l2 {
-        add_eq(
-            lay.ws_f_off + lay.st_off + 1 + t,
-            fe((t + 1) as u128).add(&gamma),
-            &[(1, alpha), (6, a2), (8, a3), (10, a4)],
-            t,
-        );
-        add_eq(
-            lay.rs_f_off + lay.st_off + 1 + t,
-            fe(t as u128).add(&gamma),
-            &[(0, alpha), (5, a2), (7, a3), (9, a4)],
-            t,
-        );
+        let c_ws = next_coeff(&mut p_pow, chi);
+        if c_ws != F::zero() {
+            elems.push((lay.ws_f_off + lay.st_off + 1 + t, c_ws));
+        }
+        const_rhs = const_rhs.add(&c_ws.mul(&fe((t + 1) as u128).add(&gamma)));
+        if_w[l2 + t] = if_w[l2 + t].add(&c_ws.mul(&alpha));
+        if_w[6 * l2 + t] = if_w[6 * l2 + t].add(&c_ws.mul(&a2));
+        if_w[8 * l2 + t] = if_w[8 * l2 + t].add(&c_ws.mul(&a3));
+        if_w[10 * l2 + t] = if_w[10 * l2 + t].add(&c_ws.mul(&a4));
+
+        let c_rs = next_coeff(&mut p_pow, chi);
+        if c_rs != F::zero() {
+            elems.push((lay.rs_f_off + lay.st_off + 1 + t, c_rs));
+        }
+        const_rhs = const_rhs.add(&c_rs.mul(&fe(t as u128).add(&gamma)));
+        if_w[t] = if_w[t].add(&c_rs.mul(&alpha));
+        if_w[5 * l2 + t] = if_w[5 * l2 + t].add(&c_rs.mul(&a2));
+        if_w[7 * l2 + t] = if_w[7 * l2 + t].add(&c_rs.mul(&a3));
+        if_w[9 * l2 + t] = if_w[9 * l2 + t].add(&c_rs.mul(&a4));
     }
 
     // Regs init & final & cycles
     for r in 0..32 {
-        add_eq(
+        add_init_eq(
+            &mut p_pow,
+            chi,
+            &mut elems,
+            &mut const_rhs,
             lay.ws_f_off + lay.reg_init_off + r,
-            fp_mem(fe(r as u128), fe(stmt.initial_regs[r] as u128), F::zero(), alpha, beta_c, gamma),
-            &[],
-            0,
+            fp_mem(
+                fe(r as u128),
+                fe(stmt.initial_regs[r] as u128),
+                F::zero(),
+                alpha,
+                beta_c,
+                gamma,
+            ),
         );
-        add_eq(
+        add_init_eq(
+            &mut p_pow,
+            chi,
+            &mut elems,
+            &mut const_rhs,
             lay.rs_f_off + lay.reg_init_off + r,
             fp_mem(
                 fe(r as u128),
@@ -3367,79 +3424,135 @@ fn build_factor_consistency_claim(
                 beta_c,
                 gamma,
             ),
-            &[],
-            0,
         );
     }
     for t in 0..l2 {
         let base = lay.reg_cyc_off + 3 * t;
-        add_eq(lay.rs_f_off + base, gamma, &[(11, F::one()), (12, alpha), (13, beta_c)], t);
-        add_eq(
-            lay.ws_f_off + base,
-            fe((3 * t + 1) as u128).mul(&beta_c).add(&gamma),
-            &[(11, F::one()), (12, alpha)],
-            t,
-        );
-        add_eq(lay.rs_f_off + base + 1, gamma, &[(14, F::one()), (15, alpha), (16, beta_c)], t);
-        add_eq(
-            lay.ws_f_off + base + 1,
-            fe((3 * t + 2) as u128).mul(&beta_c).add(&gamma),
-            &[(14, F::one()), (15, alpha)],
-            t,
-        );
-        add_eq(lay.rs_f_off + base + 2, gamma, &[(17, F::one()), (18, alpha), (20, beta_c)], t);
-        add_eq(
-            lay.ws_f_off + base + 2,
-            fe((3 * t + 3) as u128).mul(&beta_c).add(&gamma),
-            &[(17, F::one()), (19, alpha)],
-            t,
-        );
+        // rs1
+        let c_rs = next_coeff(&mut p_pow, chi);
+        let c_ws = next_coeff(&mut p_pow, chi);
+        let c_sum = c_rs.add(&c_ws);
+        if c_rs != F::zero() {
+            elems.push((lay.rs_f_off + base, c_rs));
+        }
+        if c_ws != F::zero() {
+            elems.push((lay.ws_f_off + base, c_ws));
+        }
+        const_rhs = const_rhs
+            .add(&c_sum.mul(&gamma))
+            .add(&c_ws.mul(&fe((3 * t + 1) as u128).mul(&beta_c)));
+        if_w[11 * l2 + t] = if_w[11 * l2 + t].add(&c_sum);
+        if_w[12 * l2 + t] = if_w[12 * l2 + t].add(&c_sum.mul(&alpha));
+        if_w[13 * l2 + t] = if_w[13 * l2 + t].add(&c_rs.mul(&beta_c));
+
+        // rs2
+        let c_rs = next_coeff(&mut p_pow, chi);
+        let c_ws = next_coeff(&mut p_pow, chi);
+        let c_sum = c_rs.add(&c_ws);
+        if c_rs != F::zero() {
+            elems.push((lay.rs_f_off + base + 1, c_rs));
+        }
+        if c_ws != F::zero() {
+            elems.push((lay.ws_f_off + base + 1, c_ws));
+        }
+        const_rhs = const_rhs
+            .add(&c_sum.mul(&gamma))
+            .add(&c_ws.mul(&fe((3 * t + 2) as u128).mul(&beta_c)));
+        if_w[14 * l2 + t] = if_w[14 * l2 + t].add(&c_sum);
+        if_w[15 * l2 + t] = if_w[15 * l2 + t].add(&c_sum.mul(&alpha));
+        if_w[16 * l2 + t] = if_w[16 * l2 + t].add(&c_rs.mul(&beta_c));
+
+        // rd
+        let c_rs = next_coeff(&mut p_pow, chi);
+        let c_ws = next_coeff(&mut p_pow, chi);
+        let c_sum = c_rs.add(&c_ws);
+        if c_rs != F::zero() {
+            elems.push((lay.rs_f_off + base + 2, c_rs));
+        }
+        if c_ws != F::zero() {
+            elems.push((lay.ws_f_off + base + 2, c_ws));
+        }
+        const_rhs = const_rhs
+            .add(&c_sum.mul(&gamma))
+            .add(&c_ws.mul(&fe((3 * t + 3) as u128).mul(&beta_c)));
+        if_w[17 * l2 + t] = if_w[17 * l2 + t].add(&c_sum);
+        if_w[18 * l2 + t] = if_w[18 * l2 + t].add(&c_rs.mul(&alpha));
+        if_w[19 * l2 + t] = if_w[19 * l2 + t].add(&c_ws.mul(&alpha));
+        if_w[20 * l2 + t] = if_w[20 * l2 + t].add(&c_rs.mul(&beta_c));
     }
 
     // ROM init & final & cycles
     for (i, &ins) in program.instrs.iter().enumerate() {
         let rom_pc = fe((program.base_pc as u128) + (i as u128) * 4);
         let rom_w = fe(ins.encode_u128());
-        add_eq(
+        add_init_eq(
+            &mut p_pow,
+            chi,
+            &mut elems,
+            &mut const_rhs,
             lay.ws_f_off + lay.rom_init_off + i,
             fp_mem(rom_pc, rom_w, F::zero(), alpha, beta_c, gamma),
-            &[],
-            0,
         );
-        add_eq(
+        add_init_eq(
+            &mut p_pow,
+            chi,
+            &mut elems,
+            &mut const_rhs,
             lay.rs_f_off + lay.rom_init_off + i,
-            fp_mem(rom_pc, rom_w, fe(final_rom_ts[i] as u128), alpha, beta_c, gamma),
-            &[],
-            0,
+            fp_mem(
+                rom_pc,
+                rom_w,
+                fe(final_rom_ts[i] as u128),
+                alpha,
+                beta_c,
+                gamma,
+            ),
         );
     }
     let sh32 = fe(1u128 << 32);
     let alpha_sh32 = alpha.mul(&sh32);
     for t in 0..l2 {
-        add_eq(
-            lay.rs_f_off + lay.rom_cyc_off + t,
-            gamma,
-            &[(0, F::one()), (2, alpha), (3, alpha_sh32), (4, beta_c)],
-            t,
-        );
-        add_eq(
-            lay.ws_f_off + lay.rom_cyc_off + t,
-            fe((t + 1) as u128).mul(&beta_c).add(&gamma),
-            &[(0, F::one()), (2, alpha), (3, alpha_sh32)],
-            t,
-        );
+        let c_rs = next_coeff(&mut p_pow, chi);
+        let c_ws = next_coeff(&mut p_pow, chi);
+        let c_sum = c_rs.add(&c_ws);
+        if c_rs != F::zero() {
+            elems.push((lay.rs_f_off + lay.rom_cyc_off + t, c_rs));
+        }
+        if c_ws != F::zero() {
+            elems.push((lay.ws_f_off + lay.rom_cyc_off + t, c_ws));
+        }
+        const_rhs = const_rhs
+            .add(&c_sum.mul(&gamma))
+            .add(&c_ws.mul(&fe((t + 1) as u128).mul(&beta_c)));
+        if_w[t] = if_w[t].add(&c_sum);
+        if_w[2 * l2 + t] = if_w[2 * l2 + t].add(&c_sum.mul(&alpha));
+        if_w[3 * l2 + t] = if_w[3 * l2 + t].add(&c_sum.mul(&alpha_sh32));
+        if_w[4 * l2 + t] = if_w[4 * l2 + t].add(&c_rs.mul(&beta_c));
     }
 
     // Public RAM init & final
     for (i, &(addr, init_val)) in stmt.public_initial_ram.iter().enumerate() {
         let fin_val = stmt.expected_public_final_ram[i].1;
-        add_eq(
+        add_init_eq(
+            &mut p_pow,
+            chi,
+            &mut elems,
+            &mut const_rhs,
             lay.ws_f_off + lay.ram_init_off + i,
-            fp_mem(fe(addr as u128), fe(init_val as u128), F::zero(), alpha, beta_c, gamma),
-            &[],
-            0,
+            fp_mem(
+                fe(addr as u128),
+                fe(init_val as u128),
+                F::zero(),
+                alpha,
+                beta_c,
+                gamma,
+            ),
         );
-        add_eq(
+        add_init_eq(
+            &mut p_pow,
+            chi,
+            &mut elems,
+            &mut const_rhs,
             lay.rs_f_off + lay.ram_init_off + i,
             fp_mem(
                 fe(addr as u128),
@@ -3449,14 +3562,19 @@ fn build_factor_consistency_claim(
                 beta_c,
                 gamma,
             ),
-            &[],
-            0,
         );
     }
     // Padded slots == 1
     for k in (lay.ram_cyc_off + l2)..m {
-        add_eq(lay.ws_f_off + k, F::one(), &[], 0);
-        add_eq(lay.rs_f_off + k, F::one(), &[], 0);
+        let c_ws = next_coeff(&mut p_pow, chi);
+        if c_ws != F::zero() {
+            elems.push((lay.ws_f_off + k, c_ws));
+        }
+        let c_rs = next_coeff(&mut p_pow, chi);
+        if c_rs != F::zero() {
+            elems.push((lay.rs_f_off + k, c_rs));
+        }
+        const_rhs = const_rhs.add(&c_ws).add(&c_rs);
     }
     // RAM cycles: note `mem_active == 0` zeroes `(addr, old, new, prev_ts)` in BitZ R1CS,
     // and when `mem_active == 1` we want `fp_mem(addr, val, ts)` else `1`.
@@ -3467,27 +3585,23 @@ fn build_factor_consistency_claim(
     // ZERO extra quadratic zerocheck needed!!
     let gamma_p1 = gamma.add(&F::one());
     for t in 0..l2 {
-        add_eq(
-            lay.rs_f_off + lay.ram_cyc_off + t,
-            F::one(),
-            &[
-                (22, F::one()),
-                (23, alpha),
-                (25, beta_c),
-                (21, gamma_p1),
-            ],
-            t,
-        );
-        add_eq(
-            lay.ws_f_off + lay.ram_cyc_off + t,
-            F::one(),
-            &[
-                (22, F::one()),
-                (24, alpha),
-                (21, fe((t + 1) as u128).mul(&beta_c).add(&gamma_p1)),
-            ],
-            t,
-        );
+        let c_rs = next_coeff(&mut p_pow, chi);
+        let c_ws = next_coeff(&mut p_pow, chi);
+        let c_sum = c_rs.add(&c_ws);
+        if c_rs != F::zero() {
+            elems.push((lay.rs_f_off + lay.ram_cyc_off + t, c_rs));
+        }
+        if c_ws != F::zero() {
+            elems.push((lay.ws_f_off + lay.ram_cyc_off + t, c_ws));
+        }
+        const_rhs = const_rhs.add(&c_sum);
+        if_w[22 * l2 + t] = if_w[22 * l2 + t].add(&c_sum);
+        if_w[23 * l2 + t] = if_w[23 * l2 + t].add(&c_rs.mul(&alpha));
+        if_w[24 * l2 + t] = if_w[24 * l2 + t].add(&c_ws.mul(&alpha));
+        if_w[25 * l2 + t] = if_w[25 * l2 + t].add(&c_rs.mul(&beta_c));
+        if_w[21 * l2 + t] = if_w[21 * l2 + t]
+            .add(&c_sum.mul(&gamma_p1))
+            .add(&c_ws.mul(&fe((t + 1) as u128).mul(&beta_c)));
     }
 
     // Subtract interface column weights into the same linear claim!
@@ -3689,18 +3803,34 @@ fn prove_gp_steps(
             let df = fac[2 * i + 1].add(&f0);
             let e0 = eq[2 * i];
             let de = eq[2 * i + 1].add(&e0);
+            let ev2 = e0.add(&mul_x_f(de));
+            let ev3 = ev2.add(&de);
             let h0 = c0.add(&p0.mul(&f0));
+            if dp == F::zero() && df == F::zero() {
+                if dc == F::zero() {
+                    if h0 != F::zero() {
+                        acc[0].add_mul(e0, h0);
+                        acc[1].add_mul(ev2, h0);
+                        acc[2].add_mul(ev3, h0);
+                    }
+                } else {
+                    let h2 = h0.add(&mul_x_f(dc));
+                    let h3 = h2.add(&dc);
+                    acc[0].add_mul(e0, h0);
+                    acc[1].add_mul(ev2, h2);
+                    acc[2].add_mul(ev3, h3);
+                }
+                return;
+            }
 
             let pv2 = p0.add(&mul_x_f(dp));
             let cv2 = c0.add(&mul_x_f(dc));
             let fv2 = f0.add(&mul_x_f(df));
-            let ev2 = e0.add(&mul_x_f(de));
             let h2 = cv2.add(&pv2.mul(&fv2));
 
             let pv3 = pv2.add(&dp);
             let cv3 = cv2.add(&dc);
             let fv3 = fv2.add(&df);
-            let ev3 = ev2.add(&de);
             let h3 = cv3.add(&pv3.mul(&fv3));
 
             acc[0].add_mul(e0, h0);
@@ -3784,20 +3914,22 @@ fn prove_gp_steps(
     for side in 0..2 {
         let p_off = if side == 0 { lay.ws_p_off } else { lay.rs_p_off };
         let f_off = if side == 0 { lay.ws_f_off } else { lay.rs_f_off };
-        for k in 0..m {
-            let er = eq_r[side * m + k];
+        let eq_side = &eq_r[side * m..(side + 1) * m];
+        for (k, &er) in eq_side.iter().enumerate() {
             if k == 0 {
                 prev_const = prev_const.add(&er);
             } else if er != F::zero() {
                 elems.push((p_off + k - 1, er));
             }
-            let ce = c_batch.mul(&er);
-            if ce != F::zero() {
-                elems.push((p_off + k, ce));
-            }
-            let c2e = c2.mul(&er);
-            if c2e != F::zero() {
-                elems.push((f_off + k, c2e));
+            if er != F::zero() {
+                let ce = c_batch.mul(&er);
+                if ce != F::zero() {
+                    elems.push((p_off + k, ce));
+                }
+                let c2e = c2.mul(&er);
+                if c2e != F::zero() {
+                    elems.push((f_off + k, c2e));
+                }
             }
         }
     }
