@@ -587,6 +587,22 @@ fn fold_f(arr: &[F], r: F) -> Vec<F> {
         .collect()
 }
 
+fn fold_f_into(src: &[F], dst: &mut [F], half: usize, one_m: F, r: F) {
+    #[cfg(feature = "parallel")]
+    if half >= 1024 {
+        dst[..half]
+            .par_iter_mut()
+            .zip(src[..2 * half].par_chunks_exact(2))
+            .for_each(|(out, p)| {
+                *out = p[0].mul(&one_m).add(&p[1].mul(&r));
+            });
+        return;
+    }
+    for i in 0..half {
+        dst[i] = src[2 * i].mul(&one_m).add(&src[2 * i + 1].mul(&r));
+    }
+}
+
 // ---------------------------------------------------------------- R1CS Definition (over Z)
 
 #[inline]
@@ -2332,18 +2348,6 @@ fn prove_bitwise_zerocheck(
     let total = n_bits * l2;
     let n_vars = 5 + r2;
 
-    let mut cols: [Vec<F>; 5] = std::array::from_fn(|k| {
-        let row_base = BW_ROWS[k] * 32;
-        let mut v = Vec::with_capacity(total);
-        for b in 0..n_bits {
-            let row = &bits[(row_base + b) * l2..(row_base + b + 1) * l2];
-            for &bit in row {
-                v.push(if bit & 1 == 1 { F::one() } else { F::zero() });
-            }
-        }
-        v
-    });
-
     let lam = chal(fs);
     let lam2 = lam.mul(&lam);
     let tau: Vec<F> = (0..n_vars).map(|_| chal(fs)).collect();
@@ -2354,8 +2358,78 @@ fn prove_bitwise_zerocheck(
     let mut claim = F::zero();
     let mut rounds = Vec::with_capacity(n_vars);
     let mut r_pts = Vec::with_capacity(n_vars);
-    for _ in 0..n_vars {
-        let half = eq.len() / 2;
+
+    // Round 0 directly from packed u8 `bits` (each column's 32 bit-rows are contiguous of length
+    // `total = 32 * l2`, so pair `(2*i, 2*i+1)` works uniformly for both `l2 >= 2` and `l2 == 1`).
+    // Since all 3 bitwise relations hold at every bit position:
+    //   f1(X) = 0, f3(X) = 0 identically (linear with roots at 0, 1),
+    //   f2(X) = (da & db) * X * (X + 1), which equals (da & db) * p2 * p3 at both p2 and p3.
+    let half0 = total / 2;
+    let a_bits = &bits[BW_ROWS[0] * total..(BW_ROWS[0] + 1) * total];
+    let b_bits = &bits[BW_ROWS[1] * total..(BW_ROWS[1] + 1) * total];
+    let eval_pair0 = |i: usize| -> [F; 2] {
+        let da = (a_bits[2 * i] ^ a_bits[2 * i + 1]) & 1;
+        let db = (b_bits[2 * i] ^ b_bits[2 * i + 1]) & 1;
+        if (da & db) != 0 {
+            [eq[2 * i], eq[2 * i + 1]]
+        } else {
+            [F::zero(), F::zero()]
+        }
+    };
+    #[cfg(feature = "parallel")]
+    let acc_e = if half0 >= 512 {
+        (0..half0).into_par_iter().map(eval_pair0).reduce(
+            || [F::zero(); 2],
+            |x, y| [x[0].add(&y[0]), x[1].add(&y[1])],
+        )
+    } else {
+        (0..half0).map(eval_pair0).fold(
+            [F::zero(); 2],
+            |x, y| [x[0].add(&y[0]), x[1].add(&y[1])],
+        )
+    };
+    #[cfg(not(feature = "parallel"))]
+    let acc_e = (0..half0).map(eval_pair0).fold(
+        [F::zero(); 2],
+        |x, y| [x[0].add(&y[0]), x[1].add(&y[1])],
+    );
+    let acc_de = acc_e[0].add(&acc_e[1]);
+    let scale0 = lam.mul(&p2.mul(&p3));
+    let g2 = acc_e[0].add(&acc_de.mul(&p2)).mul(&scale0);
+    let g3 = acc_e[0].add(&acc_de.mul(&p3)).mul(&scale0);
+    let g0_round = [F::zero(), F::zero(), g2, g3];
+    debug_assert_eq!(g0_round[0].add(&g0_round[1]), claim);
+    absorb_f(fs, b"bitz-vm-bw-round", &g0_round);
+    let r0 = chal(fs);
+    claim = interpolate_deg3_f(&g0_round, r0);
+    rounds.push(g0_round.map(val));
+    r_pts.push(r0);
+
+    // Fold `bits` directly into `half0`-sized `cols` without allocating full-size `Vec<F>`s.
+    let one_m0 = F::one().add(&r0);
+    let lut0 = [F::zero(), r0, one_m0, F::one()];
+    let mut cols: [Vec<F>; 5] = std::array::from_fn(|k| {
+        let slice = &bits[BW_ROWS[k] * total..(BW_ROWS[k] + 1) * total];
+        #[cfg(feature = "parallel")]
+        if half0 >= 1024 {
+            return slice
+                .par_chunks_exact(2)
+                .map(|p| lut0[(((p[0] & 1) << 1) | (p[1] & 1)) as usize])
+                .collect();
+        }
+        slice
+            .chunks_exact(2)
+            .map(|p| lut0[(((p[0] & 1) << 1) | (p[1] & 1)) as usize])
+            .collect()
+    });
+    let mut eq_next = vec![F::zero(); half0];
+    fold_f_into(&eq, &mut eq_next, half0, one_m0, r0);
+    std::mem::swap(&mut eq, &mut eq_next);
+    let mut cur_len = half0;
+    let mut col_scratch = vec![F::zero(); half0 / 2];
+
+    for _ in 1..n_vars {
+        let half = cur_len / 2;
         let eval_pair = |i: usize| -> [F; 3] {
             let a0 = cols[0][2 * i];
             let da = cols[0][2 * i + 1].add(&a0);
@@ -2422,10 +2496,14 @@ fn prove_bitwise_zerocheck(
         claim = interpolate_deg3_f(&g, rj);
         rounds.push(g.map(val));
         r_pts.push(rj);
+        let one_m = F::one().add(&rj);
         for c in &mut cols {
-            *c = fold_f(c, rj);
+            fold_f_into(c, &mut col_scratch, half, one_m, rj);
+            std::mem::swap(c, &mut col_scratch);
         }
-        eq = fold_f(&eq, rj);
+        fold_f_into(&eq, &mut eq_next, half, one_m, rj);
+        std::mem::swap(&mut eq, &mut eq_next);
+        cur_len = half;
     }
 
     let evals = [cols[0][0], cols[1][0], cols[2][0], cols[3][0], cols[4][0]];

@@ -148,26 +148,44 @@ fn interp_deg3_q(evals: &[u64; 4], r: u64, q: u64) -> u64 {
     out
 }
 
-fn fold_q_fast(arr: &[u64], r: u64, fm: &FastMod64) -> Vec<u64> {
-    let one_m = fm.sub(1, r);
+fn fold_q_into(src: &[u64], dst: &mut [u64], half: usize, one_m: u64, r: u64, fm: &FastMod64) {
     #[cfg(feature = "parallel")]
-    if arr.len() / 2 >= 2048 {
-        return arr
-            .par_chunks_exact(2)
-            .map(|p| fm.add(fm.mul(p[0], one_m), fm.mul(p[1], r)))
-            .collect();
+    if half >= 2048 {
+        dst[..half]
+            .par_iter_mut()
+            .zip(src[..2 * half].par_chunks_exact(2))
+            .for_each(|(out, p)| {
+                *out = fm.add(fm.mul(p[0], one_m), fm.mul(p[1], r));
+            });
+        return;
     }
-    arr.chunks_exact(2)
-        .map(|p| fm.add(fm.mul(p[0], one_m), fm.mul(p[1], r)))
-        .collect()
+    for i in 0..half {
+        dst[i] = fm.add(fm.mul(src[2 * i], one_m), fm.mul(src[2 * i + 1], r));
+    }
 }
 
-fn eval_lc_fast(const_mod: u64, lc: &[(usize, u64)], lane_f: impl Fn(usize) -> u64, fm: &FastMod64) -> u64 {
-    let mut acc = const_mod;
+#[inline]
+fn eval_lc_fast(
+    const_mod: u64,
+    lc: &[(usize, u64)],
+    lane_f: impl Fn(usize) -> u64,
+    fm: &FastMod64,
+) -> u64 {
+    let q = fm.q;
+    let q128 = q as u128;
+    let mut acc = const_mod as u128;
     for &(var, c) in lc {
-        acc = fm.add(acc, fm.mul(c, lane_f(var)));
+        let fv = lane_f(var);
+        let fv_mod = if fv < q { fv } else { fv % q };
+        let prod = (c as u128) * (fv_mod as u128);
+        let (sum, ov) = acc.overflowing_add(prod);
+        if ov {
+            acc = (acc % q128) + (prod % q128);
+        } else {
+            acc = sum;
+        }
     }
-    acc
+    fm.reduce_u128(acc)
 }
 
 fn mle_slice_q(vals: &[u64], eq_lane: &[u64], q: u64) -> u64 {
@@ -361,9 +379,9 @@ impl IntegerR1cs {
             let lb: Vec<(usize, u64)> = row.b.iter().map(|&(v, k)| (v, i128_to_mod(k, q))).collect();
             let lc: Vec<(usize, u64)> = row.c.iter().map(|&(v, k)| (v, i128_to_mod(k, q))).collect();
             for c in 0..l2 {
-                let a = eval_lc_fast(ca, &la, |v| fm.reduce_u64(f[v * l2 + c]), &fm);
-                let b = eval_lc_fast(cb, &lb, |v| fm.reduce_u64(f[v * l2 + c]), &fm);
-                let cv = eval_lc_fast(cc, &lc, |v| fm.reduce_u64(f[v * l2 + c]), &fm);
+                let a = eval_lc_fast(ca, &la, |v| f[v * l2 + c], &fm);
+                let b = eval_lc_fast(cb, &lb, |v| f[v * l2 + c], &fm);
+                let cv = eval_lc_fast(cc, &lc, |v| f[v * l2 + c], &fm);
                 if fm.mul(a, b) != cv {
                     return Err(BitzError::InvalidParams(format!(
                         "constraint {r} unsatisfied in lane {c} (mod {q})"
@@ -436,52 +454,113 @@ impl IntegerR1cs {
         let mut rounds = Vec::with_capacity(n_vars);
         let mut r_pts = Vec::with_capacity(n_vars);
 
-        for _ in 0..n_vars {
-            let half = eq.len() / 2;
-            let eval_pair = |i: usize| -> [u64; 3] {
-                let a0 = az[2 * i];
-                let a1 = az[2 * i + 1];
-                let b0 = bz[2 * i];
-                let b1 = bz[2 * i + 1];
-                let c0 = cz[2 * i];
-                let c1 = cz[2 * i + 1];
-                let e0 = eq[2 * i];
-                let e1 = eq[2 * i + 1];
-                let da = fm.sub(a1, a0);
-                let db = fm.sub(b1, b0);
-                let dc = fm.sub(c1, c0);
-                let de = fm.sub(e1, e0);
-                let t0 = fm.mul(e0, fm.sub(fm.mul(a0, b0), c0));
-                let a2 = fm.add(a1, da);
-                let b2 = fm.add(b1, db);
-                let c2 = fm.add(c1, dc);
-                let e2 = fm.add(e1, de);
-                let t2 = fm.mul(e2, fm.sub(fm.mul(a2, b2), c2));
-                let a3 = fm.add(a2, da);
-                let b3 = fm.add(b2, db);
-                let c3 = fm.add(c2, dc);
-                let e3 = fm.add(e2, de);
-                let t3 = fm.mul(e3, fm.sub(fm.mul(a3, b3), c3));
-                [t0, t2, t3]
-            };
-            #[cfg(feature = "parallel")]
-            let acc3 = if half >= 1024 {
-                (0..half).into_par_iter().map(eval_pair).reduce(
-                    || [0u64; 3],
-                    |x, y| [fm.add(x[0], y[0]), fm.add(x[1], y[1]), fm.add(x[2], y[2])],
-                )
+        let active_c = num_rows + self.public_bindings.len();
+        let mut active_len = active_c * l2;
+        let max_half = eq.len() / 2;
+        let mut az_next = vec![0u64; max_half];
+        let mut bz_next = vec![0u64; max_half];
+        let mut cz_next = vec![0u64; max_half];
+        let mut eq_next = vec![0u64; max_half];
+        let mut cur_len = eq.len();
+
+        for round in 0..n_vars {
+            let half = cur_len / 2;
+            if round >= log_l && (active_len & 1) == 1 && active_len < cur_len {
+                az[active_len] = 0;
+                bz[active_len] = 0;
+                cz[active_len] = 0;
+            }
+            let active_pairs = active_len.div_ceil(2);
+
+            let evals = if round == 0 {
+                // On round 0, az[i] * bz[i] == cz[i] for every i, so P_i(X) = da * db * X * (X - 1):
+                // P(0) = 0, P(1) = 0, P(2) = 2 * da * db, P(3) = 6 * da * db.
+                let eval_pair0 = |i: usize| -> [u64; 2] {
+                    let a0 = az[2 * i];
+                    let a1 = az[2 * i + 1];
+                    let da = fm.sub(a1, a0);
+                    if da == 0 {
+                        return [0, 0];
+                    }
+                    let b0 = bz[2 * i];
+                    let b1 = bz[2 * i + 1];
+                    let db = fm.sub(b1, b0);
+                    if db == 0 {
+                        return [0, 0];
+                    }
+                    let d = fm.mul(da, db);
+                    let e0 = eq[2 * i];
+                    let e1 = eq[2 * i + 1];
+                    let de = fm.sub(e1, e0);
+                    let e2 = fm.add(e1, de);
+                    let e3 = fm.add(e2, de);
+                    [fm.mul(e2, d), fm.mul(e3, d)]
+                };
+                #[cfg(feature = "parallel")]
+                let acc2 = if active_pairs >= 1024 {
+                    (0..active_pairs).into_par_iter().map(eval_pair0).reduce(
+                        || [0u64; 2],
+                        |x, y| [fm.add(x[0], y[0]), fm.add(x[1], y[1])],
+                    )
+                } else {
+                    (0..active_pairs).map(eval_pair0).fold(
+                        [0u64; 2],
+                        |x, y| [fm.add(x[0], y[0]), fm.add(x[1], y[1])],
+                    )
+                };
+                #[cfg(not(feature = "parallel"))]
+                let acc2 = (0..active_pairs).map(eval_pair0).fold(
+                    [0u64; 2],
+                    |x, y| [fm.add(x[0], y[0]), fm.add(x[1], y[1])],
+                );
+                [0u64, 0u64, mod_mul(2, acc2[0], q), mod_mul(6, acc2[1], q)]
             } else {
-                (0..half).map(eval_pair).fold(
+                let eval_pair = |i: usize| -> [u64; 3] {
+                    let a0 = az[2 * i];
+                    let a1 = az[2 * i + 1];
+                    let b0 = bz[2 * i];
+                    let b1 = bz[2 * i + 1];
+                    let c0 = cz[2 * i];
+                    let c1 = cz[2 * i + 1];
+                    let e0 = eq[2 * i];
+                    let e1 = eq[2 * i + 1];
+                    let da = fm.sub(a1, a0);
+                    let db = fm.sub(b1, b0);
+                    let dc = fm.sub(c1, c0);
+                    let de = fm.sub(e1, e0);
+                    let t0 = fm.mul(e0, fm.sub(fm.mul(a0, b0), c0));
+                    let a2 = fm.add(a1, da);
+                    let b2 = fm.add(b1, db);
+                    let c2 = fm.add(c1, dc);
+                    let e2 = fm.add(e1, de);
+                    let t2 = fm.mul(e2, fm.sub(fm.mul(a2, b2), c2));
+                    let a3 = fm.add(a2, da);
+                    let b3 = fm.add(b2, db);
+                    let c3 = fm.add(c2, dc);
+                    let e3 = fm.add(e2, de);
+                    let t3 = fm.mul(e3, fm.sub(fm.mul(a3, b3), c3));
+                    [t0, t2, t3]
+                };
+                #[cfg(feature = "parallel")]
+                let acc3 = if active_pairs >= 1024 {
+                    (0..active_pairs).into_par_iter().map(eval_pair).reduce(
+                        || [0u64; 3],
+                        |x, y| [fm.add(x[0], y[0]), fm.add(x[1], y[1]), fm.add(x[2], y[2])],
+                    )
+                } else {
+                    (0..active_pairs).map(eval_pair).fold(
+                        [0u64; 3],
+                        |x, y| [fm.add(x[0], y[0]), fm.add(x[1], y[1]), fm.add(x[2], y[2])],
+                    )
+                };
+                #[cfg(not(feature = "parallel"))]
+                let acc3 = (0..active_pairs).map(eval_pair).fold(
                     [0u64; 3],
                     |x, y| [fm.add(x[0], y[0]), fm.add(x[1], y[1]), fm.add(x[2], y[2])],
-                )
+                );
+                [acc3[0], fm.sub(claim, acc3[0]), acc3[1], acc3[2]]
             };
-            #[cfg(not(feature = "parallel"))]
-            let acc3 = (0..half).map(eval_pair).fold(
-                [0u64; 3],
-                |x, y| [fm.add(x[0], y[0]), fm.add(x[1], y[1]), fm.add(x[2], y[2])],
-            );
-            let evals = [acc3[0], fm.sub(claim, acc3[0]), acc3[1], acc3[2]];
+
             debug_assert_eq!(fm.add(evals[0], evals[1]), claim);
             for &ev in &evals {
                 fs.absorb(b"sc-round", &ev.to_le_bytes());
@@ -491,10 +570,17 @@ impl IntegerR1cs {
             rounds.push(evals);
             r_pts.push(rj);
 
-            az = fold_q_fast(&az, rj, &fm);
-            bz = fold_q_fast(&bz, rj, &fm);
-            cz = fold_q_fast(&cz, rj, &fm);
-            eq = fold_q_fast(&eq, rj, &fm);
+            let one_m = fm.sub(1, rj);
+            fold_q_into(&az, &mut az_next, active_pairs, one_m, rj, &fm);
+            fold_q_into(&bz, &mut bz_next, active_pairs, one_m, rj, &fm);
+            fold_q_into(&cz, &mut cz_next, active_pairs, one_m, rj, &fm);
+            fold_q_into(&eq, &mut eq_next, half, one_m, rj, &fm);
+            std::mem::swap(&mut az, &mut az_next);
+            std::mem::swap(&mut bz, &mut bz_next);
+            std::mem::swap(&mut cz, &mut cz_next);
+            std::mem::swap(&mut eq, &mut eq_next);
+            cur_len = half;
+            active_len = active_pairs;
         }
 
         let a_val = az[0];

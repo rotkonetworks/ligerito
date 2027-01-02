@@ -168,6 +168,25 @@ impl FastMod64 {
             x % self.q
         }
     }
+
+    /// Safely reduce an arbitrary `u128` into `[0, q)`, using Barrett reduction when in range.
+    #[inline(always)]
+    pub fn reduce_u128(&self, x: u128) -> u64 {
+        let q128 = self.q as u128;
+        if x < q128 {
+            return x as u64;
+        }
+        if self.use_barrett && (x >> (2 * self.shift)) == 0 {
+            let q_est = ((x >> self.shift) * self.mu) >> self.shift;
+            let mut rem = x - q_est * q128;
+            while rem >= q128 {
+                rem -= q128;
+            }
+            rem as u64
+        } else {
+            (x % q128) as u64
+        }
+    }
 }
 
 /// Deterministically sample a prime `q` from `seed` with `q <= max_q`, preferring `[2^61, min(2^62, max_q)]`.
@@ -230,6 +249,10 @@ mod tests {
                 assert_eq!(fm.mul(a, b), mod_mul(a, b, q));
                 let raw = next();
                 assert_eq!(fm.reduce_u64(raw), raw % q);
+                let wide = ((raw as u128) << 64) | (next() as u128);
+                assert_eq!(fm.reduce_u128(wide), (wide % (q as u128)) as u64);
+                let prod_acc = (a as u128) * (b as u128) + (raw % q) as u128;
+                assert_eq!(fm.reduce_u128(prod_acc), (prod_acc % (q as u128)) as u64);
             }
         }
     }
