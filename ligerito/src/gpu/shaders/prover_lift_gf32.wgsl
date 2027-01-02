@@ -34,7 +34,7 @@ fn partial_eval_lift_gf32_to_gf128(
 ) {
     let linear_wg = wg_id.y * num_wg.x + wg_id.x;
     let row = linear_wg * 256u + local_id.x;
-    let active = row < params.num_rows;
+    let is_active = row < params.num_rows;
     let base = row * params.num_cols;
 
     var acc_lo = vec4<u32>(0u);
@@ -47,7 +47,7 @@ fn partial_eval_lift_gf32_to_gf128(
         }
         workgroupBarrier();
 
-        if (active) {
+        if (is_active) {
             let tile_base = base + tile_start;
             for (var t: u32 = 0u; t < tile_len; t = t + 1u) {
                 let lifted = embed_gf32_to_gf128(raw_poly[tile_base + t]);
@@ -59,7 +59,7 @@ fn partial_eval_lift_gf32_to_gf128(
         workgroupBarrier();
     }
 
-    if (active) {
+    if (is_active) {
         out_v[row] = gf128_reduce_256(U256(acc_lo, acc_hi));
     }
 }

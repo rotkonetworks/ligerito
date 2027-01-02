@@ -139,15 +139,6 @@ webgpu-wasm = [
     "web-sys",
 ]
 
-# PolkaVM integration - not available in published crate
-# Use polkavm-pcvm crate separately for PolkaVM integration
-# polkavm-integration = [
-#     "std",
-#     "prover",
-#     "polkavm",
-#     "polkavm-common",
-# ]
-
 # CLI binary support - includes ALL features for maximum capability
 # Why hold back? Users want the full power!
 cli = [
@@ -193,11 +184,6 @@ sp-io = { version = "38.0.0", default-features = false, optional = true }
 ligerito-reed-solomon = { version = "0.11.0", path = "../ligerito-reed-solomon", optional = true, default-features = false }
 rand = { workspace = true, optional = true }
 rand_chacha = { workspace = true, optional = true }
-
-# PolkaVM integration (optional)
-# Not included in published crate - use polkavm-pcvm crate separately
-# polkavm = { version = "0.9", optional = true }
-# polkavm-common = { version = "0.9", optional = true }
 
 # Parallel processing (std only)
 rayon = { workspace = true, optional = true }

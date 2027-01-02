@@ -32,7 +32,7 @@ fn induce_and_glue_basis_gf128(
     let j_hi = linear_wg;
     let lid = local_id.x;
     let j = (j_hi << 8u) | lid;
-    let active = j < params.basis_len;
+    let is_active = j < params.basis_len;
     let lo_bits = min(params.log_dim, 8u);
 
     var sum = vec4<u32>(0u);
@@ -68,7 +68,7 @@ fn induce_and_glue_basis_gf128(
 
         workgroupBarrier();
 
-        if (active) {
+        if (is_active) {
             for (var qi: u32 = 0u; qi < tile_q; qi = qi + 1u) {
                 var term = sh_pref[qi];
                 let lo_base = qi * 8u;
@@ -84,7 +84,7 @@ fn induce_and_glue_basis_gf128(
         workgroupBarrier();
     }
 
-    if (active) {
+    if (is_active) {
         if (params.glue_mode == 0u) {
             basis[j] = sum;
         } else {
