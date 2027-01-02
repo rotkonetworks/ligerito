@@ -2,7 +2,7 @@ use crate::{
     data_structures::finalize,
     eval_proof::{
         absorb_claims, absorb_linear_claims, compute_batched_eq, EvalClaim, EvalSumcheckRound,
-        LinearClaim,
+        LinearClaim, LinearClaimForm,
     },
     ligero::ligero_commit,
     sumcheck_polys::{fold_lsb_in_place, product_round_coeffs},
@@ -58,6 +58,321 @@ fn product_sumcheck_round<U: BinaryFieldElement>(
     fold_lsb_in_place(f, r);
     fold_lsb_in_place(g, r);
     (coeffs, r)
+}
+
+/// Fused initial linear-claim sumcheck + `partial_eval_lift` over the first `k` lsb variables.
+///
+/// Materializes the batched claim weight vector `Q` directly into a flat buffer by
+/// `LinearClaimForm` variant, runs round 0 directly from `poly: &[T]` lifted in registers,
+/// and folds `poly` alongside `Q` across all `k` rounds so the returned `v_cur` is already
+/// `partial_eval_lift(poly, &rho)` with zero redundant lift pass.
+pub(crate) fn eval_claims_sumcheck_and_lift<T, U>(
+    poly: &[T],
+    k: usize,
+    claims: &[LinearClaim<U>],
+    fs: &mut impl Transcript,
+) -> (Vec<U>, Vec<EvalSumcheckRound<U>>, Vec<U>, Vec<U>)
+where
+    T: BinaryFieldElement + Send + Sync,
+    U: BinaryFieldElement + Send + Sync + From<T>,
+{
+    let alphas: Vec<U> = (0..claims.len()).map(|_| fs.get_challenge()).collect();
+    let mut q_mat = vec![U::zero(); poly.len()];
+
+    for (claim, &alpha) in claims.iter().zip(alphas.iter()) {
+        if alpha == U::zero() {
+            continue;
+        }
+        match &claim.form {
+            LinearClaimForm::OuterProduct { row_w, col_w, .. } => {
+                let cols = col_w.len();
+                if cols == 0 || row_w.is_empty() {
+                    continue;
+                }
+                let col_scaled: Vec<U> = col_w.iter().map(|cw| alpha.mul(cw)).collect();
+                if !col_scaled.iter().any(|&c| c != U::zero()) {
+                    continue;
+                }
+                let fill_row = |(q_row, &rw): (&mut [U], &U)| {
+                    if rw == U::zero() {
+                        return;
+                    }
+                    for (dst, &cs) in q_row.iter_mut().zip(col_scaled.iter()) {
+                        if cs != U::zero() {
+                            *dst = dst.add(&rw.mul(&cs));
+                        }
+                    }
+                };
+                #[cfg(feature = "parallel")]
+                if row_w.len() >= 8 && row_w.len().saturating_mul(cols) >= 4096 {
+                    q_mat
+                        .par_chunks_exact_mut(cols)
+                        .zip(row_w.par_iter())
+                        .for_each(fill_row);
+                } else {
+                    q_mat
+                        .chunks_exact_mut(cols)
+                        .zip(row_w.iter())
+                        .for_each(fill_row);
+                }
+                #[cfg(not(feature = "parallel"))]
+                {
+                    q_mat
+                        .chunks_exact_mut(cols)
+                        .zip(row_w.iter())
+                        .for_each(fill_row);
+                }
+            }
+            LinearClaimForm::Elem4Outer {
+                base_elem,
+                row_w,
+                col_w,
+                basis,
+                ..
+            } => {
+                let cols = col_w.len();
+                if cols == 0 || row_w.is_empty() {
+                    continue;
+                }
+                let basis_a: [U; 4] = [
+                    alpha.mul(&basis[0]),
+                    alpha.mul(&basis[1]),
+                    alpha.mul(&basis[2]),
+                    alpha.mul(&basis[3]),
+                ];
+                if basis_a.iter().all(|&b| b == U::zero()) {
+                    continue;
+                }
+                let row_stride = cols * 4;
+                let start = base_elem * 4;
+                let end = start + row_w.len() * row_stride;
+                let fill_row = |(q_row, &rw): (&mut [U], &U)| {
+                    if rw == U::zero() {
+                        return;
+                    }
+                    for (t, &cw) in col_w.iter().enumerate() {
+                        if cw == U::zero() {
+                            continue;
+                        }
+                        let coeff = rw.mul(&cw);
+                        let base = t * 4;
+                        for d in 0..4 {
+                            if basis_a[d] != U::zero() {
+                                q_row[base + d] = q_row[base + d].add(&coeff.mul(&basis_a[d]));
+                            }
+                        }
+                    }
+                };
+                #[cfg(feature = "parallel")]
+                if row_w.len() >= 8 && row_w.len().saturating_mul(row_stride) >= 4096 {
+                    q_mat[start..end]
+                        .par_chunks_exact_mut(row_stride)
+                        .zip(row_w.par_iter())
+                        .for_each(fill_row);
+                } else {
+                    q_mat[start..end]
+                        .chunks_exact_mut(row_stride)
+                        .zip(row_w.iter())
+                        .for_each(fill_row);
+                }
+                #[cfg(not(feature = "parallel"))]
+                {
+                    q_mat[start..end]
+                        .chunks_exact_mut(row_stride)
+                        .zip(row_w.iter())
+                        .for_each(fill_row);
+                }
+            }
+            LinearClaimForm::Elem4Sparse { elems, basis } => {
+                let basis_a: [U; 4] = [
+                    alpha.mul(&basis[0]),
+                    alpha.mul(&basis[1]),
+                    alpha.mul(&basis[2]),
+                    alpha.mul(&basis[3]),
+                ];
+                if basis_a.iter().all(|&b| b == U::zero()) {
+                    continue;
+                }
+                for &(elem_idx, coeff) in elems {
+                    if coeff == U::zero() {
+                        continue;
+                    }
+                    let base = elem_idx * 4;
+                    for d in 0..4 {
+                        if basis_a[d] != U::zero() {
+                            q_mat[base + d] = q_mat[base + d].add(&coeff.mul(&basis_a[d]));
+                        }
+                    }
+                }
+            }
+            LinearClaimForm::Sparse(weights) => {
+                for &(idx, w) in weights {
+                    if w != U::zero() {
+                        q_mat[idx] = q_mat[idx].add(&alpha.mul(&w));
+                    }
+                }
+            }
+        }
+    }
+
+    if k == 0 {
+        #[cfg(feature = "parallel")]
+        let v_lifted: Vec<U> = poly.par_iter().map(|&x| U::from(x)).collect();
+        #[cfg(not(feature = "parallel"))]
+        let v_lifted: Vec<U> = poly.iter().map(|&x| U::from(x)).collect();
+        return (Vec::new(), Vec::new(), v_lifted, q_mat);
+    }
+
+    let mut rho = Vec::with_capacity(k);
+    let mut eval_rounds = Vec::with_capacity(k);
+
+    // Round 0: fused directly from `poly: &[T]` lifted in registers and `q_mat`.
+    let round0_pair = |acc: (U, U, U), (vp, qp): (&[T], &[U])| {
+        let q0 = qp[0];
+        let q1 = qp[1];
+        if q0 == U::zero() && q1 == U::zero() {
+            return acc;
+        }
+        let v0 = U::from(vp[0]);
+        let v1 = U::from(vp[1]);
+        (
+            acc.0.add(&v0.mul(&q0)),
+            acc.1.add(&v1.mul(&q1)),
+            acc.2.add(&v1.add(&v0).mul(&q1.add(&q0))),
+        )
+    };
+    #[cfg(feature = "parallel")]
+    let (s0, s1, s2) = if poly.len() >= 4096 {
+        poly.par_chunks_exact(2)
+            .zip(q_mat.par_chunks_exact(2))
+            .fold(|| (U::zero(), U::zero(), U::zero()), round0_pair)
+            .reduce(
+                || (U::zero(), U::zero(), U::zero()),
+                |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
+            )
+    } else {
+        poly.chunks_exact(2)
+            .zip(q_mat.chunks_exact(2))
+            .fold((U::zero(), U::zero(), U::zero()), round0_pair)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let (s0, s1, s2) = poly
+        .chunks_exact(2)
+        .zip(q_mat.chunks_exact(2))
+        .fold((U::zero(), U::zero(), U::zero()), round0_pair);
+
+    fs.absorb_elem(s0);
+    fs.absorb_elem(s1);
+    fs.absorb_elem(s2);
+    let r0 = fs.get_challenge::<U>();
+    eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
+    rho.push(r0);
+
+    let fold_v0 = |vp: &[T]| {
+        let v0 = U::from(vp[0]);
+        let v1 = U::from(vp[1]);
+        v0.add(&r0.mul(&v1.add(&v0)))
+    };
+    let fold_q0 = |qp: &[U]| {
+        let p0 = qp[0];
+        let p1 = qp[1];
+        if p0 == p1 {
+            p0
+        } else {
+            p0.add(&r0.mul(&p1.add(&p0)))
+        }
+    };
+    #[cfg(feature = "parallel")]
+    let (mut v_cur, mut q_cur): (Vec<U>, Vec<U>) = if poly.len() >= 4096 {
+        (
+            poly.par_chunks_exact(2).map(fold_v0).collect(),
+            q_mat.par_chunks_exact(2).map(fold_q0).collect(),
+        )
+    } else {
+        (
+            poly.chunks_exact(2).map(fold_v0).collect(),
+            q_mat.chunks_exact(2).map(fold_q0).collect(),
+        )
+    };
+    #[cfg(not(feature = "parallel"))]
+    let (mut v_cur, mut q_cur): (Vec<U>, Vec<U>) = (
+        poly.chunks_exact(2).map(fold_v0).collect(),
+        q_mat.chunks_exact(2).map(fold_q0).collect(),
+    );
+    drop(q_mat);
+
+    for _ in 1..k {
+        let round_pair = |acc: (U, U, U), (vp, qp): (&[U], &[U])| {
+            let q0 = qp[0];
+            let q1 = qp[1];
+            if q0 == U::zero() && q1 == U::zero() {
+                return acc;
+            }
+            let v0 = vp[0];
+            let v1 = vp[1];
+            (
+                acc.0.add(&v0.mul(&q0)),
+                acc.1.add(&v1.mul(&q1)),
+                acc.2.add(&v1.add(&v0).mul(&q1.add(&q0))),
+            )
+        };
+        #[cfg(feature = "parallel")]
+        let (s0, s1, s2) = if v_cur.len() >= 4096 {
+            v_cur
+                .par_chunks_exact(2)
+                .zip(q_cur.par_chunks_exact(2))
+                .fold(|| (U::zero(), U::zero(), U::zero()), round_pair)
+                .reduce(
+                    || (U::zero(), U::zero(), U::zero()),
+                    |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
+                )
+        } else {
+            v_cur
+                .chunks_exact(2)
+                .zip(q_cur.chunks_exact(2))
+                .fold((U::zero(), U::zero(), U::zero()), round_pair)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let (s0, s1, s2) = v_cur
+            .chunks_exact(2)
+            .zip(q_cur.chunks_exact(2))
+            .fold((U::zero(), U::zero(), U::zero()), round_pair);
+
+        fs.absorb_elem(s0);
+        fs.absorb_elem(s1);
+        fs.absorb_elem(s2);
+        let r = fs.get_challenge::<U>();
+        eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
+        rho.push(r);
+
+        #[cfg(feature = "parallel")]
+        if v_cur.len() >= 8192 {
+            v_cur = v_cur
+                .par_chunks_exact(2)
+                .map(|p| p[0].add(&r.mul(&p[1].add(&p[0]))))
+                .collect();
+            q_cur = q_cur
+                .par_chunks_exact(2)
+                .map(|p| {
+                    if p[0] == p[1] {
+                        p[0]
+                    } else {
+                        p[0].add(&r.mul(&p[1].add(&p[0])))
+                    }
+                })
+                .collect();
+        } else {
+            fold_lsb_in_place(&mut v_cur, r);
+            fold_lsb_in_place(&mut q_cur, r);
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            fold_lsb_in_place(&mut v_cur, r);
+            fold_lsb_in_place(&mut q_cur, r);
+        }
+    }
+
+    (rho, eval_rounds, v_cur, q_cur)
 }
 
 /// The Ligerito prover.
@@ -413,98 +728,15 @@ where
     let mut proof = LigeritoProof::<T, U>::new();
     proof.initial_ligero_cm = Some(cm_0);
 
-    let mut eval_rounds = Vec::new();
-    let (mut v, rho_0, eval_residual): (Vec<U>, Vec<U>, _) = if claims.is_empty() {
-        let rho: Vec<U> = (0..config.initial_k).map(|_| fs.get_challenge()).collect();
-        (partial_eval_lift(poly, &rho), rho, None)
-    } else {
-        let alphas: Vec<U> = (0..claims.len()).map(|_| fs.get_challenge()).collect();
-        let k = config.initial_k;
-        let row_width = 1usize << k;
-        let col_mask = row_width - 1;
-        let num_rows = poly.len() >> k;
-
-        let mut row_slot: Vec<Option<usize>> = vec![None; num_rows];
-        let mut active_rows: Vec<(usize, Vec<U>, Vec<U>)> = Vec::new();
-        for (claim, &alpha) in claims.iter().zip(alphas.iter()) {
-            claim.for_each_weight(|idx, w| {
-                let contrib = alpha.mul(&w);
-                let row_idx = idx >> k;
-                let col_idx = idx & col_mask;
-                if let Some(pos) = row_slot[row_idx] {
-                    active_rows[pos].2[col_idx] = active_rows[pos].2[col_idx].add(&contrib);
-                } else {
-                    let start = row_idx << k;
-                    let v_row: Vec<U> = poly[start..start + row_width]
-                        .iter()
-                        .map(|&x| U::from(x))
-                        .collect();
-                    let mut q_row = vec![U::zero(); row_width];
-                    q_row[col_idx] = contrib;
-                    row_slot[row_idx] = Some(active_rows.len());
-                    active_rows.push((row_idx, v_row, q_row));
-                }
-            });
-        }
-
-        let mut rho = Vec::with_capacity(k);
-        for _ in 0..k {
-            #[cfg(feature = "parallel")]
-            let (s0, s1, s2) = if active_rows.len() >= 16 {
-                active_rows
-                    .par_iter()
-                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
-                    .reduce(
-                        || (U::zero(), U::zero(), U::zero()),
-                        |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
-                    )
-            } else {
-                active_rows
-                    .iter()
-                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
-                    .fold((U::zero(), U::zero(), U::zero()), |a, b| {
-                        (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
-                    })
-            };
-            #[cfg(not(feature = "parallel"))]
-            let (s0, s1, s2) = active_rows
-                .iter()
-                .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
-                .fold((U::zero(), U::zero(), U::zero()), |a, b| {
-                    (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
-                });
-            fs.absorb_elem(s0);
-            fs.absorb_elem(s1);
-            fs.absorb_elem(s2);
-            let r = fs.get_challenge::<U>();
-            eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
-            rho.push(r);
-            #[cfg(feature = "parallel")]
-            if active_rows.len() >= 16 {
-                active_rows.par_iter_mut().for_each(|(_, v_row, q_row)| {
-                    fold_lsb_in_place(v_row, r);
-                    fold_lsb_in_place(q_row, r);
-                });
-            } else {
-                for (_, v_row, q_row) in &mut active_rows {
-                    fold_lsb_in_place(v_row, r);
-                    fold_lsb_in_place(q_row, r);
-                }
-            }
-            #[cfg(not(feature = "parallel"))]
-            for (_, v_row, q_row) in &mut active_rows {
-                fold_lsb_in_place(v_row, r);
-                fold_lsb_in_place(q_row, r);
-            }
-        }
-
-        let mut q_residual = vec![U::zero(); num_rows];
-        for (row_idx, _, q_row) in active_rows {
-            q_residual[row_idx] = q_row[0];
-        }
-        let v = partial_eval_lift(poly, &rho);
-        (v, rho, Some(q_residual))
-    };
+    let (mut v, rho_0, eval_rounds, eval_residual): (Vec<U>, Vec<U>, Vec<EvalSumcheckRound<U>>, _) =
+        if claims.is_empty() {
+            let rho: Vec<U> = (0..config.initial_k).map(|_| fs.get_challenge()).collect();
+            (partial_eval_lift(poly, &rho), rho, Vec::new(), None)
+        } else {
+            let (rho, rounds, v, q_residual) =
+                eval_claims_sumcheck_and_lift(poly, config.initial_k, &claims, &mut fs);
+            (v, rho, rounds, Some(q_residual))
+        };
 
     let wtns_1 = ligero_commit(
         &v,
@@ -668,99 +900,16 @@ where
     proof.initial_ligero_cm = Some(cm_0);
     let mut grind_nonces = Vec::with_capacity(config.recursive_steps + 1);
 
-    let mut eval_rounds = Vec::new();
-    let (mut v, rho_0, eval_residual): (Vec<U>, Vec<U>, _) = if claims.is_empty() {
-        let rho: Vec<U> = (0..config.initial_k).map(|_| fs.get_challenge()).collect();
-        (partial_eval_lift(poly, &rho), rho, None)
-    } else {
-        let _p_init = prof::start("initial sumcheck rounds+lift");
-        let alphas: Vec<U> = (0..claims.len()).map(|_| fs.get_challenge()).collect();
-        let k = config.initial_k;
-        let row_width = 1usize << k;
-        let col_mask = row_width - 1;
-        let num_rows = poly.len() >> k;
-
-        let mut row_slot: Vec<Option<usize>> = vec![None; num_rows];
-        let mut active_rows: Vec<(usize, Vec<U>, Vec<U>)> = Vec::new();
-        for (claim, &alpha) in claims.iter().zip(alphas.iter()) {
-            claim.for_each_weight(|idx, w| {
-                let contrib = alpha.mul(&w);
-                let row_idx = idx >> k;
-                let col_idx = idx & col_mask;
-                if let Some(pos) = row_slot[row_idx] {
-                    active_rows[pos].2[col_idx] = active_rows[pos].2[col_idx].add(&contrib);
-                } else {
-                    let start = row_idx << k;
-                    let v_row: Vec<U> = poly[start..start + row_width]
-                        .iter()
-                        .map(|&x| U::from(x))
-                        .collect();
-                    let mut q_row = vec![U::zero(); row_width];
-                    q_row[col_idx] = contrib;
-                    row_slot[row_idx] = Some(active_rows.len());
-                    active_rows.push((row_idx, v_row, q_row));
-                }
-            });
-        }
-
-        let mut rho = Vec::with_capacity(k);
-        for _ in 0..k {
-            #[cfg(feature = "parallel")]
-            let (s0, s1, s2) = if active_rows.len() >= 16 {
-                active_rows
-                    .par_iter()
-                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
-                    .reduce(
-                        || (U::zero(), U::zero(), U::zero()),
-                        |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
-                    )
-            } else {
-                active_rows
-                    .iter()
-                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
-                    .fold((U::zero(), U::zero(), U::zero()), |a, b| {
-                        (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
-                    })
-            };
-            #[cfg(not(feature = "parallel"))]
-            let (s0, s1, s2) = active_rows
-                .iter()
-                .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
-                .fold((U::zero(), U::zero(), U::zero()), |a, b| {
-                    (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
-                });
-            fs.absorb_elem(s0);
-            fs.absorb_elem(s1);
-            fs.absorb_elem(s2);
-            let r = fs.get_challenge::<U>();
-            eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
-            rho.push(r);
-            #[cfg(feature = "parallel")]
-            if active_rows.len() >= 16 {
-                active_rows.par_iter_mut().for_each(|(_, v_row, q_row)| {
-                    fold_lsb_in_place(v_row, r);
-                    fold_lsb_in_place(q_row, r);
-                });
-            } else {
-                for (_, v_row, q_row) in &mut active_rows {
-                    fold_lsb_in_place(v_row, r);
-                    fold_lsb_in_place(q_row, r);
-                }
-            }
-            #[cfg(not(feature = "parallel"))]
-            for (_, v_row, q_row) in &mut active_rows {
-                fold_lsb_in_place(v_row, r);
-                fold_lsb_in_place(q_row, r);
-            }
-        }
-
-        let mut q_residual = vec![U::zero(); num_rows];
-        for (row_idx, _, q_row) in active_rows {
-            q_residual[row_idx] = q_row[0];
-        }
-        let v = partial_eval_lift(poly, &rho);
-        (v, rho, Some(q_residual))
-    };
+    let (mut v, rho_0, eval_rounds, eval_residual): (Vec<U>, Vec<U>, Vec<EvalSumcheckRound<U>>, _) =
+        if claims.is_empty() {
+            let rho: Vec<U> = (0..config.initial_k).map(|_| fs.get_challenge()).collect();
+            (partial_eval_lift(poly, &rho), rho, Vec::new(), None)
+        } else {
+            let _p_init = prof::start("initial sumcheck rounds+lift");
+            let (rho, rounds, v, q_residual) =
+                eval_claims_sumcheck_and_lift(poly, config.initial_k, &claims, &mut fs);
+            (v, rho, rounds, Some(q_residual))
+        };
 
     let p = prof::start("commit L1 (RS encode + merkle)");
     let wtns_1 = ligero_commit(

@@ -754,96 +754,22 @@ impl WebGpuProver {
         proof.initial_ligero_cm = Some(cm_0);
         let mut grind_nonces = Vec::with_capacity(config.recursive_steps + 1);
 
-        let mut eval_rounds = Vec::new();
-        let (rho_0, eval_residual): (Vec<U>, Option<Vec<U>>) = if claims.is_empty() {
+        let (rho_0, eval_rounds, v_lifted, eval_residual): (
+            Vec<U>,
+            Vec<EvalSumcheckRound<U>>,
+            Option<Vec<U>>,
+            Option<Vec<U>>,
+        ) = if claims.is_empty() {
             let rho: Vec<U> = (0..config.initial_k).map(|_| fs.get_challenge()).collect();
-            (rho, None)
+            (rho, Vec::new(), None, None)
         } else {
-            let alphas: Vec<U> = (0..claims.len()).map(|_| fs.get_challenge()).collect();
-            let k = config.initial_k;
-            let row_width = 1usize << k;
-            let col_mask = row_width - 1;
-            let num_rows = poly.len() >> k;
-
-            let mut row_slot: Vec<Option<usize>> = vec![None; num_rows];
-            let mut active_rows: Vec<(usize, Vec<U>, Vec<U>)> = Vec::new();
-            for (claim, &alpha) in claims.iter().zip(alphas.iter()) {
-                claim.for_each_weight(|idx, w| {
-                    let contrib = alpha.mul(&w);
-                    let row_idx = idx >> k;
-                    let col_idx = idx & col_mask;
-                    if let Some(pos) = row_slot[row_idx] {
-                        active_rows[pos].2[col_idx] = active_rows[pos].2[col_idx].add(&contrib);
-                    } else {
-                        let start = row_idx << k;
-                        let v_row: Vec<U> = poly[start..start + row_width]
-                            .iter()
-                            .map(|&x| U::from(x))
-                            .collect();
-                        let mut q_row = vec![U::zero(); row_width];
-                        q_row[col_idx] = contrib;
-                        row_slot[row_idx] = Some(active_rows.len());
-                        active_rows.push((row_idx, v_row, q_row));
-                    }
-                });
-            }
-
-            let mut rho = Vec::with_capacity(k);
-            for _ in 0..k {
-                #[cfg(feature = "parallel")]
-                let (s0, s1, s2) = if active_rows.len() >= 16 {
-                    active_rows
-                        .par_iter()
-                        .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
-                        .reduce(
-                            || (U::zero(), U::zero(), U::zero()),
-                            |a, b| (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2)),
-                        )
-                } else {
-                    active_rows
-                        .iter()
-                        .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
-                        .fold((U::zero(), U::zero(), U::zero()), |a, b| {
-                            (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
-                        })
-                };
-                #[cfg(not(feature = "parallel"))]
-                let (s0, s1, s2) = active_rows
-                    .iter()
-                    .map(|(_, v_row, q_row)| product_round_coeffs(v_row, q_row))
-                    .fold((U::zero(), U::zero(), U::zero()), |a, b| {
-                        (a.0.add(&b.0), a.1.add(&b.1), a.2.add(&b.2))
-                    });
-                fs.absorb_elem(s0);
-                fs.absorb_elem(s1);
-                fs.absorb_elem(s2);
-                let r = fs.get_challenge::<U>();
-                eval_rounds.push(EvalSumcheckRound { s0, s1, s2 });
-                rho.push(r);
-                #[cfg(feature = "parallel")]
-                if active_rows.len() >= 16 {
-                    active_rows.par_iter_mut().for_each(|(_, v_row, q_row)| {
-                        fold_lsb_in_place(v_row, r);
-                        fold_lsb_in_place(q_row, r);
-                    });
-                } else {
-                    for (_, v_row, q_row) in &mut active_rows {
-                        fold_lsb_in_place(v_row, r);
-                        fold_lsb_in_place(q_row, r);
-                    }
-                }
-                #[cfg(not(feature = "parallel"))]
-                for (_, v_row, q_row) in &mut active_rows {
-                    fold_lsb_in_place(v_row, r);
-                    fold_lsb_in_place(q_row, r);
-                }
-            }
-
-            let mut q_residual = vec![U::zero(); num_rows];
-            for (row_idx, _, q_row) in active_rows {
-                q_residual[row_idx] = q_row[0];
-            }
-            (rho, Some(q_residual))
+            let (rho, rounds, v_folded, q_residual) = crate::prover::eval_claims_sumcheck_and_lift(
+                poly,
+                config.initial_k,
+                &claims,
+                &mut fs,
+            );
+            (rho, rounds, Some(v_folded), Some(q_residual))
         };
 
         // Hybrid fast path: when `m0 <= cpu_cutoff`, `wtns_0` already got the big GPU
@@ -851,7 +777,7 @@ impl WebGpuProver {
         // recursive sumcheck rounds on CPU avoids 15-20 blocking GPU fences.
         if m0 <= self.cpu_cutoff {
             drop(raw_poly_buf);
-            let v = partial_eval_lift(poly, &rho_0);
+            let v = v_lifted.unwrap_or_else(|| partial_eval_lift(poly, &rho_0));
             let wtns_1 = ligero_commit(
                 &v,
                 config.dims[0].0,
@@ -928,7 +854,13 @@ impl WebGpuProver {
         let mut b_cur = make_vec_buf("ligerito_b_a");
         let mut b_next = make_vec_buf("ligerito_b_b");
 
-        self.dispatch_partial_eval_lift(&raw_poly_buf, &rho_0, m0, n0, is_t_gf32, &v_cur)?;
+        if let Some(v_folded) = v_lifted {
+            self.gpu
+                .queue
+                .write_buffer(&v_cur, 0, bytemuck::cast_slice(&v_folded));
+        } else {
+            self.dispatch_partial_eval_lift(&raw_poly_buf, &rho_0, m0, n0, is_t_gf32, &v_cur)?;
+        }
         drop(raw_poly_buf);
 
         let mut wtns_prev = self
