@@ -138,7 +138,73 @@ fn gkr_mat_and_eval_b(
     var acc0 = U256(ZERO, ZERO);
     var acc2 = U256(ZERO, ZERO);
     var c = lid;
-    while (c < l2) {
+    while (c + 128u < l2) {
+        let c1 = c + 128u;
+        let idx0_0 = base_row0 + c;
+        let idx0_1 = base_row0 + c1;
+
+        // 2x software-pipelined unroll: issue nib16 + eq_c loads for c and c + 128u ahead of GF(2^128) math.
+        let nib0_0 = read_nib16(idx0_0);
+        let nib0_1 = read_nib16(idx0_1);
+        let ec0 = eq_c[c];
+        let ec1 = eq_c[c1];
+
+        var a1_0 = ONE;
+        var b1_0 = ONE;
+        var a1_1 = ONE;
+        var b1_1 = ONE;
+        if (has_row1) {
+            let idx1_0 = base_row1 + c;
+            let idx1_1 = base_row1 + c1;
+            let nib1_0 = read_nib16(idx1_0);
+            let nib1_1 = read_nib16(idx1_1);
+
+            let sp1_0 = split_nib16(nib1_0, params.mode);
+            a1_0 = sh_a0_1[sp1_0.x] ^ sh_a1_1[sp1_0.z];
+            b1_0 = sh_b0_1[sp1_0.y] ^ sh_b1_1[sp1_0.w];
+            p0_out[idx1_0] = a1_0;
+            p1_out[idx1_0] = b1_0;
+
+            let sp1_1 = split_nib16(nib1_1, params.mode);
+            a1_1 = sh_a0_1[sp1_1.x] ^ sh_a1_1[sp1_1.z];
+            b1_1 = sh_b0_1[sp1_1.y] ^ sh_b1_1[sp1_1.w];
+            p0_out[idx1_1] = a1_1;
+            p1_out[idx1_1] = b1_1;
+        }
+
+        let sp0_0 = split_nib16(nib0_0, params.mode);
+        let a0_0 = sh_a0_0[sp0_0.x] ^ sh_a1_0[sp0_0.z];
+        let b0_0 = sh_b0_0[sp0_0.y] ^ sh_b1_0[sp0_0.w];
+        p0_out[idx0_0] = a0_0;
+        p1_out[idx0_0] = b0_0;
+
+        let da0 = a0_0 ^ a1_0;
+        let db0 = b0_0 ^ b1_0;
+        let q0_0 = gf128_mul_raw(gf128_mul(ec0, a0_0), b0_0);
+        acc0.lo ^= q0_0.lo;
+        acc0.hi ^= q0_0.hi;
+        let q2_0 = gf128_mul_raw(gf128_mul(ec0, da0), db0);
+        acc2.lo ^= q2_0.lo;
+        acc2.hi ^= q2_0.hi;
+
+        let sp0_1 = split_nib16(nib0_1, params.mode);
+        let a0_1 = sh_a0_0[sp0_1.x] ^ sh_a1_0[sp0_1.z];
+        let b0_1 = sh_b0_0[sp0_1.y] ^ sh_b1_0[sp0_1.w];
+        p0_out[idx0_1] = a0_1;
+        p1_out[idx0_1] = b0_1;
+
+        let da1 = a0_1 ^ a1_1;
+        let db1 = b0_1 ^ b1_1;
+        let q0_1 = gf128_mul_raw(gf128_mul(ec1, a0_1), b0_1);
+        acc0.lo ^= q0_1.lo;
+        acc0.hi ^= q0_1.hi;
+        let q2_1 = gf128_mul_raw(gf128_mul(ec1, da1), db1);
+        acc2.lo ^= q2_1.lo;
+        acc2.hi ^= q2_1.hi;
+
+        c += 256u;
+    }
+    if (c < l2) {
         let idx0 = base_row0 + c;
         let sp0 = split_nib16(read_nib16(idx0), params.mode);
         let a0 = sh_a0_0[sp0.x] ^ sh_a1_0[sp0.z];
@@ -160,13 +226,12 @@ fn gkr_mat_and_eval_b(
         let ec = eq_c[c];
         let da = a0 ^ a1;
         let db = b0 ^ b1;
-        let p0 = gf128_mul_raw(gf128_mul(ec, a0), b0);
-        acc0.lo ^= p0.lo;
-        acc0.hi ^= p0.hi;
-        let p2 = gf128_mul_raw(gf128_mul(ec, da), db);
-        acc2.lo ^= p2.lo;
-        acc2.hi ^= p2.hi;
-        c += 128u;
+        let q0 = gf128_mul_raw(gf128_mul(ec, a0), b0);
+        acc0.lo ^= q0.lo;
+        acc0.hi ^= q0.hi;
+        let q2 = gf128_mul_raw(gf128_mul(ec, da), db);
+        acc2.lo ^= q2.lo;
+        acc2.hi ^= q2.hi;
     }
 
     sh_s0[lid] = gf128_reduce_256(acc0);
