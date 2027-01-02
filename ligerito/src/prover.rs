@@ -151,6 +151,112 @@ fn fold_lsb_in_place_skip_eq<U: BinaryFieldElement>(poly: &mut Vec<U>, r: U) {
     poly.truncate(half);
 }
 
+#[cfg(feature = "hardware-accel")]
+struct AxpyOuterChunk<'a> {
+    q_chunk: &'a mut [BinaryElem128],
+    row_w_chunk: &'a [BinaryElem128],
+    col_vec: &'a [BinaryElem128],
+}
+
+#[cfg(feature = "hardware-accel")]
+impl<S: binary_fields::simd::BinarySimd> binary_fields::simd::Operation<S> for AxpyOuterChunk<'_> {
+    type Output = ();
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let stride = self.col_vec.len();
+        for (q_row, &rw) in self
+            .q_chunk
+            .chunks_exact_mut(stride)
+            .zip(self.row_w_chunk.iter())
+        {
+            if rw != BinaryElem128::zero() {
+                simd.axpy_gf128(q_row, self.col_vec, rw);
+            }
+        }
+    }
+}
+
+#[inline]
+fn axpy_outer_chunk_gf128(
+    q_chunk: &mut [BinaryElem128],
+    row_w_chunk: &[BinaryElem128],
+    col_vec: &[BinaryElem128],
+) {
+    if !row_w_chunk.iter().any(|&rw| rw != BinaryElem128::zero()) {
+        return;
+    }
+    #[cfg(feature = "hardware-accel")]
+    {
+        binary_fields::simd::dispatch(AxpyOuterChunk {
+            q_chunk,
+            row_w_chunk,
+            col_vec,
+        });
+    }
+    #[cfg(not(feature = "hardware-accel"))]
+    {
+        let stride = col_vec.len();
+        for (q_row, &rw) in q_chunk.chunks_exact_mut(stride).zip(row_w_chunk.iter()) {
+            if rw != BinaryElem128::zero() {
+                binary_fields::axpy_gf128(q_row, col_vec, rw);
+            }
+        }
+    }
+}
+
+/// Batched GF(2^128) outer-product accumulation `q[r, :] ^= row_w[r] * col_vec[:]`.
+/// Dispatches SIMD target features once per thread chunk rather than once per row.
+#[inline]
+fn axpy_outer_rows_gf128(
+    q_slice: &mut [BinaryElem128],
+    row_w: &[BinaryElem128],
+    col_vec: &[BinaryElem128],
+) {
+    let stride = col_vec.len();
+    debug_assert_eq!(q_slice.len(), row_w.len() * stride);
+    #[cfg(feature = "parallel")]
+    if row_w.len() >= 8 && row_w.len().saturating_mul(stride) >= 4096 {
+        let num_threads = rayon::current_num_threads().max(1);
+        let rows_per_chunk = (row_w.len() / (num_threads * 4)).max(1);
+        q_slice
+            .par_chunks_mut(rows_per_chunk * stride)
+            .zip(row_w.par_chunks(rows_per_chunk))
+            .for_each(|(q_chunk, rw_chunk)| axpy_outer_chunk_gf128(q_chunk, rw_chunk, col_vec));
+        return;
+    }
+    axpy_outer_chunk_gf128(q_slice, row_w, col_vec);
+}
+
+#[inline]
+fn sparse_outer_rows<U: BinaryFieldElement + Send + Sync>(
+    q_slice: &mut [U],
+    row_w: &[U],
+    stride: usize,
+    nz_cols: &[(usize, U)],
+) {
+    let fill_chunk = |(q_chunk, rw_chunk): (&mut [U], &[U])| {
+        for (q_row, &rw) in q_chunk.chunks_exact_mut(stride).zip(rw_chunk.iter()) {
+            if rw == U::zero() {
+                continue;
+            }
+            for &(c, cs) in nz_cols {
+                q_row[c] = q_row[c].add(&rw.mul(&cs));
+            }
+        }
+    };
+    #[cfg(feature = "parallel")]
+    if row_w.len() >= 8 && row_w.len().saturating_mul(stride) >= 4096 {
+        let num_threads = rayon::current_num_threads().max(1);
+        let rows_per_chunk = (row_w.len() / (num_threads * 4)).max(1);
+        q_slice
+            .par_chunks_mut(rows_per_chunk * stride)
+            .zip(row_w.par_chunks(rows_per_chunk))
+            .for_each(fill_chunk);
+        return;
+    }
+    fill_chunk((q_slice, row_w));
+}
+
 /// Fused initial linear-claim sumcheck + `partial_eval_lift` over the first `k` lsb variables.
 ///
 /// Materializes the batched claim weight vector `Q` directly into a flat buffer by
@@ -181,64 +287,51 @@ where
                 if cols == 0 || row_w.is_empty() || !row_w.iter().any(|&r| r != U::zero()) {
                     continue;
                 }
-                let col_scaled: Vec<U> = col_w
-                    .iter()
-                    .map(|cw| {
-                        if *cw == U::zero() {
-                            U::zero()
-                        } else {
-                            alpha.mul(cw)
-                        }
-                    })
-                    .collect();
-                let nnz = col_scaled.iter().filter(|&&c| c != U::zero()).count();
+                let nnz = col_w.iter().filter(|&&c| c != U::zero()).count();
                 if nnz == 0 {
                     continue;
                 }
-                let use_axpy = is_gf128 && nnz * 2 >= cols;
-                let nz_cols: Vec<(usize, U)> = if use_axpy {
-                    Vec::new()
-                } else {
-                    col_scaled
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(c, &cs)| (cs != U::zero()).then_some((c, cs)))
-                        .collect()
-                };
-                let fill_row = |(q_row, &rw): (&mut [U], &U)| {
-                    if rw == U::zero() {
-                        return;
-                    }
-                    if use_axpy {
-                        binary_fields::axpy_gf128(
-                            bytemuck::cast_slice_mut(q_row),
-                            bytemuck::cast_slice(&col_scaled),
-                            u_to_gf128(rw),
-                        );
+                let num_rows = row_w.len().min(q_mat.len() / cols);
+                let q_slice = &mut q_mat[..num_rows * cols];
+                let row_w = &row_w[..num_rows];
+                if is_gf128 && nnz * 2 >= cols {
+                    let col_scaled_buf: Vec<U>;
+                    let col_slice: &[U] = if alpha == U::one() {
+                        col_w
                     } else {
-                        for &(c, cs) in &nz_cols {
-                            q_row[c] = q_row[c].add(&rw.mul(&cs));
+                        col_scaled_buf = col_w
+                            .iter()
+                            .map(|cw| {
+                                if *cw == U::zero() {
+                                    U::zero()
+                                } else {
+                                    alpha.mul(cw)
+                                }
+                            })
+                            .collect();
+                        &col_scaled_buf
+                    };
+                    axpy_outer_rows_gf128(
+                        bytemuck::cast_slice_mut(q_slice),
+                        bytemuck::cast_slice(row_w),
+                        bytemuck::cast_slice(col_slice),
+                    );
+                } else {
+                    let mut nz_cols = Vec::with_capacity(nnz);
+                    if alpha == U::one() {
+                        for (c, &cw) in col_w.iter().enumerate() {
+                            if cw != U::zero() {
+                                nz_cols.push((c, cw));
+                            }
+                        }
+                    } else {
+                        for (c, &cw) in col_w.iter().enumerate() {
+                            if cw != U::zero() {
+                                nz_cols.push((c, alpha.mul(&cw)));
+                            }
                         }
                     }
-                };
-                #[cfg(feature = "parallel")]
-                if row_w.len() >= 8 && row_w.len().saturating_mul(cols) >= 4096 {
-                    q_mat
-                        .par_chunks_exact_mut(cols)
-                        .zip(row_w.par_iter())
-                        .for_each(fill_row);
-                } else {
-                    q_mat
-                        .chunks_exact_mut(cols)
-                        .zip(row_w.iter())
-                        .for_each(fill_row);
-                }
-                #[cfg(not(feature = "parallel"))]
-                {
-                    q_mat
-                        .chunks_exact_mut(cols)
-                        .zip(row_w.iter())
-                        .for_each(fill_row);
+                    sparse_outer_rows(q_slice, row_w, cols, &nz_cols);
                 }
             }
             LinearClaimForm::Elem4Outer {
@@ -252,99 +345,77 @@ where
                 if cols == 0 || row_w.is_empty() || !row_w.iter().any(|&r| r != U::zero()) {
                     continue;
                 }
-                let basis_a: [U; 4] = [
-                    if basis[0] == U::zero() {
-                        U::zero()
-                    } else {
-                        alpha.mul(&basis[0])
-                    },
-                    if basis[1] == U::zero() {
-                        U::zero()
-                    } else {
-                        alpha.mul(&basis[1])
-                    },
-                    if basis[2] == U::zero() {
-                        U::zero()
-                    } else {
-                        alpha.mul(&basis[2])
-                    },
-                    if basis[3] == U::zero() {
-                        U::zero()
-                    } else {
-                        alpha.mul(&basis[3])
-                    },
-                ];
-                if basis_a.iter().all(|&b| b == U::zero()) {
+                let basis_a: [U; 4] = if alpha == U::one() {
+                    *basis
+                } else {
+                    [
+                        if basis[0] == U::zero() {
+                            U::zero()
+                        } else {
+                            alpha.mul(&basis[0])
+                        },
+                        if basis[1] == U::zero() {
+                            U::zero()
+                        } else {
+                            alpha.mul(&basis[1])
+                        },
+                        if basis[2] == U::zero() {
+                            U::zero()
+                        } else {
+                            alpha.mul(&basis[2])
+                        },
+                        if basis[3] == U::zero() {
+                            U::zero()
+                        } else {
+                            alpha.mul(&basis[3])
+                        },
+                    ]
+                };
+                let nz_basis = basis_a.iter().filter(|&&b| b != U::zero()).count();
+                if nz_basis == 0 {
+                    continue;
+                }
+                let nz_col_w = col_w.iter().filter(|&&cw| cw != U::zero()).count();
+                if nz_col_w == 0 {
                     continue;
                 }
                 let row_stride = cols * 4;
                 let start = base_elem * 4;
                 let end = start + row_w.len() * row_stride;
+                let nnz = nz_col_w * nz_basis;
 
-                let mut col_expanded = vec![U::zero(); row_stride];
-                let mut nnz = 0usize;
-                for (t, &cw) in col_w.iter().enumerate() {
-                    if cw == U::zero() {
-                        continue;
-                    }
-                    let base = t * 4;
-                    for d in 0..4 {
-                        if basis_a[d] != U::zero() {
-                            let v = cw.mul(&basis_a[d]);
-                            if v != U::zero() {
-                                col_expanded[base + d] = v;
-                                nnz += 1;
+                if is_gf128 && nnz * 2 >= row_stride {
+                    let mut col_expanded = vec![U::zero(); row_stride];
+                    for (t, &cw) in col_w.iter().enumerate() {
+                        if cw == U::zero() {
+                            continue;
+                        }
+                        let base = t * 4;
+                        for d in 0..4 {
+                            if basis_a[d] != U::zero() {
+                                col_expanded[base + d] = cw.mul(&basis_a[d]);
                             }
                         }
                     }
-                }
-                if nnz == 0 {
-                    continue;
-                }
-                let use_axpy = is_gf128 && nnz * 2 >= row_stride;
-                let nz_cols: Vec<(usize, U)> = if use_axpy {
-                    Vec::new()
+                    axpy_outer_rows_gf128(
+                        bytemuck::cast_slice_mut(&mut q_mat[start..end]),
+                        bytemuck::cast_slice(row_w),
+                        bytemuck::cast_slice(&col_expanded),
+                    );
                 } else {
-                    col_expanded
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(j, &cs)| (cs != U::zero()).then_some((j, cs)))
-                        .collect()
-                };
-                let fill_row = |(q_row, &rw): (&mut [U], &U)| {
-                    if rw == U::zero() {
-                        return;
-                    }
-                    if use_axpy {
-                        binary_fields::axpy_gf128(
-                            bytemuck::cast_slice_mut(q_row),
-                            bytemuck::cast_slice(&col_expanded),
-                            u_to_gf128(rw),
-                        );
-                    } else {
-                        for &(j, cs) in &nz_cols {
-                            q_row[j] = q_row[j].add(&rw.mul(&cs));
+                    let mut nz_cols = Vec::with_capacity(nnz);
+                    for (t, &cw) in col_w.iter().enumerate() {
+                        if cw == U::zero() {
+                            continue;
+                        }
+                        let base = t * 4;
+                        for d in 0..4 {
+                            if basis_a[d] != U::zero() {
+                                nz_cols.push((base + d, cw.mul(&basis_a[d])));
+                            }
                         }
                     }
-                };
-                #[cfg(feature = "parallel")]
-                if row_w.len() >= 8 && row_w.len().saturating_mul(row_stride) >= 4096 {
-                    q_mat[start..end]
-                        .par_chunks_exact_mut(row_stride)
-                        .zip(row_w.par_iter())
-                        .for_each(fill_row);
-                } else {
-                    q_mat[start..end]
-                        .chunks_exact_mut(row_stride)
-                        .zip(row_w.iter())
-                        .for_each(fill_row);
-                }
-                #[cfg(not(feature = "parallel"))]
-                {
-                    q_mat[start..end]
-                        .chunks_exact_mut(row_stride)
-                        .zip(row_w.iter())
-                        .for_each(fill_row);
+                    sparse_outer_rows(&mut q_mat[start..end], row_w, row_stride, &nz_cols);
                 }
             }
             LinearClaimForm::Elem4Sparse { elems, basis } => {

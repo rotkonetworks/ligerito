@@ -8,6 +8,61 @@ use binary_fields::{
     BinaryElem128, BinaryFieldElement, BinaryPoly128, BinaryPoly256,
 };
 
+#[inline]
+fn dot_with_eq_generic<T, U>(row: &[T], eq: &[U]) -> U
+where
+    T: BinaryFieldElement,
+    U: BinaryFieldElement + From<T>,
+{
+    assert_eq!(row.len(), eq.len(), "row length must be 2^k");
+    let zero_t = T::zero();
+    let zero_u = U::zero();
+    let mut acc = zero_u;
+    for (&x, &e) in row.iter().zip(eq.iter()) {
+        if x != zero_t && e != zero_u {
+            acc = acc.add(&U::from(x).mul(&e));
+        }
+    }
+    acc
+}
+
+/// `⟨row, eq⟩` without allocating, using deferred GF(2^128) reduction when `U = BinaryElem128`.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn tensorized_dot_product_with_eq<T, U>(row: &[T], eq: &[U]) -> U
+where
+    T: BinaryFieldElement,
+    U: BinaryFieldElement + From<T> + 'static,
+{
+    assert_eq!(row.len(), eq.len(), "row length must be 2^k");
+    if TypeId::of::<U>() == TypeId::of::<BinaryElem128>() {
+        // SAFETY: `TypeId` check proves `U` is `BinaryElem128`.
+        let eq128: &[BinaryElem128] =
+            unsafe { core::slice::from_raw_parts(eq.as_ptr() as *const BinaryElem128, eq.len()) };
+        let zero_t = T::zero();
+        let mut acc_hi = 0u128;
+        let mut acc_lo = 0u128;
+        for (&x, &e) in row.iter().zip(eq128.iter()) {
+            let ev = e.poly().value();
+            if x != zero_t && ev != 0 {
+                let xu: U = U::from(x);
+                // SAFETY: `TypeId` check proves `U` is `BinaryElem128`.
+                let x128: BinaryElem128 = unsafe { core::mem::transmute_copy(&xu) };
+                let (hi, lo) =
+                    carryless_mul_128_full(x128.poly(), BinaryPoly128::new(ev)).split();
+                acc_hi ^= hi.value();
+                acc_lo ^= lo.value();
+            }
+        }
+        let reduced = BinaryElem128::from_poly(reduce_gf128(BinaryPoly256::from_parts(
+            acc_hi, acc_lo,
+        )));
+        // SAFETY: `TypeId` check proves `U` is `BinaryElem128`.
+        return unsafe { core::mem::transmute_copy(&reduced) };
+    }
+    dot_with_eq_generic(row, eq)
+}
+
 /// `⟨row, eq(challenges, ·)⟩`, binding the lsb of the column index first.
 ///
 /// Equals `partial_eval_multilinear(row, challenges)[0]`, which is how the
@@ -19,16 +74,22 @@ where
 {
     assert_eq!(row.len(), 1 << challenges.len(), "row length must be 2^k");
 
-    let mut current: Vec<U> = row.iter().map(|&x| U::from(x)).collect();
-    for &r in challenges {
-        let half = current.len() / 2;
-        for i in 0..half {
-            let (lo, hi) = (current[2 * i], current[2 * i + 1]);
-            current[i] = lo.add(&r.mul(&hi.add(&lo)));
+    if challenges.len() <= 8 {
+        let mut eq = [U::zero(); 256];
+        eq[0] = U::one();
+        for (j, &r) in challenges.iter().enumerate() {
+            let half = 1 << j;
+            let one_r = U::one().add(&r);
+            for i in 0..half {
+                eq[half + i] = eq[i].mul(&r);
+                eq[i] = eq[i].mul(&one_r);
+            }
         }
-        current.truncate(half);
+        return dot_with_eq_generic(row, &eq[..row.len()]);
     }
-    current[0]
+
+    let eq = crate::utils::eq_table_lsb(challenges);
+    dot_with_eq_generic(row, &eq)
 }
 
 /// Round message of the product sumcheck `Σ_x f(x)·g(x)` on the lsb variable:
@@ -55,7 +116,6 @@ struct ProductAcc256 {
 }
 
 impl ProductAcc256 {
-    #[cfg(feature = "parallel")]
     #[inline(always)]
     fn merge(self, other: Self) -> Self {
         Self {
@@ -87,39 +147,73 @@ impl ProductAcc256 {
     }
 }
 
+#[inline(always)]
+fn product_round_coeffs_gf128_pair(
+    acc: &mut ProductAcc256,
+    f0: u128,
+    f1: u128,
+    g0: u128,
+    g1: u128,
+) {
+    if (g0 | g1) == 0 || (f0 | f1) == 0 {
+        return;
+    }
+    if f0 != 0 && g0 != 0 {
+        let (hi, lo) =
+            carryless_mul_128_full(BinaryPoly128::new(f0), BinaryPoly128::new(g0)).split();
+        acc.s0_hi ^= hi.value();
+        acc.s0_lo ^= lo.value();
+    }
+    if f1 != 0 && g1 != 0 {
+        let (hi, lo) =
+            carryless_mul_128_full(BinaryPoly128::new(f1), BinaryPoly128::new(g1)).split();
+        acc.s1_hi ^= hi.value();
+        acc.s1_lo ^= lo.value();
+    }
+    let df = f0 ^ f1;
+    let dg = g0 ^ g1;
+    if df != 0 && dg != 0 {
+        let (hi, lo) =
+            carryless_mul_128_full(BinaryPoly128::new(df), BinaryPoly128::new(dg)).split();
+        acc.s2_hi ^= hi.value();
+        acc.s2_lo ^= lo.value();
+    }
+}
+
 #[inline]
 fn product_round_coeffs_gf128_chunk(f: &[BinaryElem128], g: &[BinaryElem128]) -> ProductAcc256 {
-    let mut acc = ProductAcc256::default();
-    for (fp, gp) in f.chunks_exact(2).zip(g.chunks_exact(2)) {
-        let g0 = gp[0].poly().value();
-        let g1 = gp[1].poly().value();
-        if g0 == 0 && g1 == 0 {
-            continue;
-        }
-        let f0 = fp[0].poly().value();
-        let f1 = fp[1].poly().value();
-        if f0 != 0 && g0 != 0 {
-            let (hi, lo) =
-                carryless_mul_128_full(BinaryPoly128::new(f0), BinaryPoly128::new(g0)).split();
-            acc.s0_hi ^= hi.value();
-            acc.s0_lo ^= lo.value();
-        }
-        if f1 != 0 && g1 != 0 {
-            let (hi, lo) =
-                carryless_mul_128_full(BinaryPoly128::new(f1), BinaryPoly128::new(g1)).split();
-            acc.s1_hi ^= hi.value();
-            acc.s1_lo ^= lo.value();
-        }
-        let df = f0 ^ f1;
-        let dg = g0 ^ g1;
-        if df != 0 && dg != 0 {
-            let (hi, lo) =
-                carryless_mul_128_full(BinaryPoly128::new(df), BinaryPoly128::new(dg)).split();
-            acc.s2_hi ^= hi.value();
-            acc.s2_lo ^= lo.value();
-        }
+    let mut acc_a = ProductAcc256::default();
+    let mut acc_b = ProductAcc256::default();
+    let f_quads = f.chunks_exact(4);
+    let g_quads = g.chunks_exact(4);
+    let f_rem = f_quads.remainder();
+    let g_rem = g_quads.remainder();
+    for (fq, gq) in f_quads.zip(g_quads) {
+        product_round_coeffs_gf128_pair(
+            &mut acc_a,
+            fq[0].poly().value(),
+            fq[1].poly().value(),
+            gq[0].poly().value(),
+            gq[1].poly().value(),
+        );
+        product_round_coeffs_gf128_pair(
+            &mut acc_b,
+            fq[2].poly().value(),
+            fq[3].poly().value(),
+            gq[2].poly().value(),
+            gq[3].poly().value(),
+        );
     }
-    acc
+    for (fp, gp) in f_rem.chunks_exact(2).zip(g_rem.chunks_exact(2)) {
+        product_round_coeffs_gf128_pair(
+            &mut acc_a,
+            fp[0].poly().value(),
+            fp[1].poly().value(),
+            gp[0].poly().value(),
+            gp[1].poly().value(),
+        );
+    }
+    acc_a.merge(acc_b)
 }
 
 #[inline]
@@ -309,13 +403,14 @@ where
     let mut basis_poly = vec![U::zero(); 1 << n];
     let mut enforced_sum = U::zero();
     let alpha_pows = precompute_alpha_powers(alpha, opened_rows.len());
+    let eq = crate::utils::eq_table_lsb(v_challenges);
 
     // reuse allocations across iterations
     let mut local_sks_x = vec![T::zero(); sks_vks.len()];
     let mut local_basis = vec![U::zero(); 1 << n];
 
     for (i, (row, &query)) in opened_rows.iter().zip(sorted_queries.iter()).enumerate() {
-        let dot = tensorized_dot_product(row, v_challenges);
+        let dot = dot_with_eq_generic(row, &eq);
         let contribution = dot.mul(&alpha_pows[i]);
         enforced_sum = enforced_sum.add(&contribution);
 
@@ -359,10 +454,11 @@ where
     let basis_size = 1usize << n;
     let alpha_pows = precompute_alpha_powers(alpha, opened_rows.len());
 
+    let eq = crate::utils::eq_table_lsb(v_challenges);
     let enforced_sum = opened_rows
         .par_iter()
         .zip(alpha_pows.par_iter())
-        .map(|(row, &a)| tensorized_dot_product(row, v_challenges).mul(&a))
+        .map(|(row, &a)| dot_with_eq_generic(row, &eq).mul(&a))
         .reduce(U::zero, |x, y| x.add(&y));
 
     // Row k of the batched basis is α^k · ⊗_j (1, s_j(ω_{q_k})). Split the
@@ -416,6 +512,18 @@ where
     (basis_poly, enforced_sum)
 }
 
+#[cfg(feature = "parallel")]
+#[inline]
+fn fill_tensor<U: BinaryFieldElement>(out: &mut [U], a: &[U], scale: U) {
+    out[0] = scale;
+    for (j, &aj) in a.iter().enumerate() {
+        let half = 1 << j;
+        for i in 0..half {
+            out[half + i] = out[i].mul(&aj);
+        }
+    }
+}
+
 /// Internal fast path for `induce_sumcheck_poly_parallel` with `U: 'static` so
 /// GF(2^128) accumulation runs all `Q` `axpy_gf128` calls inside a single SIMD
 /// target-feature dispatch per output block.
@@ -436,98 +544,178 @@ where
 
     assert_eq!(opened_rows.len(), sorted_queries.len());
     let basis_size = 1usize << n;
-    let alpha_pows = precompute_alpha_powers(alpha, opened_rows.len());
+    let q_count = opened_rows.len();
+    if q_count == 0 {
+        return (vec![U::zero(); basis_size], U::zero());
+    }
 
-    let enforced_sum = opened_rows
-        .par_iter()
-        .zip(alpha_pows.par_iter())
-        .map(|(row, &a)| tensorized_dot_product(row, v_challenges).mul(&a))
-        .reduce(U::zero, |x, y| x.add(&y));
+    let alpha_pows = precompute_alpha_powers(alpha, q_count);
+    let eq = crate::utils::eq_table_lsb(v_challenges);
+    let is_gf128 = TypeId::of::<U>() == TypeId::of::<BinaryElem128>();
 
-    let par_bits = (4 * rayon::current_num_threads()).next_power_of_two().trailing_zeros() as usize;
-    let split = n.saturating_sub(par_bits).min(12);
-    let tensor = |a: &[U], scale: U| {
-        let mut t = vec![U::zero(); 1 << a.len()];
-        t[0] = scale;
-        for (j, &aj) in a.iter().enumerate() {
-            let half = 1 << j;
-            for i in 0..half {
-                t[half + i] = t[i].mul(&aj);
-            }
-        }
-        t
+    let enforced_sum = if is_gf128 {
+        let (sum_hi, sum_lo) = opened_rows
+            .par_iter()
+            .zip(alpha_pows.par_iter())
+            .fold(
+                || (0u128, 0u128),
+                |(acc_hi, acc_lo), (row, &a)| {
+                    let dot = tensorized_dot_product_with_eq(row, &eq);
+                    // SAFETY: `TypeId` check proves `U` is `BinaryElem128`.
+                    let dot128: BinaryElem128 = unsafe { core::mem::transmute_copy(&dot) };
+                    let a128: BinaryElem128 = unsafe { core::mem::transmute_copy(&a) };
+                    let dv = dot128.poly().value();
+                    let av = a128.poly().value();
+                    if dv == 0 || av == 0 {
+                        (acc_hi, acc_lo)
+                    } else {
+                        let (hi, lo) = carryless_mul_128_full(
+                            BinaryPoly128::new(dv),
+                            BinaryPoly128::new(av),
+                        )
+                        .split();
+                        (acc_hi ^ hi.value(), acc_lo ^ lo.value())
+                    }
+                },
+            )
+            .reduce(|| (0u128, 0u128), |(h1, l1), (h2, l2)| (h1 ^ h2, l1 ^ l2));
+        let reduced = BinaryElem128::from_poly(reduce_gf128(BinaryPoly256::from_parts(
+            sum_hi, sum_lo,
+        )));
+        // SAFETY: `TypeId` check proves `U` is `BinaryElem128`.
+        unsafe { core::mem::transmute_copy(&reduced) }
+    } else {
+        opened_rows
+            .par_iter()
+            .zip(alpha_pows.par_iter())
+            .map(|(row, &a)| tensorized_dot_product_with_eq(row, &eq).mul(&a))
+            .reduce(U::zero, |x, y| x.add(&y))
     };
-    let (prefixes, suffixes): (Vec<Vec<U>>, Vec<Vec<U>>) = sorted_queries
-        .par_iter()
+
+    let par_bits = (4 * rayon::current_num_threads())
+        .next_power_of_two()
+        .trailing_zeros() as usize;
+    let split = n.saturating_sub(par_bits).min(12);
+    let pre_len = 1usize << split;
+    let suf_len = 1usize << (n - split);
+
+    let mut prefixes = vec![U::zero(); q_count * pre_len];
+    let mut suffixes_flat = vec![U::zero(); q_count * suf_len];
+    prefixes
+        .par_chunks_exact_mut(pre_len)
+        .zip(suffixes_flat.par_chunks_exact_mut(suf_len))
+        .zip(sorted_queries.par_iter())
         .zip(alpha_pows.par_iter())
-        .map(|(&q, &a)| {
-            let mut sks_x = vec![T::zero(); n.max(1)];
+        .for_each(|(((pre_out, suf_out), &q), &a)| {
+            let mut sks = [U::zero(); 64];
             if n > 0 {
-                sks_x[0] = T::from_bits(q as u64);
+                let mut s_prev = T::from_bits(q as u64);
+                sks[0] = U::from(s_prev);
                 for j in 1..n {
-                    let p = sks_x[j - 1];
-                    sks_x[j] = p.mul(&p).add(&sks_vks[j - 1].mul(&p));
+                    let s_next = s_prev.mul(&s_prev).add(&sks_vks[j - 1].mul(&s_prev));
+                    sks[j] = U::from(s_next);
+                    s_prev = s_next;
                 }
             }
-            let sks: Vec<U> = sks_x[..n].iter().map(|&x| U::from(x)).collect();
-            (tensor(&sks[..split], a), tensor(&sks[split..], U::one()))
-        })
-        .unzip();
+            fill_tensor(pre_out, &sks[..split], a);
+            fill_tensor(suf_out, &sks[split..n], U::one());
+        });
+
+    let mut suffixes_t = vec![U::zero(); suf_len * q_count];
+    suffixes_t
+        .par_chunks_exact_mut(q_count)
+        .enumerate()
+        .for_each(|(hi, dst)| {
+            for k in 0..q_count {
+                dst[k] = suffixes_flat[k * suf_len + hi];
+            }
+        });
+    drop(suffixes_flat);
 
     let mut basis_poly = vec![U::zero(); basis_size];
-    #[cfg(feature = "hardware-accel")]
-    {
-        use binary_fields::{
-            simd::{dispatch, BinarySimd, Operation},
-            BinaryElem128,
+    if is_gf128 {
+        // SAFETY: `TypeId` check proves `U` is `BinaryElem128`.
+        let basis_128: &mut [BinaryElem128] = unsafe {
+            core::slice::from_raw_parts_mut(
+                basis_poly.as_mut_ptr() as *mut BinaryElem128,
+                basis_poly.len(),
+            )
         };
-        use core::any::TypeId;
+        let pre_128: &[BinaryElem128] = unsafe {
+            core::slice::from_raw_parts(prefixes.as_ptr() as *const BinaryElem128, prefixes.len())
+        };
+        let suf_128: &[BinaryElem128] = unsafe {
+            core::slice::from_raw_parts(
+                suffixes_t.as_ptr() as *const BinaryElem128,
+                suffixes_t.len(),
+            )
+        };
 
-        if TypeId::of::<U>() == TypeId::of::<BinaryElem128>() {
+        #[cfg(feature = "hardware-accel")]
+        {
+            use binary_fields::simd::{dispatch, BinarySimd, Operation};
+
             struct AxpyBlock<'a> {
                 block: &'a mut [BinaryElem128],
-                prefixes: &'a [Vec<BinaryElem128>],
-                suffixes: &'a [Vec<BinaryElem128>],
-                hi: usize,
+                prefixes: &'a [BinaryElem128],
+                suf_row: &'a [BinaryElem128],
+                pre_len: usize,
             }
             impl<S: BinarySimd> Operation<S> for AxpyBlock<'_> {
                 type Output = ();
                 #[inline(always)]
                 fn portable(self, simd: S) {
-                    for (pre, suf) in self.prefixes.iter().zip(self.suffixes) {
-                        simd.axpy_gf128(self.block, pre, suf[self.hi]);
+                    for (pre, &s) in self
+                        .prefixes
+                        .chunks_exact(self.pre_len)
+                        .zip(self.suf_row.iter())
+                    {
+                        if s != BinaryElem128::zero() {
+                            simd.axpy_gf128(self.block, pre, s);
+                        }
                     }
                 }
             }
 
-            let basis_128: &mut [BinaryElem128] =
-                unsafe { core::mem::transmute(basis_poly.as_mut_slice()) };
-            let pre_128: &[Vec<BinaryElem128>] =
-                unsafe { core::mem::transmute(prefixes.as_slice()) };
-            let suf_128: &[Vec<BinaryElem128>] =
-                unsafe { core::mem::transmute(suffixes.as_slice()) };
             basis_128
-                .par_chunks_mut(1 << split)
-                .enumerate()
-                .for_each(|(hi, block)| {
+                .par_chunks_mut(pre_len)
+                .zip(suf_128.par_chunks_exact(q_count))
+                .for_each(|(block, suf_row)| {
                     dispatch(AxpyBlock {
                         block,
                         prefixes: pre_128,
-                        suffixes: suf_128,
-                        hi,
+                        suf_row,
+                        pre_len,
                     });
                 });
-            return (basis_poly, enforced_sum);
         }
+
+        #[cfg(not(feature = "hardware-accel"))]
+        {
+            basis_128
+                .par_chunks_mut(pre_len)
+                .zip(suf_128.par_chunks_exact(q_count))
+                .for_each(|(block, suf_row)| {
+                    for (pre, &s) in pre_128.chunks_exact(pre_len).zip(suf_row.iter()) {
+                        if s != BinaryElem128::zero() {
+                            binary_fields::axpy_gf128(block, pre, s);
+                        }
+                    }
+                });
+        }
+
+        return (basis_poly, enforced_sum);
     }
 
     basis_poly
-        .par_chunks_mut(1 << split)
-        .enumerate()
-        .for_each(|(hi, block)| {
-            for (pre, suf) in prefixes.iter().zip(&suffixes) {
-                let s = suf[hi];
-                for (b, &p) in block.iter_mut().zip(pre) {
+        .par_chunks_mut(pre_len)
+        .zip(suffixes_t.par_chunks_exact(q_count))
+        .for_each(|(block, suf_row)| {
+            for (pre, &s) in prefixes.chunks_exact(pre_len).zip(suf_row.iter()) {
+                if s == U::zero() {
+                    continue;
+                }
+                for (b, &p) in block.iter_mut().zip(pre.iter()) {
                     *b = b.add(&p.mul(&s));
                 }
             }
@@ -828,6 +1016,63 @@ mod tests {
             fold_lsb_in_place(&mut expected, r);
             fold_lsb_into_fast(&src, &mut dst, r);
             assert_eq!(dst, expected, "fold mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn test_tensorized_dot_with_eq_matches_reference() {
+        for &len in &[1usize, 2, 16, 64] {
+            let k = len.trailing_zeros() as usize;
+            let rs: Vec<BinaryElem128> = (0..k)
+                .map(|i| BinaryElem128::from_bits(0x1234_5678_9ABC_0000 ^ (i as u64).wrapping_mul(0x9E37_79B9)))
+                .collect();
+            let eq = crate::utils::eq_table_lsb(&rs);
+
+            let row32: Vec<BinaryElem32> = (0..len)
+                .map(|i| {
+                    if i % 5 == 0 && len > 1 {
+                        BinaryElem32::zero()
+                    } else {
+                        BinaryElem32::from((i as u32).wrapping_mul(2654435761) ^ 0x5A5A)
+                    }
+                })
+                .collect();
+            let mut lifted32: Vec<BinaryElem128> = row32.iter().map(|&x| x.into()).collect();
+            crate::utils::partial_eval_multilinear(&mut lifted32, &rs);
+            assert_eq!(
+                tensorized_dot_product_with_eq(&row32, &eq),
+                lifted32[0],
+                "BinaryElem32 mismatch at len={len}"
+            );
+            assert_eq!(
+                tensorized_dot_product(&row32, &rs),
+                lifted32[0],
+                "tensorized_dot_product BinaryElem32 mismatch at len={len}"
+            );
+
+            let row128: Vec<BinaryElem128> = (0..len)
+                .map(|i| {
+                    if i % 7 == 0 && len > 1 {
+                        BinaryElem128::zero()
+                    } else {
+                        BinaryElem128::from_bits(
+                            (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0xA5A5,
+                        )
+                    }
+                })
+                .collect();
+            let mut lifted128 = row128.clone();
+            crate::utils::partial_eval_multilinear(&mut lifted128, &rs);
+            assert_eq!(
+                tensorized_dot_product_with_eq(&row128, &eq),
+                lifted128[0],
+                "BinaryElem128 mismatch at len={len}"
+            );
+            assert_eq!(
+                tensorized_dot_product(&row128, &rs),
+                lifted128[0],
+                "tensorized_dot_product BinaryElem128 mismatch at len={len}"
+            );
         }
     }
 }
