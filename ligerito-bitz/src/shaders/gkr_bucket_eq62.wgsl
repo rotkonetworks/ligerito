@@ -180,8 +180,8 @@ fn gkr_bucket_eq62(
     var local_s2 = vec4<u32>(0u);
     if (lid < 16u) {
         let ia = lid;
-        var p00 = vec4<u32>(0u);
-        var p01 = vec4<u32>(0u);
+        var p00 = U256(ZERO, ZERO);
+        var p01 = U256(ZERO, ZERO);
         for (var ib: u32 = 0u; ib < 16u; ib += 1u) {
             let off = (ia | (ib << 4u)) * 4u;
             let h00 = vec4<u32>(
@@ -191,7 +191,9 @@ fn gkr_bucket_eq62(
                 atomicLoad(&sh_h0[off + 3u]),
             );
             if (h00.x != 0u || h00.y != 0u || h00.z != 0u || h00.w != 0u) {
-                p00 ^= gf128_mul(t_p1[base0 + ib], h00);
+                let prod00 = gf128_mul_raw(t_p1[base0 + ib], h00);
+                p00.lo ^= prod00.lo;
+                p00.hi ^= prod00.hi;
             }
             let h01 = vec4<u32>(
                 atomicLoad(&sh_h1[off]),
@@ -200,12 +202,16 @@ fn gkr_bucket_eq62(
                 atomicLoad(&sh_h1[off + 3u]),
             );
             if (h01.x != 0u || h01.y != 0u || h01.z != 0u || h01.w != 0u) {
-                p01 ^= gf128_mul(t_p1[base1 + ib], h01);
+                let prod01 = gf128_mul_raw(t_p1[base1 + ib], h01);
+                p01.lo ^= prod01.lo;
+                p01.hi ^= prod01.hi;
             }
         }
+        let p00_red = gf128_reduce_256(p00);
+        let p01_red = gf128_reduce_256(p01);
         let va0 = t_p0[base0 + ia];
-        local_s0 = gf128_mul(va0, p00);
-        local_s2 = gf128_mul(va0, p00 ^ p01);
+        local_s0 = gf128_mul(va0, p00_red);
+        local_s2 = gf128_mul(va0, p00_red ^ p01_red);
     }
     workgroupBarrier();
 
@@ -295,8 +301,8 @@ fn gkr_bucket_eq62(
 
     if (lid < 16u) {
         let ia = lid;
-        var p10 = vec4<u32>(0u);
-        var p11 = vec4<u32>(0u);
+        var p10 = U256(ZERO, ZERO);
+        var p11 = U256(ZERO, ZERO);
         for (var ib: u32 = 0u; ib < 16u; ib += 1u) {
             let off = (ia | (ib << 4u)) * 4u;
             let h10 = vec4<u32>(
@@ -306,7 +312,9 @@ fn gkr_bucket_eq62(
                 atomicLoad(&sh_h0[off + 3u]),
             );
             if (h10.x != 0u || h10.y != 0u || h10.z != 0u || h10.w != 0u) {
-                p10 ^= gf128_mul(t_p1[base0 + ib], h10);
+                let prod10 = gf128_mul_raw(t_p1[base0 + ib], h10);
+                p10.lo ^= prod10.lo;
+                p10.hi ^= prod10.hi;
             }
             let h11 = vec4<u32>(
                 atomicLoad(&sh_h1[off]),
@@ -315,11 +323,14 @@ fn gkr_bucket_eq62(
                 atomicLoad(&sh_h1[off + 3u]),
             );
             if (h11.x != 0u || h11.y != 0u || h11.z != 0u || h11.w != 0u) {
-                p11 ^= gf128_mul(t_p1[base1 + ib], h11);
+                let prod11 = gf128_mul_raw(t_p1[base1 + ib], h11);
+                p11.lo ^= prod11.lo;
+                p11.hi ^= prod11.hi;
             }
         }
         let va1 = t_p0[base1 + ia];
-        local_s2 ^= gf128_mul(va1, p10 ^ p11);
+        let p1_sum = gf128_reduce_256(U256(p10.lo ^ p11.lo, p10.hi ^ p11.hi));
+        local_s2 ^= gf128_mul(va1, p1_sum);
         sh_s0[ia] = local_s0;
         sh_s2[ia] = local_s2;
     }

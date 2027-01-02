@@ -34,24 +34,21 @@ fn gf128_sub(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
 // Multiplication (Carryless)
 //
 
-// Branchless 16x16 -> 32-bit carryless multiplication using hardware u32 multiplies.
-// Assumes a, b <= 0xFFFFu. Grouping bits by residue mod 4 guarantees each bit-column
-// sum is at most 4 (< 16), so arithmetic carries stay strictly inside the 3-bit gaps.
-// Max product is 0x8888 * 0x8888 = 0x48D0C840 < 2^32 (zero overflow).
+// Branchless 16x16 -> 32-bit carryless multiplication using 9 hardware u32 multiplies.
+// Assumes a, b <= 0xFFFFu. Grouping bits by residue mod 3 gives max bit-column sum 6 (< 8 = 2^3),
+// so arithmetic carries stay strictly inside the 2-bit gaps.
+// Max product is 0x9249 * 0x9249 = 0x539758D1 < 2^32 (zero overflow).
 fn carryless_mul_16(a: u32, b: u32) -> u32 {
-    let a0 = a & 0x1111u;
-    let a1 = a & 0x2222u;
-    let a2 = a & 0x4444u;
-    let a3 = a & 0x8888u;
-    let b0 = b & 0x1111u;
-    let b1 = b & 0x2222u;
-    let b2 = b & 0x4444u;
-    let b3 = b & 0x8888u;
-    let s0 = ((a0 * b0) ^ (a1 * b3) ^ (a2 * b2) ^ (a3 * b1)) & 0x11111111u;
-    let s1 = ((a0 * b1) ^ (a1 * b0) ^ (a2 * b3) ^ (a3 * b2)) & 0x22222222u;
-    let s2 = ((a0 * b2) ^ (a1 * b1) ^ (a2 * b0) ^ (a3 * b3)) & 0x44444444u;
-    let s3 = ((a0 * b3) ^ (a1 * b2) ^ (a2 * b1) ^ (a3 * b0)) & 0x88888888u;
-    return s0 | s1 | s2 | s3;
+    let a0 = a & 0x9249u;
+    let a1 = a & 0x2492u;
+    let a2 = a & 0x4924u;
+    let b0 = b & 0x9249u;
+    let b1 = b & 0x2492u;
+    let b2 = b & 0x4924u;
+    let s0 = ((a0 * b0) ^ (a1 * b2) ^ (a2 * b1)) & 0x49249249u;
+    let s1 = ((a0 * b1) ^ (a1 * b0) ^ (a2 * b2)) & 0x92492492u;
+    let s2 = ((a0 * b2) ^ (a1 * b1) ^ (a2 * b0)) & 0x24924924u;
+    return s0 | s1 | s2;
 }
 
 // Carryless 32x32 -> 64-bit multiplication using branchless 3-way Karatsuba over carryless_mul_16.

@@ -137,7 +137,7 @@ fn gkr_bucket_256(
         }
         sh_s0[lid] = gf128_mul(gf128_mul(a0_val, b0_val), h0_val);
 
-        var acc_s2 = vec4<u32>(0u);
+        var acc_s2 = U256(ZERO, ZERO);
         for (var ia1: u32 = 0u; ia1 < 4u; ia1 += 1u) {
             let da = a0_val ^ t_p0[base1 + ia1];
             var mid: u32;
@@ -162,11 +162,13 @@ fn gkr_bucket_256(
                 );
                 if (hv.x != 0u || hv.y != 0u || hv.z != 0u || hv.w != 0u) {
                     let db = b0_val ^ t_p1[base1 + ib1];
-                    acc_s2 ^= gf128_mul(gf128_mul(da, db), hv);
+                    let p = gf128_mul_raw(gf128_mul(da, db), hv);
+                    acc_s2.lo ^= p.lo;
+                    acc_s2.hi ^= p.hi;
                 }
             }
         }
-        sh_s2[lid] = acc_s2;
+        sh_s2[lid] = gf128_reduce_256(acc_s2);
     }
     workgroupBarrier();
 
