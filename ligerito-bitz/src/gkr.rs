@@ -389,13 +389,20 @@ fn eval_eq62_round<T, S>(
     eq_b_rest: &[F],
     t_p0: &[T],
     t_p1: &[T],
-    b_rest_rows: usize,
+    active_b_rest: usize,
     split: S,
 ) -> (F, F)
 where
     T: AsRef<[F]> + Sync,
     S: Fn(u16) -> (usize, usize, usize, usize) + Sync + Copy,
 {
+    let tail_t0 = eq_b_rest[active_b_rest..]
+        .iter()
+        .fold(F::zero(), |a, b| a.add(b));
+    if active_b_rest == 0 {
+        return (tail_t0, F::zero());
+    }
+    let one = F::one();
     let eval_br = |mut state: (F, F, Vec<F>, Vec<F>, Vec<F>, Vec<F>), br: usize| {
         state.2.fill(F::zero());
         state.3.fill(F::zero());
@@ -403,13 +410,43 @@ where
         state.5.fill(F::zero());
         let nib_row = &nib16[br * l2..(br + 1) * l2];
         for c in 0..l2 {
-            let (x00, x10, x01, x11) = split(nib_row[c]);
+            let w = nib_row[c];
+            if w == 0 {
+                continue;
+            }
+            let (x00, x10, x01, x11) = split(w);
             let ec = eq_c_init[c];
-            state.2[x00 | (x10 << 4)] = state.2[x00 | (x10 << 4)].add(&ec);
-            state.3[x00 | (x11 << 4)] = state.3[x00 | (x11 << 4)].add(&ec);
-            state.4[x01 | (x10 << 4)] = state.4[x01 | (x10 << 4)].add(&ec);
-            state.5[x01 | (x11 << 4)] = state.5[x01 | (x11 << 4)].add(&ec);
+            let i00 = x00 | (x10 << 4);
+            if i00 != 0 {
+                state.2[i00] = state.2[i00].add(&ec);
+            }
+            let i01 = x00 | (x11 << 4);
+            if i01 != 0 {
+                state.3[i01] = state.3[i01].add(&ec);
+            }
+            let i10 = x01 | (x10 << 4);
+            if i10 != 0 {
+                state.4[i10] = state.4[i10].add(&ec);
+            }
+            let i11 = x01 | (x11 << 4);
+            if i11 != 0 {
+                state.5[i11] = state.5[i11].add(&ec);
+            }
         }
+        let mut s00 = F::zero();
+        let mut s01 = F::zero();
+        let mut s10 = F::zero();
+        let mut s11 = F::zero();
+        for i in 1..256 {
+            s00 = s00.add(&state.2[i]);
+            s01 = s01.add(&state.3[i]);
+            s10 = s10.add(&state.4[i]);
+            s11 = s11.add(&state.5[i]);
+        }
+        state.2[0] = one.add(&s00);
+        state.3[0] = one.add(&s01);
+        state.4[0] = one.add(&s10);
+        state.5[0] = one.add(&s11);
         let a0 = t_p0[2 * br].as_ref();
         let b0 = t_p1[2 * br].as_ref();
         let a1 = t_p0[2 * br + 1].as_ref();
@@ -453,8 +490,8 @@ where
         )
     };
     #[cfg(feature = "parallel")]
-    if b_rest_rows >= 4 {
-        let (a, b, _, _, _, _) = (0..b_rest_rows)
+    if active_b_rest >= 4 {
+        let (a, b, _, _, _, _) = (0..active_b_rest)
             .into_par_iter()
             .fold(init, eval_br)
             .reduce(
@@ -470,10 +507,10 @@ where
                     )
                 },
             );
-        return (a, b);
+        return (a.add(&tail_t0), b);
     }
-    let (a, b, _, _, _, _) = (0..b_rest_rows).fold(init(), eval_br);
-    (a, b)
+    let (a, b, _, _, _, _) = (0..active_b_rest).fold(init(), eval_br);
+    (a.add(&tail_t0), b)
 }
 
 /// Build only the layers needed when BitZ Section 6.2/6.3 bucketing is active (`r1 >= 4`).
@@ -768,6 +805,8 @@ fn prove_batched_grand_product_inner(
     debug_assert_eq!(&layers_data[0], g_mu);
     drop(p_layers);
 
+    let active_y = y.iter().rposition(|&yi| yi != F::one()).map_or(0, |i| i + 1);
+
     let mut cur_r_b: Vec<F> = Vec::new();
     let mut cur_r_c: Vec<F> = (0..r2).map(|_| challenge(fs)).collect();
     let mut cur_claim = mle_eval(g_mu, &cur_r_c);
@@ -778,6 +817,7 @@ fn prove_batched_grand_product_inner(
         let _p_layer = crate::pcs::prof::start(KN[k.min(23)]);
         let n_vars = k + r2; // b (0..k) FIRST, then c (k..k+r2)
         let mut cur_rows = 1usize << k;
+        let mut active_cur = active_y.div_ceil(1usize << (r1 - k));
         let next_layer = &layers_data[k + 1];
 
         let eq_c_init = eq_table(&cur_r_c);
@@ -810,85 +850,105 @@ fn prove_batched_grand_product_inner(
             let one = F::one();
             let mut r_taken = Vec::with_capacity(3);
 
-            // --- Round 0 (b_0): 4-bucket H0 + 16-bucket H2 -> ZERO inner-loop muls! ---
+            // --- Round 0 (b_0): 16-bucket H2 (zero-bucket eliminated) -> derive 4-bucket H0 -> ZERO inner-loop muls! ---
             {
-                let b_rest_rows = cur_rows / 2;
+                let active_b_rest = active_cur.div_ceil(2);
                 let alpha = cur_r_b[0];
                 let eq_b_rest = eq_table(&cur_r_b[1..]);
-                let eval_r0 = |(mut t0_acc, mut t_inf_acc, ref mut h0, ref mut h2): (F, F, [F; 4], [F; 16]), br: usize| {
-                    h0.fill(F::zero());
-                    h2.fill(F::zero());
-                    let nib_g = br / 4;
-                    let nib_shift = (br % 4) * 4;
-                    let nib_row = &nib16[nib_g * l2..(nib_g + 1) * l2];
-                    for c in 0..l2 {
-                        let n4 = ((nib_row[c] >> nib_shift) & 0xF) as usize;
-                        let ec = eq_c_init[c];
-                        h0[n4 & 3] = h0[n4 & 3].add(&ec);
-                        h2[n4] = h2[n4].add(&ec);
-                    }
-                    let y00 = y[4 * br];
-                    let y10 = y[4 * br + 1];
-                    let y01 = y[4 * br + 2];
-                    let y11 = y[4 * br + 3];
-                    let p00 = [one, y00];
-                    let p10 = [one, y10];
-                    let p01 = [one, y01];
-                    let p11 = [one, y11];
-                    let eb = eq_b_rest[br];
-                    let mut s0 = F::zero();
-                    for b0 in 0..2 {
-                        for b1 in 0..2 {
-                            s0 = s0.add(&p00[b0].mul(&p10[b1]).mul(&h0[b0 | (b1 << 1)]));
+                let tail_t0 = eq_b_rest[active_b_rest..]
+                    .iter()
+                    .fold(F::zero(), |a, b| a.add(b));
+                let (t0_acc, t_inf_acc) = if active_b_rest == 0 {
+                    (tail_t0, F::zero())
+                } else {
+                    let eval_r0 = |(mut t0_acc, mut t_inf_acc, ref mut h2): (F, F, [F; 16]), br: usize| {
+                        h2.fill(F::zero());
+                        let nib_g = br / 4;
+                        let nib_shift = (br % 4) * 4;
+                        let nib_row = &nib16[nib_g * l2..(nib_g + 1) * l2];
+                        for c in 0..l2 {
+                            let n4 = ((nib_row[c] >> nib_shift) & 0xF) as usize;
+                            if n4 != 0 {
+                                h2[n4] = h2[n4].add(&eq_c_init[c]);
+                            }
                         }
-                    }
-                    let mut s2 = F::zero();
-                    for b0 in 0..2 {
-                        for b1 in 0..2 {
-                            for b2 in 0..2 {
-                                for b3 in 0..2 {
-                                    let da = p00[b0].add(&p01[b2]);
-                                    let db = p10[b1].add(&p11[b3]);
-                                    s2 = s2.add(
-                                        &da.mul(&db)
-                                            .mul(&h2[b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)]),
-                                    );
+                        let mut sum_nz = F::zero();
+                        for i in 1..16 {
+                            sum_nz = sum_nz.add(&h2[i]);
+                        }
+                        h2[0] = one.add(&sum_nz);
+                        let mut h0 = [F::zero(); 4];
+                        for low in 0..4 {
+                            h0[low] = h2[low]
+                                .add(&h2[low | 4])
+                                .add(&h2[low | 8])
+                                .add(&h2[low | 12]);
+                        }
+                        let y00 = y[4 * br];
+                        let y10 = y[4 * br + 1];
+                        let y01 = y[4 * br + 2];
+                        let y11 = y[4 * br + 3];
+                        let p00 = [one, y00];
+                        let p10 = [one, y10];
+                        let p01 = [one, y01];
+                        let p11 = [one, y11];
+                        let eb = eq_b_rest[br];
+                        let mut s0 = F::zero();
+                        for b0 in 0..2 {
+                            for b1 in 0..2 {
+                                s0 = s0.add(&p00[b0].mul(&p10[b1]).mul(&h0[b0 | (b1 << 1)]));
+                            }
+                        }
+                        let mut s2 = F::zero();
+                        for b0 in 0..2 {
+                            for b1 in 0..2 {
+                                for b2 in 0..2 {
+                                    for b3 in 0..2 {
+                                        let da = p00[b0].add(&p01[b2]);
+                                        let db = p10[b1].add(&p11[b3]);
+                                        s2 = s2.add(
+                                            &da.mul(&db)
+                                                .mul(&h2[b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)]),
+                                        );
+                                    }
                                 }
                             }
                         }
-                    }
-                    t0_acc = t0_acc.add(&eb.mul(&s0));
-                    t_inf_acc = t_inf_acc.add(&eb.mul(&s2));
-                    (t0_acc, t_inf_acc, *h0, *h2)
-                };
-                #[cfg(feature = "parallel")]
-                let (t0_acc, t_inf_acc) = if b_rest_rows >= 8 {
-                    let (a, b, _, _) = (0..b_rest_rows)
-                        .into_par_iter()
-                        .fold(
-                            || (F::zero(), F::zero(), [F::zero(); 4], [F::zero(); 16]),
+                        t0_acc = t0_acc.add(&eb.mul(&s0));
+                        t_inf_acc = t_inf_acc.add(&eb.mul(&s2));
+                        (t0_acc, t_inf_acc, *h2)
+                    };
+                    #[cfg(feature = "parallel")]
+                    let (t0_active, t_inf_active) = if active_b_rest >= 8 {
+                        let (a, b, _) = (0..active_b_rest)
+                            .into_par_iter()
+                            .fold(
+                                || (F::zero(), F::zero(), [F::zero(); 16]),
+                                eval_r0,
+                            )
+                            .reduce(
+                                || (F::zero(), F::zero(), [F::zero(); 16]),
+                                |x, y| (x.0.add(&y.0), x.1.add(&y.1), [F::zero(); 16]),
+                            );
+                        (a, b)
+                    } else {
+                        let (a, b, _) = (0..active_b_rest).fold(
+                            (F::zero(), F::zero(), [F::zero(); 16]),
                             eval_r0,
-                        )
-                        .reduce(
-                            || (F::zero(), F::zero(), [F::zero(); 4], [F::zero(); 16]),
-                            |x, y| (x.0.add(&y.0), x.1.add(&y.1), [F::zero(); 4], [F::zero(); 16]),
                         );
-                    (a, b)
-                } else {
-                    let (a, b, _, _) = (0..b_rest_rows).fold(
-                        (F::zero(), F::zero(), [F::zero(); 4], [F::zero(); 16]),
-                        eval_r0,
-                    );
-                    (a, b)
+                        (a, b)
+                    };
+                    #[cfg(not(feature = "parallel"))]
+                    let (t0_active, t_inf_active) = {
+                        let (a, b, _) = (0..active_b_rest).fold(
+                            (F::zero(), F::zero(), [F::zero(); 16]),
+                            eval_r0,
+                        );
+                        (a, b)
+                    };
+                    (t0_active.add(&tail_t0), t_inf_active)
                 };
-                #[cfg(not(feature = "parallel"))]
-                let (t0_acc, t_inf_acc) = {
-                    let (a, b, _, _) = (0..b_rest_rows).fold(
-                        (F::zero(), F::zero(), [F::zero(); 4], [F::zero(); 16]),
-                        eval_r0,
-                    );
-                    (a, b)
-                };
+                active_cur = active_b_rest;
                 let t0_s = eq_prefix.mul(&t0_acc);
                 let t_inf_s = eq_prefix.mul(&t_inf_acc);
                 let raw = [val(t0_s), val(t_inf_s)];
@@ -916,87 +976,108 @@ fn prove_batched_grand_product_inner(
                 ));
             }
 
-            // --- Round 1 (b_1): 16-bucket H0 + 256-bucket H2 -> ZERO inner-loop muls! ---
+            // --- Round 1 (b_1): 256-bucket H2 (zero-bucket eliminated) -> derive 16-bucket H0 -> ZERO inner-loop muls! ---
             {
-                let b_rest_rows = groups_r1 / 2;
+                let active_b_rest = active_cur.div_ceil(2);
                 let alpha = cur_r_b[1];
                 let eq_b_rest = eq_table(&cur_r_b[2..]);
-                let eval_r1 = |mut state: (F, F, [F; 16], Vec<F>), br: usize| {
-                    state.2.fill(F::zero());
-                    state.3.fill(F::zero());
-                    let nib_g = br / 2;
-                    let nib_shift = (br % 2) * 8;
-                    let nib_row = &nib16[nib_g * l2..(nib_g + 1) * l2];
-                    for c in 0..l2 {
-                        let n8 = ((nib_row[c] >> nib_shift) & 0xFF) as usize;
-                        let ec = eq_c_init[c];
-                        state.2[n8 & 0x0F] = state.2[n8 & 0x0F].add(&ec);
-                        state.3[n8] = state.3[n8].add(&ec);
-                    }
-                    let a0 = &t2_p0[2 * br];
-                    let b0 = &t2_p1[2 * br];
-                    let a1 = &t2_p0[2 * br + 1];
-                    let b1 = &t2_p1[2 * br + 1];
-                    let eb = eq_b_rest[br];
-                    let mut s0 = F::zero();
-                    for ia in 0..4 {
-                        let ia_bit = (ia & 1) | ((ia & 2) << 1);
-                        for ib in 0..4 {
-                            let ib_bit = ((ib & 1) << 1) | ((ib & 2) << 2);
-                            s0 = s0.add(&a0[ia].mul(&b0[ib]).mul(&state.2[ia_bit | ib_bit]));
+                let tail_t0 = eq_b_rest[active_b_rest..]
+                    .iter()
+                    .fold(F::zero(), |a, b| a.add(b));
+                let (t0_acc, t_inf_acc) = if active_b_rest == 0 {
+                    (tail_t0, F::zero())
+                } else {
+                    let eval_r1 = |mut state: (F, F, Vec<F>), br: usize| {
+                        state.2.fill(F::zero());
+                        let nib_g = br / 2;
+                        let nib_shift = (br % 2) * 8;
+                        let nib_row = &nib16[nib_g * l2..(nib_g + 1) * l2];
+                        for c in 0..l2 {
+                            let n8 = ((nib_row[c] >> nib_shift) & 0xFF) as usize;
+                            if n8 != 0 {
+                                state.2[n8] = state.2[n8].add(&eq_c_init[c]);
+                            }
                         }
-                    }
-                    let mut s2 = F::zero();
-                    for ia0 in 0..4 {
-                        let ba0 = (ia0 & 1) | ((ia0 & 2) << 1);
-                        for ib0 in 0..4 {
-                            let bb0 = ((ib0 & 1) << 1) | ((ib0 & 2) << 2);
-                            let low = ba0 | bb0;
-                            for ia1 in 0..4 {
-                                let da = a0[ia0].add(&a1[ia1]);
-                                let ba1 = ((ia1 & 1) | ((ia1 & 2) << 1)) << 4;
-                                for ib1 in 0..4 {
-                                    let idx = low | ba1 | (((ib1 & 1) << 1) | ((ib1 & 2) << 2)) << 4;
-                                    let hv = state.3[idx];
-                                    if hv != F::zero() {
-                                        s2 = s2.add(&da.mul(&b0[ib0].add(&b1[ib1])).mul(&hv));
+                        let mut sum_nz = F::zero();
+                        for i in 1..256 {
+                            sum_nz = sum_nz.add(&state.2[i]);
+                        }
+                        state.2[0] = one.add(&sum_nz);
+                        let mut h0 = [F::zero(); 16];
+                        for low in 0..16 {
+                            let mut acc = F::zero();
+                            for hi in 0..16 {
+                                acc = acc.add(&state.2[low | (hi << 4)]);
+                            }
+                            h0[low] = acc;
+                        }
+                        let a0 = &t2_p0[2 * br];
+                        let b0 = &t2_p1[2 * br];
+                        let a1 = &t2_p0[2 * br + 1];
+                        let b1 = &t2_p1[2 * br + 1];
+                        let eb = eq_b_rest[br];
+                        let mut s0 = F::zero();
+                        for ia in 0..4 {
+                            let ia_bit = (ia & 1) | ((ia & 2) << 1);
+                            for ib in 0..4 {
+                                let ib_bit = ((ib & 1) << 1) | ((ib & 2) << 2);
+                                s0 = s0.add(&a0[ia].mul(&b0[ib]).mul(&h0[ia_bit | ib_bit]));
+                            }
+                        }
+                        let mut s2 = F::zero();
+                        for ia0 in 0..4 {
+                            let ba0 = (ia0 & 1) | ((ia0 & 2) << 1);
+                            for ib0 in 0..4 {
+                                let bb0 = ((ib0 & 1) << 1) | ((ib0 & 2) << 2);
+                                let low = ba0 | bb0;
+                                for ia1 in 0..4 {
+                                    let da = a0[ia0].add(&a1[ia1]);
+                                    let ba1 = ((ia1 & 1) | ((ia1 & 2) << 1)) << 4;
+                                    for ib1 in 0..4 {
+                                        let idx = low | ba1 | (((ib1 & 1) << 1) | ((ib1 & 2) << 2)) << 4;
+                                        let hv = state.2[idx];
+                                        if hv != F::zero() {
+                                            s2 = s2.add(&da.mul(&b0[ib0].add(&b1[ib1])).mul(&hv));
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    state.0 = state.0.add(&eb.mul(&s0));
-                    state.1 = state.1.add(&eb.mul(&s2));
-                    state
-                };
-                #[cfg(feature = "parallel")]
-                let (t0_acc, t_inf_acc) = if b_rest_rows >= 8 {
-                    let (a, b, _, _) = (0..b_rest_rows)
-                        .into_par_iter()
-                        .fold(
-                            || (F::zero(), F::zero(), [F::zero(); 16], vec![F::zero(); 256]),
+                        state.0 = state.0.add(&eb.mul(&s0));
+                        state.1 = state.1.add(&eb.mul(&s2));
+                        state
+                    };
+                    #[cfg(feature = "parallel")]
+                    let (t0_active, t_inf_active) = if active_b_rest >= 8 {
+                        let (a, b, _) = (0..active_b_rest)
+                            .into_par_iter()
+                            .fold(
+                                || (F::zero(), F::zero(), vec![F::zero(); 256]),
+                                eval_r1,
+                            )
+                            .reduce(
+                                || (F::zero(), F::zero(), Vec::new()),
+                                |x, y| (x.0.add(&y.0), x.1.add(&y.1), Vec::new()),
+                            );
+                        (a, b)
+                    } else {
+                        let (a, b, _) = (0..active_b_rest).fold(
+                            (F::zero(), F::zero(), vec![F::zero(); 256]),
                             eval_r1,
-                        )
-                        .reduce(
-                            || (F::zero(), F::zero(), [F::zero(); 16], Vec::new()),
-                            |x, y| (x.0.add(&y.0), x.1.add(&y.1), [F::zero(); 16], Vec::new()),
                         );
-                    (a, b)
-                } else {
-                    let (a, b, _, _) = (0..b_rest_rows).fold(
-                        (F::zero(), F::zero(), [F::zero(); 16], vec![F::zero(); 256]),
-                        eval_r1,
-                    );
-                    (a, b)
+                        (a, b)
+                    };
+                    #[cfg(not(feature = "parallel"))]
+                    let (t0_active, t_inf_active) = {
+                        let (a, b, _) = (0..active_b_rest).fold(
+                            (F::zero(), F::zero(), vec![F::zero(); 256]),
+                            eval_r1,
+                        );
+                        (a, b)
+                    };
+                    (t0_active.add(&tail_t0), t_inf_active)
                 };
-                #[cfg(not(feature = "parallel"))]
-                let (t0_acc, t_inf_acc) = {
-                    let (a, b, _, _) = (0..b_rest_rows).fold(
-                        (F::zero(), F::zero(), [F::zero(); 16], vec![F::zero(); 256]),
-                        eval_r1,
-                    );
-                    (a, b)
-                };
+                active_cur = active_b_rest;
                 let t0_s = eq_prefix.mul(&t0_acc);
                 let t_inf_s = eq_prefix.mul(&t_inf_acc);
                 let raw = [val(t0_s), val(t_inf_s)];
@@ -1022,7 +1103,7 @@ fn prove_batched_grand_product_inner(
 
             // --- Round 2 (b_2): BitZ Eq. 62 4-way 256-bucket split -> ZERO inner-loop muls! ---
             let r2_ch = {
-                let b_rest_rows = groups_r2 / 2;
+                let active_b_rest = active_cur.div_ceil(2);
                 let alpha = cur_r_b[2];
                 let eq_b_rest = eq_table(&cur_r_b[3..]);
                 let (t0_acc, t_inf_acc) = eval_eq62_round(
@@ -1032,9 +1113,10 @@ fn prove_batched_grand_product_inner(
                     &eq_b_rest,
                     &t3_p0,
                     &t3_p1,
-                    b_rest_rows,
+                    active_b_rest,
                     split_interleaved_16,
                 );
+                active_cur = active_b_rest;
                 emit_gruen_round(
                     fs,
                     alpha,
@@ -1049,17 +1131,22 @@ fn prove_batched_grand_product_inner(
 
             // Materialize 8× smaller folded `(p0, p1)` directly from `T^{(3)}`!
             let rem_rows = groups_r2 / 2;
-            let (p0_mat, p1_mat) = materialize_from_t16(
-                nib16,
-                l2,
-                &t3_p0,
-                &t3_p1,
-                rem_rows,
-                r2_ch,
-                split_interleaved_16,
-            );
             cur_rows = rem_rows;
-            (p0_mat, p1_mat, eq_table(&cur_r_b[3..]))
+            if active_cur == 0 {
+                (Vec::new(), Vec::new(), eq_table(&cur_r_b[3..]))
+            } else {
+                let active_even = ((active_cur + 1) & !1).min(rem_rows);
+                let (p0_mat, p1_mat) = materialize_from_t16(
+                    nib16,
+                    l2,
+                    &t3_p0,
+                    &t3_p1,
+                    active_even,
+                    r2_ch,
+                    split_interleaved_16,
+                );
+                (p0_mat, p1_mat, eq_table(&cur_r_b[3..]))
+            }
         } else if max_bucket_rounds == 2 {
             // Layer `k == r1 - 2`: each side of `L_{r1-1}` is a 2-bit product (4-entry LUT).
             let one = F::one();
@@ -1074,82 +1161,103 @@ fn prove_batched_grand_product_inner(
                 t1_p1.push([one, y2, y3, y2.mul(&y3)]);
             }
 
-            // --- Round 0 (b_0): 16-bucket H0 + 256-bucket H2 over 8-bit lanes -> ZERO inner-loop muls! ---
+            // --- Round 0 (b_0): 256-bucket H2 (zero-bucket eliminated) -> derive 16-bucket H0 -> ZERO inner-loop muls! ---
             let r0 = {
-                let b_rest_rows = cur_rows / 2;
+                let active_b_rest = active_cur.div_ceil(2);
                 let alpha = cur_r_b[0];
                 let eq_b_rest = eq_table(&cur_r_b[1..]);
-                let eval_r0 = |mut state: (F, F, [F; 16], Vec<F>), br: usize| {
-                    state.2.fill(F::zero());
-                    state.3.fill(F::zero());
-                    let nib_g = br / 2;
-                    let nib_shift = (br % 2) * 8;
-                    let nib_row = &nib16[nib_g * l2..(nib_g + 1) * l2];
-                    for c in 0..l2 {
-                        let n8 = ((nib_row[c] >> nib_shift) & 0xFF) as usize;
-                        let ec = eq_c_init[c];
-                        state.2[n8 & 0x0F] = state.2[n8 & 0x0F].add(&ec);
-                        state.3[n8] = state.3[n8].add(&ec);
-                    }
-                    let a0 = &t1_p0[2 * br];
-                    let b0 = &t1_p1[2 * br];
-                    let a1 = &t1_p0[2 * br + 1];
-                    let b1 = &t1_p1[2 * br + 1];
-                    let eb = eq_b_rest[br];
-                    let mut s0 = F::zero();
-                    for ia in 0..4 {
-                        for ib in 0..4 {
-                            s0 = s0.add(&a0[ia].mul(&b0[ib]).mul(&state.2[ia | (ib << 2)]));
+                let tail_t0 = eq_b_rest[active_b_rest..]
+                    .iter()
+                    .fold(F::zero(), |a, b| a.add(b));
+                let (t0_acc, t_inf_acc) = if active_b_rest == 0 {
+                    (tail_t0, F::zero())
+                } else {
+                    let eval_r0 = |mut state: (F, F, Vec<F>), br: usize| {
+                        state.2.fill(F::zero());
+                        let nib_g = br / 2;
+                        let nib_shift = (br % 2) * 8;
+                        let nib_row = &nib16[nib_g * l2..(nib_g + 1) * l2];
+                        for c in 0..l2 {
+                            let n8 = ((nib_row[c] >> nib_shift) & 0xFF) as usize;
+                            if n8 != 0 {
+                                state.2[n8] = state.2[n8].add(&eq_c_init[c]);
+                            }
                         }
-                    }
-                    let mut s2 = F::zero();
-                    for ia0 in 0..4 {
-                        for ib0 in 0..4 {
-                            let low = ia0 | (ib0 << 2);
-                            for ia1 in 0..4 {
-                                let da = a0[ia0].add(&a1[ia1]);
-                                let mid = low | (ia1 << 4);
-                                for ib1 in 0..4 {
-                                    let hv = state.3[mid | (ib1 << 6)];
-                                    if hv != F::zero() {
-                                        s2 = s2.add(&da.mul(&b0[ib0].add(&b1[ib1])).mul(&hv));
+                        let mut sum_nz = F::zero();
+                        for i in 1..256 {
+                            sum_nz = sum_nz.add(&state.2[i]);
+                        }
+                        state.2[0] = one.add(&sum_nz);
+                        let mut h0 = [F::zero(); 16];
+                        for low in 0..16 {
+                            let mut acc = F::zero();
+                            for hi in 0..16 {
+                                acc = acc.add(&state.2[low | (hi << 4)]);
+                            }
+                            h0[low] = acc;
+                        }
+                        let a0 = &t1_p0[2 * br];
+                        let b0 = &t1_p1[2 * br];
+                        let a1 = &t1_p0[2 * br + 1];
+                        let b1 = &t1_p1[2 * br + 1];
+                        let eb = eq_b_rest[br];
+                        let mut s0 = F::zero();
+                        for ia in 0..4 {
+                            for ib in 0..4 {
+                                s0 = s0.add(&a0[ia].mul(&b0[ib]).mul(&h0[ia | (ib << 2)]));
+                            }
+                        }
+                        let mut s2 = F::zero();
+                        for ia0 in 0..4 {
+                            for ib0 in 0..4 {
+                                let low = ia0 | (ib0 << 2);
+                                for ia1 in 0..4 {
+                                    let da = a0[ia0].add(&a1[ia1]);
+                                    let mid = low | (ia1 << 4);
+                                    for ib1 in 0..4 {
+                                        let hv = state.2[mid | (ib1 << 6)];
+                                        if hv != F::zero() {
+                                            s2 = s2.add(&da.mul(&b0[ib0].add(&b1[ib1])).mul(&hv));
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    state.0 = state.0.add(&eb.mul(&s0));
-                    state.1 = state.1.add(&eb.mul(&s2));
-                    state
-                };
-                #[cfg(feature = "parallel")]
-                let (t0_acc, t_inf_acc) = if b_rest_rows >= 8 {
-                    let (a, b, _, _) = (0..b_rest_rows)
-                        .into_par_iter()
-                        .fold(
-                            || (F::zero(), F::zero(), [F::zero(); 16], vec![F::zero(); 256]),
+                        state.0 = state.0.add(&eb.mul(&s0));
+                        state.1 = state.1.add(&eb.mul(&s2));
+                        state
+                    };
+                    #[cfg(feature = "parallel")]
+                    let (t0_active, t_inf_active) = if active_b_rest >= 8 {
+                        let (a, b, _) = (0..active_b_rest)
+                            .into_par_iter()
+                            .fold(
+                                || (F::zero(), F::zero(), vec![F::zero(); 256]),
+                                eval_r0,
+                            )
+                            .reduce(
+                                || (F::zero(), F::zero(), Vec::new()),
+                                |x, y| (x.0.add(&y.0), x.1.add(&y.1), Vec::new()),
+                            );
+                        (a, b)
+                    } else {
+                        let (a, b, _) = (0..active_b_rest).fold(
+                            (F::zero(), F::zero(), vec![F::zero(); 256]),
                             eval_r0,
-                        )
-                        .reduce(
-                            || (F::zero(), F::zero(), [F::zero(); 16], Vec::new()),
-                            |x, y| (x.0.add(&y.0), x.1.add(&y.1), [F::zero(); 16], Vec::new()),
                         );
-                    (a, b)
-                } else {
-                    let (a, b, _, _) = (0..b_rest_rows).fold(
-                        (F::zero(), F::zero(), [F::zero(); 16], vec![F::zero(); 256]),
-                        eval_r0,
-                    );
-                    (a, b)
+                        (a, b)
+                    };
+                    #[cfg(not(feature = "parallel"))]
+                    let (t0_active, t_inf_active) = {
+                        let (a, b, _) = (0..active_b_rest).fold(
+                            (F::zero(), F::zero(), vec![F::zero(); 256]),
+                            eval_r0,
+                        );
+                        (a, b)
+                    };
+                    (t0_active.add(&tail_t0), t_inf_active)
                 };
-                #[cfg(not(feature = "parallel"))]
-                let (t0_acc, t_inf_acc) = {
-                    let (a, b, _, _) = (0..b_rest_rows).fold(
-                        (F::zero(), F::zero(), [F::zero(); 16], vec![F::zero(); 256]),
-                        eval_r0,
-                    );
-                    (a, b)
-                };
+                active_cur = active_b_rest;
                 emit_gruen_round(
                     fs,
                     alpha,
@@ -1173,7 +1281,7 @@ fn prove_batched_grand_product_inner(
 
             // --- Round 1 (b_1): BitZ Eq. 62 4-way 256-bucket split -> ZERO inner-loop muls! ---
             let r1_ch = {
-                let b_rest_rows = groups_r1 / 2;
+                let active_b_rest = active_cur.div_ceil(2);
                 let alpha = cur_r_b[1];
                 let eq_b_rest = eq_table(&cur_r_b[2..]);
                 let (t0_acc, t_inf_acc) = eval_eq62_round(
@@ -1183,9 +1291,10 @@ fn prove_batched_grand_product_inner(
                     &eq_b_rest,
                     &t2_p0,
                     &t2_p1,
-                    b_rest_rows,
+                    active_b_rest,
                     split_paired_16,
                 );
+                active_cur = active_b_rest;
                 emit_gruen_round(
                     fs,
                     alpha,
@@ -1200,17 +1309,22 @@ fn prove_batched_grand_product_inner(
 
             // Materialize 4× smaller folded `(p0, p1)` directly from `T^{(2)}`!
             let rem_rows = groups_r1 / 2;
-            let (p0_mat, p1_mat) = materialize_from_t16(
-                nib16,
-                l2,
-                &t2_p0,
-                &t2_p1,
-                rem_rows,
-                r1_ch,
-                split_paired_16,
-            );
             cur_rows = rem_rows;
-            (p0_mat, p1_mat, eq_table(&cur_r_b[2..]))
+            if active_cur == 0 {
+                (Vec::new(), Vec::new(), eq_table(&cur_r_b[2..]))
+            } else {
+                let active_even = ((active_cur + 1) & !1).min(rem_rows);
+                let (p0_mat, p1_mat) = materialize_from_t16(
+                    nib16,
+                    l2,
+                    &t2_p0,
+                    &t2_p1,
+                    active_even,
+                    r1_ch,
+                    split_paired_16,
+                );
+                (p0_mat, p1_mat, eq_table(&cur_r_b[2..]))
+            }
         } else if max_bucket_rounds == 1 {
             // Layer `k == r1 - 3`: each side of `L_{r1-2}` is a 4-bit product (16-entry LUT).
             let mut t1_p0: Vec<[F; 16]> = Vec::with_capacity(cur_rows);
@@ -1222,7 +1336,7 @@ fn prove_batched_grand_product_inner(
 
             // --- Round 0 (b_0): BitZ Eq. 62 4-way 256-bucket split -> ZERO inner-loop muls! ---
             let r0 = {
-                let b_rest_rows = cur_rows / 2;
+                let active_b_rest = active_cur.div_ceil(2);
                 let alpha = cur_r_b[0];
                 let eq_b_rest = eq_table(&cur_r_b[1..]);
                 let (t0_acc, t_inf_acc) = eval_eq62_round(
@@ -1232,9 +1346,10 @@ fn prove_batched_grand_product_inner(
                     &eq_b_rest,
                     &t1_p0,
                     &t1_p1,
-                    b_rest_rows,
+                    active_b_rest,
                     split_quad_16,
                 );
+                active_cur = active_b_rest;
                 emit_gruen_round(
                     fs,
                     alpha,
@@ -1249,17 +1364,22 @@ fn prove_batched_grand_product_inner(
 
             // Materialize 2× smaller folded `(p0, p1)` directly from `T^{(1)}`!
             let rem_rows = cur_rows / 2;
-            let (p0_mat, p1_mat) = materialize_from_t16(
-                nib16,
-                l2,
-                &t1_p0,
-                &t1_p1,
-                rem_rows,
-                r0,
-                split_quad_16,
-            );
             cur_rows = rem_rows;
-            (p0_mat, p1_mat, eq_table(&cur_r_b[1..]))
+            if active_cur == 0 {
+                (Vec::new(), Vec::new(), eq_table(&cur_r_b[1..]))
+            } else {
+                let active_even = ((active_cur + 1) & !1).min(rem_rows);
+                let (p0_mat, p1_mat) = materialize_from_t16(
+                    nib16,
+                    l2,
+                    &t1_p0,
+                    &t1_p1,
+                    active_even,
+                    r0,
+                    split_quad_16,
+                );
+                (p0_mat, p1_mat, eq_table(&cur_r_b[1..]))
+            }
         } else {
             if k == 0 {
                 (
@@ -1280,57 +1400,66 @@ fn prove_batched_grand_product_inner(
         for b_round in max_bucket_rounds..k {
             let alpha = cur_r_b[b_round];
             let next_rows = cur_rows / 2;
+            let active_next = active_cur.div_ceil(2);
             let eq_b_rest = eq_table(&cur_r_b[b_round + 1..]);
-            let (m0, m1, stride, off0, off1): (&[F], &[F], usize, usize, usize) = if in_place {
-                (next_layer, next_layer, 2, 0, 1)
+            let tail_t0 = eq_b_rest[active_next..]
+                .iter()
+                .fold(F::zero(), |a, b| a.add(b));
+            let (t0_acc, t_inf_acc) = if active_next == 0 {
+                (tail_t0, F::zero())
             } else {
-                (&p0, &p1, 1, 0, 0)
-            };
-            let row_of = |m: &'_ [F], i: usize, off: usize| -> usize {
-                let _ = m;
-                (i * stride + off) * l2
-            };
-            let eval_br = |br: usize| {
-                let ra0 = row_of(m0, 2 * br, off0);
-                let ra1 = row_of(m0, 2 * br + 1, off0);
-                let rb0 = row_of(m1, 2 * br, off1);
-                let rb1 = row_of(m1, 2 * br + 1, off1);
-                let a0_row = &m0[ra0..ra0 + l2];
-                let a1_row = &m0[ra1..ra1 + l2];
-                let b0_row = &m1[rb0..rb0 + l2];
-                let b1_row = &m1[rb1..rb1 + l2];
-                let mut s0 = F::zero();
-                let mut s2 = F::zero();
-                for c in 0..l2 {
-                    let ec = eq_c_init[c];
-                    let a0 = a0_row[c];
-                    let b0 = b0_row[c];
-                    s0 = s0.add(&ec.mul(&a0).mul(&b0));
-                    s2 = s2.add(&ec.mul(&a0.add(&a1_row[c])).mul(&b0.add(&b1_row[c])));
-                }
-                let eb = eq_b_rest[br];
-                (eb.mul(&s0), eb.mul(&s2))
-            };
-            #[cfg(feature = "parallel")]
-            let (t0_acc, t_inf_acc) = if next_rows * l2 >= 2048 {
-                (0..next_rows)
-                    .into_par_iter()
-                    .map(eval_br)
-                    .reduce(
-                        || (F::zero(), F::zero()),
+                let (m0, m1, stride, off0, off1): (&[F], &[F], usize, usize, usize) = if in_place {
+                    (next_layer, next_layer, 2, 0, 1)
+                } else {
+                    (&p0, &p1, 1, 0, 0)
+                };
+                let row_of = |m: &'_ [F], i: usize, off: usize| -> usize {
+                    let _ = m;
+                    (i * stride + off) * l2
+                };
+                let eval_br = |br: usize| {
+                    let ra0 = row_of(m0, 2 * br, off0);
+                    let ra1 = row_of(m0, 2 * br + 1, off0);
+                    let rb0 = row_of(m1, 2 * br, off1);
+                    let rb1 = row_of(m1, 2 * br + 1, off1);
+                    let a0_row = &m0[ra0..ra0 + l2];
+                    let a1_row = &m0[ra1..ra1 + l2];
+                    let b0_row = &m1[rb0..rb0 + l2];
+                    let b1_row = &m1[rb1..rb1 + l2];
+                    let mut s0 = F::zero();
+                    let mut s2 = F::zero();
+                    for c in 0..l2 {
+                        let ec = eq_c_init[c];
+                        let a0 = a0_row[c];
+                        let b0 = b0_row[c];
+                        s0 = s0.add(&ec.mul(&a0).mul(&b0));
+                        s2 = s2.add(&ec.mul(&a0.add(&a1_row[c])).mul(&b0.add(&b1_row[c])));
+                    }
+                    let eb = eq_b_rest[br];
+                    (eb.mul(&s0), eb.mul(&s2))
+                };
+                #[cfg(feature = "parallel")]
+                let (t0_active, t_inf_active) = if active_next * l2 >= 2048 {
+                    (0..active_next)
+                        .into_par_iter()
+                        .map(eval_br)
+                        .reduce(
+                            || (F::zero(), F::zero()),
+                            |a, b| (a.0.add(&b.0), a.1.add(&b.1)),
+                        )
+                } else {
+                    (0..active_next).map(eval_br).fold(
+                        (F::zero(), F::zero()),
                         |a, b| (a.0.add(&b.0), a.1.add(&b.1)),
                     )
-            } else {
-                (0..next_rows).map(eval_br).fold(
+                };
+                #[cfg(not(feature = "parallel"))]
+                let (t0_active, t_inf_active) = (0..active_next).map(eval_br).fold(
                     (F::zero(), F::zero()),
                     |a, b| (a.0.add(&b.0), a.1.add(&b.1)),
-                )
+                );
+                (t0_active.add(&tail_t0), t_inf_active)
             };
-            #[cfg(not(feature = "parallel"))]
-            let (t0_acc, t_inf_acc) = (0..next_rows).map(eval_br).fold(
-                (F::zero(), F::zero()),
-                |a, b| (a.0.add(&b.0), a.1.add(&b.1)),
-            );
             let t0_s = eq_prefix.mul(&t0_acc);
             let t_inf_s = eq_prefix.mul(&t_inf_acc);
             let raw = [val(t0_s), val(t_inf_s)];
@@ -1341,23 +1470,37 @@ fn prove_batched_grand_product_inner(
             eq_prefix = eq_prefix.mul(&F::one().add(&alpha).add(&rj));
             rounds.push(raw);
             r_b_new.push(rj);
-            let (np0, np1) = if in_place {
-                (
-                    fold_b_rows_strided(next_layer, cur_rows, l2, rj, 2, 0),
-                    fold_b_rows_strided(next_layer, cur_rows, l2, rj, 2, 1),
-                )
-            } else {
-                (
-                    fold_b_rows_lsb(&p0, cur_rows, l2, rj),
-                    fold_b_rows_lsb(&p1, cur_rows, l2, rj),
-                )
-            };
-            p0 = np0;
-            p1 = np1;
-            in_place = false;
+            if active_next > 0 {
+                let active_even = ((active_cur + 1) & !1).min(cur_rows);
+                let next_active_even = ((active_next + 1) & !1).min(next_rows);
+                let (mut np0, mut np1) = if in_place {
+                    (
+                        fold_b_rows_strided(next_layer, active_even, l2, rj, 2, 0),
+                        fold_b_rows_strided(next_layer, active_even, l2, rj, 2, 1),
+                    )
+                } else {
+                    (
+                        fold_b_rows_lsb(&p0, active_even, l2, rj),
+                        fold_b_rows_lsb(&p1, active_even, l2, rj),
+                    )
+                };
+                if next_active_even > active_next {
+                    np0.resize(next_active_even * l2, F::one());
+                    np1.resize(next_active_even * l2, F::one());
+                }
+                p0 = np0;
+                p1 = np1;
+                in_place = false;
+            }
             cur_rows = next_rows;
+            active_cur = active_next;
             let _ = &eq_b;
             eq_b = eq_b_rest;
+        }
+
+        if active_cur == 0 {
+            p0 = vec![F::one(); l2];
+            p1 = vec![F::one(); l2];
         }
 
         // Now `cur_rows == 1`: fold `c` variables (0..r2) with Gruen eq-factorization!
