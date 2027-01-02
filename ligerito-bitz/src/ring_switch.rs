@@ -185,23 +185,8 @@ pub fn ring_switch_claim(
     #[cfg(not(feature = "parallel"))]
     let row_w: Vec<F> = z.iter().map(compute_row_w).collect();
 
-    // Combined claim weights over packed `P[i * cols_packed + k]`.
-    let mut weights = Vec::with_capacity(l1 * cols_packed);
-    for (i, &rw) in row_w.iter().enumerate() {
-        if rw == F::zero() {
-            continue;
-        }
-        for (k, &ak) in a_pows.iter().enumerate() {
-            let w = rw.mul(&ak);
-            if w != F::zero() {
-                weights.push((i * cols_packed + k, w));
-            }
-        }
-    }
-
-    // Claimed batched evaluation value from bit-decomposed `c`.
-    let mut value = F::zero();
-    for (k, &ak) in a_pows.iter().enumerate() {
+    // Claimed batched evaluation value from bit-decomposed `c` (parallel across packed columns).
+    let compute_col_val = |(k, &ak): (usize, &F)| -> F {
         let mut s_words = [0u32; 128];
         for b in 0..32 {
             let cb_words = decompose_bits_128(c[k * 32 + b]);
@@ -220,10 +205,28 @@ pub fn ring_switch_claim(
                 inner = inner.add(&g_pows[m].mul(&F::from(T::from(s_words[m]))));
             }
         }
-        value = value.add(&ak.mul(&inner));
-    }
+        ak.mul(&inner)
+    };
+    #[cfg(feature = "parallel")]
+    let value: F = if cols_packed >= 32 {
+        a_pows
+            .par_iter()
+            .enumerate()
+            .map(compute_col_val)
+            .reduce(F::zero, |acc, x| acc.add(&x))
+    } else {
+        a_pows
+            .iter()
+            .enumerate()
+            .fold(F::zero(), |acc, pair| acc.add(&compute_col_val(pair)))
+    };
+    #[cfg(not(feature = "parallel"))]
+    let value: F = a_pows
+        .iter()
+        .enumerate()
+        .fold(F::zero(), |acc, pair| acc.add(&compute_col_val(pair)));
 
-    LinearClaim { weights, value }
+    LinearClaim::outer_product(row_w, a_pows, value)
 }
 
 #[cfg(test)]

@@ -91,13 +91,16 @@ pub fn pow_g(exp: u128) -> F {
         }
         t
     });
-    let bytes = exp.to_le_bytes();
+    let mut e = exp;
+    let mut i = 0usize;
     let mut acc = F::one();
-    for i in 0..16 {
-        let b = bytes[i];
+    while e != 0 {
+        let b = (e & 0xff) as usize;
         if b != 0 {
-            acc = acc.mul(&tbl[i][b as usize]);
+            acc = acc.mul(&tbl[i][b]);
         }
+        e >>= 8;
+        i += 1;
     }
     acc
 }

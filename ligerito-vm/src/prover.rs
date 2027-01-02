@@ -489,10 +489,7 @@ fn build_cm_claims(
                 _ => unreachable!(),
             }
         }
-        claims.push(LinearClaim {
-            weights,
-            value: claimed[m_idx],
-        });
+        claims.push(LinearClaim::sparse(weights, claimed[m_idx]));
     }
 
     if let Some((r, r_expected)) = r_and_mask {
@@ -512,10 +509,7 @@ fn build_cm_claims(
             push_elem_weights(&mut r_weights, cm, base + 4, s.mul(&rl.add(&rl2)), &b);
             push_elem_weights(&mut r_weights, cm, base + 8, s.mul(&rl.add(&rl3)), &b);
         }
-        claims.push(LinearClaim {
-            weights: r_weights,
-            value: r_expected,
-        });
+        claims.push(LinearClaim::sparse(r_weights, r_expected));
     }
 
     if let (Some(zk), Some((gammas, eval_mask))) = (&cm.zk, gammas_and_eval) {
@@ -532,10 +526,7 @@ fn build_cm_claims(
                 }
             }
         }
-        claims.push(LinearClaim {
-            weights: e_weights,
-            value: eval_mask,
-        });
+        claims.push(LinearClaim::sparse(e_weights, eval_mask));
     }
 
     claims

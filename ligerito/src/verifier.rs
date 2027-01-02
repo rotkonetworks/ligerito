@@ -2,7 +2,7 @@
 use alloc::vec::Vec;
 
 use crate::{
-    eval_proof::{absorb_claims, absorb_linear_claims, EvalClaim, LinearClaim},
+    eval_proof::{absorb_claims, absorb_linear_claims, EvalClaim, LinearClaim, LinearClaimForm},
     sumcheck_polys::{eval_round_poly, precompute_alpha_powers, tensorized_dot_product},
     transcript::{FiatShamir, Transcript, QUERY_GRIND_DOMAIN},
     utils::{eval_sk_at_vks, hash_row},
@@ -626,9 +626,7 @@ where
     };
     let expected_eval_rounds = if claims.is_empty() { 0 } else { config.initial_k };
     if proof.eval_rounds.len() != expected_eval_rounds
-        || claims
-            .iter()
-            .any(|c| c.weights.iter().any(|(idx, _)| *idx >= poly_len))
+        || claims.iter().any(|c| !c.check_bounds(poly_len))
     {
         return Ok(false);
     }
@@ -720,52 +718,273 @@ where
         let mut row_acc = vec![U::zero(); num_rows];
         let mut eq_col_scaled = vec![U::zero(); row_width];
         for (c, &a) in claims.iter().zip(&eval_alphas) {
-            if c.weights.is_empty() || a == U::zero() {
+            if a == U::zero() || c.logical_len() == 0 {
                 continue;
             }
             for col in 0..row_width {
                 eq_col_scaled[col] = a.mul(&eq_col_lsb[col]);
             }
-            #[cfg(feature = "parallel")]
-            if c.weights.len() >= 16_384 {
-                use rayon::prelude::*;
-                let local_acc = c
-                    .weights
-                    .par_chunks(16_384)
-                    .fold(
-                        || vec![U::zero(); num_rows],
-                        |mut acc, chunk| {
-                            for &(idx, w) in chunk {
-                                if w == U::zero() {
+            match &c.form {
+                LinearClaimForm::Sparse(weights) => {
+                    #[cfg(feature = "parallel")]
+                    if weights.len() >= 16_384 {
+                        use rayon::prelude::*;
+                        let local_acc = weights
+                            .par_chunks(16_384)
+                            .fold(
+                                || vec![U::zero(); num_rows],
+                                |mut acc, chunk| {
+                                    for &(idx, w) in chunk {
+                                        if w == U::zero() {
+                                            continue;
+                                        }
+                                        let row_idx = idx >> k;
+                                        acc[row_idx] =
+                                            acc[row_idx].add(&w.mul(&eq_col_scaled[idx & col_mask]));
+                                    }
+                                    acc
+                                },
+                            )
+                            .reduce(
+                                || vec![U::zero(); num_rows],
+                                |mut a_acc, b_acc| {
+                                    for (dst, src) in a_acc.iter_mut().zip(b_acc.iter()) {
+                                        *dst = dst.add(src);
+                                    }
+                                    a_acc
+                                },
+                            );
+                        for (dst, src) in row_acc.iter_mut().zip(local_acc.iter()) {
+                            *dst = dst.add(src);
+                        }
+                        continue;
+                    }
+                    for &(idx, w) in weights {
+                        if w == U::zero() {
+                            continue;
+                        }
+                        let row_idx = idx >> k;
+                        row_acc[row_idx] =
+                            row_acc[row_idx].add(&w.mul(&eq_col_scaled[idx & col_mask]));
+                    }
+                }
+                LinearClaimForm::OuterProduct { row_w, col_w, .. } => {
+                    let cols = col_w.len();
+                    if cols >= row_width && cols % row_width == 0 {
+                        let blocks = cols / row_width;
+                        let mut block_dot = vec![U::zero(); blocks];
+                        for b in 0..blocks {
+                            let mut d = U::zero();
+                            let off = b * row_width;
+                            for col in 0..row_width {
+                                d = d.add(&col_w[off + col].mul(&eq_col_scaled[col]));
+                            }
+                            block_dot[b] = d;
+                        }
+                        for (i, &rw) in row_w.iter().enumerate() {
+                            if rw == U::zero() {
+                                continue;
+                            }
+                            let dst_row = i * blocks;
+                            for b in 0..blocks {
+                                row_acc[dst_row + b] =
+                                    row_acc[dst_row + b].add(&rw.mul(&block_dot[b]));
+                            }
+                        }
+                    } else if row_width > cols && row_width % cols == 0 {
+                        let rpl = row_width / cols;
+                        let mut sub_dot = vec![U::zero(); rpl];
+                        for r in 0..rpl {
+                            let mut d = U::zero();
+                            let off = r * cols;
+                            for col in 0..cols {
+                                d = d.add(&col_w[col].mul(&eq_col_scaled[off + col]));
+                            }
+                            sub_dot[r] = d;
+                        }
+                        for (i, &rw) in row_w.iter().enumerate() {
+                            if rw == U::zero() {
+                                continue;
+                            }
+                            let dst_row = i / rpl;
+                            let sd = sub_dot[i % rpl];
+                            row_acc[dst_row] = row_acc[dst_row].add(&rw.mul(&sd));
+                        }
+                    } else {
+                        for (i, &rw) in row_w.iter().enumerate() {
+                            if rw == U::zero() {
+                                continue;
+                            }
+                            let base = i * cols;
+                            for (col, &cw) in col_w.iter().enumerate() {
+                                if cw == U::zero() {
                                     continue;
                                 }
+                                let idx = base + col;
                                 let row_idx = idx >> k;
-                                acc[row_idx] =
-                                    acc[row_idx].add(&w.mul(&eq_col_scaled[idx & col_mask]));
+                                row_acc[row_idx] = row_acc[row_idx]
+                                    .add(&rw.mul(&cw).mul(&eq_col_scaled[idx & col_mask]));
                             }
-                            acc
-                        },
-                    )
-                    .reduce(
-                        || vec![U::zero(); num_rows],
-                        |mut a_acc, b_acc| {
-                            for (dst, src) in a_acc.iter_mut().zip(b_acc.iter()) {
+                        }
+                    }
+                }
+                LinearClaimForm::Elem4Sparse { elems, basis } => {
+                    if row_width >= 4 && (row_width & 3) == 0 {
+                        let elem_width = row_width / 4;
+                        let elem_mask = elem_width - 1;
+                        let ek = k - 2;
+                        let mut eq_elem_scaled = vec![U::zero(); elem_width];
+                        for e in 0..elem_width {
+                            let base = 4 * e;
+                            let mut acc = U::zero();
+                            for d in 0..4 {
+                                acc = acc.add(&basis[d].mul(&eq_col_scaled[base + d]));
+                            }
+                            eq_elem_scaled[e] = acc;
+                        }
+                        #[cfg(feature = "parallel")]
+                        if elems.len() >= 16_384 {
+                            use rayon::prelude::*;
+                            let local_acc = elems
+                                .par_chunks(16_384)
+                                .fold(
+                                    || vec![U::zero(); num_rows],
+                                    |mut acc, chunk| {
+                                        for &(elem_idx, coeff) in chunk {
+                                            if coeff == U::zero() {
+                                                continue;
+                                            }
+                                            let row_idx = elem_idx >> ek;
+                                            acc[row_idx] = acc[row_idx]
+                                                .add(&coeff.mul(&eq_elem_scaled[elem_idx & elem_mask]));
+                                        }
+                                        acc
+                                    },
+                                )
+                                .reduce(
+                                    || vec![U::zero(); num_rows],
+                                    |mut a_acc, b_acc| {
+                                        for (dst, src) in a_acc.iter_mut().zip(b_acc.iter()) {
+                                            *dst = dst.add(src);
+                                        }
+                                        a_acc
+                                    },
+                                );
+                            for (dst, src) in row_acc.iter_mut().zip(local_acc.iter()) {
                                 *dst = dst.add(src);
                             }
-                            a_acc
-                        },
-                    );
-                for (dst, src) in row_acc.iter_mut().zip(local_acc.iter()) {
-                    *dst = dst.add(src);
+                            continue;
+                        }
+                        for &(elem_idx, coeff) in elems {
+                            if coeff == U::zero() {
+                                continue;
+                            }
+                            let row_idx = elem_idx >> ek;
+                            row_acc[row_idx] = row_acc[row_idx]
+                                .add(&coeff.mul(&eq_elem_scaled[elem_idx & elem_mask]));
+                        }
+                    } else {
+                        c.for_each_weight(|idx, w| {
+                            let row_idx = idx >> k;
+                            row_acc[row_idx] =
+                                row_acc[row_idx].add(&w.mul(&eq_col_scaled[idx & col_mask]));
+                        });
+                    }
                 }
-                continue;
-            }
-            for &(idx, w) in &c.weights {
-                if w == U::zero() {
-                    continue;
+                LinearClaimForm::Elem4Outer {
+                    base_elem,
+                    row_w,
+                    col_w,
+                    basis,
+                    ..
+                } => {
+                    let cols = col_w.len();
+                    if row_width >= 4 && (row_width & 3) == 0 && cols > 0 {
+                        let elem_width = row_width / 4;
+                        let elem_mask = elem_width - 1;
+                        let ek = k - 2;
+                        let mut eq_elem_scaled = vec![U::zero(); elem_width];
+                        for e in 0..elem_width {
+                            let base = 4 * e;
+                            let mut acc = U::zero();
+                            for d in 0..4 {
+                                acc = acc.add(&basis[d].mul(&eq_col_scaled[base + d]));
+                            }
+                            eq_elem_scaled[e] = acc;
+                        }
+                        if base_elem % elem_width == 0
+                            && cols >= elem_width
+                            && cols % elem_width == 0
+                        {
+                            let base_row = base_elem / elem_width;
+                            let blocks = cols / elem_width;
+                            let mut block_dot = vec![U::zero(); blocks];
+                            for b in 0..blocks {
+                                let mut d = U::zero();
+                                let off = b * elem_width;
+                                for e in 0..elem_width {
+                                    d = d.add(&col_w[off + e].mul(&eq_elem_scaled[e]));
+                                }
+                                block_dot[b] = d;
+                            }
+                            for (s, &rw) in row_w.iter().enumerate() {
+                                if rw == U::zero() {
+                                    continue;
+                                }
+                                let dst_row = base_row + s * blocks;
+                                for b in 0..blocks {
+                                    row_acc[dst_row + b] =
+                                        row_acc[dst_row + b].add(&rw.mul(&block_dot[b]));
+                                }
+                            }
+                        } else if base_elem % elem_width == 0
+                            && elem_width > cols
+                            && elem_width % cols == 0
+                        {
+                            let base_row = base_elem / elem_width;
+                            let rpl = elem_width / cols;
+                            let mut sub_dot = vec![U::zero(); rpl];
+                            for r in 0..rpl {
+                                let mut d = U::zero();
+                                let off = r * cols;
+                                for e in 0..cols {
+                                    d = d.add(&col_w[e].mul(&eq_elem_scaled[off + e]));
+                                }
+                                sub_dot[r] = d;
+                            }
+                            for (s, &rw) in row_w.iter().enumerate() {
+                                if rw == U::zero() {
+                                    continue;
+                                }
+                                let dst_row = base_row + s / rpl;
+                                row_acc[dst_row] =
+                                    row_acc[dst_row].add(&rw.mul(&sub_dot[s % rpl]));
+                            }
+                        } else {
+                            for (s, &rw) in row_w.iter().enumerate() {
+                                if rw == U::zero() {
+                                    continue;
+                                }
+                                let row_base = base_elem + s * cols;
+                                for (t, &cw) in col_w.iter().enumerate() {
+                                    if cw == U::zero() {
+                                        continue;
+                                    }
+                                    let elem_idx = row_base + t;
+                                    let row_idx = elem_idx >> ek;
+                                    row_acc[row_idx] = row_acc[row_idx]
+                                        .add(&rw.mul(&cw).mul(&eq_elem_scaled[elem_idx & elem_mask]));
+                                }
+                            }
+                        }
+                    } else {
+                        c.for_each_weight(|idx, w| {
+                            let row_idx = idx >> k;
+                            row_acc[row_idx] =
+                                row_acc[row_idx].add(&w.mul(&eq_col_scaled[idx & col_mask]));
+                        });
+                    }
                 }
-                let row_idx = idx >> k;
-                row_acc[row_idx] = row_acc[row_idx].add(&w.mul(&eq_col_scaled[idx & col_mask]));
             }
         }
         for (row_idx, w) in row_acc.into_iter().enumerate() {

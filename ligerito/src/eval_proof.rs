@@ -30,15 +30,231 @@ pub struct EvalClaim<T: BinaryFieldElement> {
     pub value: T,
 }
 
+/// Representation of a [`LinearClaim`]'s weight vector so structured claims
+/// (`ring_switch` outer products and `GF(2^128)`-over-`GF(2^32)` basis expansions)
+/// never materialize millions of explicit `(index, weight)` pairs on the verifier.
+#[derive(Clone, Debug)]
+pub enum LinearClaimForm<U: BinaryFieldElement> {
+    /// Explicit sparse list of `(index, weight)` pairs.
+    Sparse(Vec<(usize, U)>),
+    /// Outer product: `W[i * col_w.len() + k] = row_w[i] * col_w[k]`.
+    OuterProduct {
+        row_w: Vec<U>,
+        col_w: Vec<U>,
+        logical_len: usize,
+    },
+    /// Basis-expanded sparse elements: `W[4 * elem_idx + d] = coeff * basis[d]`.
+    Elem4Sparse {
+        elems: Vec<(usize, U)>,
+        basis: [U; 4],
+    },
+    /// Basis-expanded outer product:
+    /// `W[4 * (base_elem + s * col_w.len() + t) + d] = row_w[s] * col_w[t] * basis[d]`.
+    Elem4Outer {
+        base_elem: usize,
+        row_w: Vec<U>,
+        col_w: Vec<U>,
+        basis: [U; 4],
+        logical_len: usize,
+    },
+}
+
 /// A general linear / multilinear evaluation claim over extension field `U`:
-/// proves `Σ_{(index, weight) ∈ weights} weight · P[index] == value`.
+/// proves `Σ_{(index, weight)} weight · P[index] == value`.
 ///
-/// Subsumes point evaluations (`weights = [(idx, 1)]`) and arbitrary multilinear
-/// sub-table openings `Ã(r) = Σ_x eq(r, x) · P[offset(x)]`.
+/// Subsumes point evaluations, sparse linear claims, and structured factored/basis-expanded
+/// claims with identical Fiat-Shamir transcripts to their expanded sparse form.
 #[derive(Clone, Debug)]
 pub struct LinearClaim<U: BinaryFieldElement> {
-    pub weights: Vec<(usize, U)>,
+    pub form: LinearClaimForm<U>,
     pub value: U,
+}
+
+impl<U: BinaryFieldElement> LinearClaim<U> {
+    /// Construct an explicit sparse linear claim.
+    pub fn sparse(weights: Vec<(usize, U)>, value: U) -> Self {
+        Self {
+            form: LinearClaimForm::Sparse(weights),
+            value,
+        }
+    }
+
+    /// Construct a factored outer-product linear claim `W[i * cols + k] = row_w[i] * col_w[k]`.
+    pub fn outer_product(row_w: Vec<U>, col_w: Vec<U>, value: U) -> Self {
+        let rw_nnz = row_w.iter().filter(|&&x| x != U::zero()).count();
+        let cw_nnz = col_w.iter().filter(|&&x| x != U::zero()).count();
+        Self {
+            form: LinearClaimForm::OuterProduct {
+                row_w,
+                col_w,
+                logical_len: rw_nnz * cw_nnz,
+            },
+            value,
+        }
+    }
+
+    /// Construct a basis-expanded sparse element claim `W[4 * elem + d] = coeff * basis[d]`.
+    /// Callers must pass only entries with `coeff != 0` (preserving duplicates if any)
+    /// so `logical_len() == elems.len() * 4` matches the expanded sparse form identically.
+    pub fn elem4_sparse(elems: Vec<(usize, U)>, basis: [U; 4], value: U) -> Self {
+        Self {
+            form: LinearClaimForm::Elem4Sparse { elems, basis },
+            value,
+        }
+    }
+
+    /// Construct a basis-expanded outer-product claim
+    /// `W[4 * (base_elem + s * cols + t) + d] = row_w[s] * col_w[t] * basis[d]`.
+    pub fn elem4_outer(
+        base_elem: usize,
+        row_w: Vec<U>,
+        col_w: Vec<U>,
+        basis: [U; 4],
+        value: U,
+    ) -> Self {
+        let rw_nnz = row_w.iter().filter(|&&x| x != U::zero()).count();
+        let cw_nnz = col_w.iter().filter(|&&x| x != U::zero()).count();
+        let b_nnz = basis.iter().filter(|&&x| x != U::zero()).count();
+        Self {
+            form: LinearClaimForm::Elem4Outer {
+                base_elem,
+                row_w,
+                col_w,
+                basis,
+                logical_len: rw_nnz * cw_nnz * b_nnz,
+            },
+            value,
+        }
+    }
+
+    /// Exact logical weight count matching the fully materialized sparse representation
+    /// (absorbed into Fiat-Shamir for zero-change transcript compatibility).
+    pub fn logical_len(&self) -> usize {
+        match &self.form {
+            LinearClaimForm::Sparse(w) => w.len(),
+            LinearClaimForm::OuterProduct { logical_len, .. } => *logical_len,
+            LinearClaimForm::Elem4Sparse { elems, basis } => {
+                let b_nnz = basis.iter().filter(|&&x| x != U::zero()).count();
+                elems.len() * b_nnz
+            }
+            LinearClaimForm::Elem4Outer { logical_len, .. } => *logical_len,
+        }
+    }
+
+    /// Returns `true` iff every non-zero index referenced by this claim is `< poly_len`.
+    pub fn check_bounds(&self, poly_len: usize) -> bool {
+        match &self.form {
+            LinearClaimForm::Sparse(w) => w.iter().all(|&(idx, _)| idx < poly_len),
+            LinearClaimForm::OuterProduct { row_w, col_w, .. } => {
+                let cols = col_w.len();
+                if cols == 0 || !col_w.iter().any(|&x| x != U::zero()) {
+                    return true;
+                }
+                row_w
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &rw)| rw != U::zero())
+                    .all(|(i, _)| {
+                        i.checked_mul(cols)
+                            .and_then(|b| b.checked_add(cols))
+                            .map(|end| end <= poly_len)
+                            .unwrap_or(false)
+                    })
+            }
+            LinearClaimForm::Elem4Sparse { elems, .. } => elems.iter().all(|&(e, _)| {
+                e.checked_mul(4)
+                    .and_then(|b| b.checked_add(4))
+                    .map(|end| end <= poly_len)
+                    .unwrap_or(false)
+            }),
+            LinearClaimForm::Elem4Outer {
+                base_elem,
+                row_w,
+                col_w,
+                ..
+            } => {
+                if row_w.is_empty() || col_w.is_empty() {
+                    return true;
+                }
+                let span = match row_w.len().checked_mul(col_w.len()) {
+                    Some(s) => s,
+                    None => return false,
+                };
+                base_elem
+                    .checked_add(span)
+                    .and_then(|e| e.checked_mul(4))
+                    .map(|end| end <= poly_len)
+                    .unwrap_or(false)
+            }
+        }
+    }
+
+    /// Visit every non-zero `(index, weight)` pair represented by this claim (used by provers).
+    pub fn for_each_weight(&self, mut f: impl FnMut(usize, U)) {
+        match &self.form {
+            LinearClaimForm::Sparse(w) => {
+                for &(idx, wt) in w {
+                    if wt != U::zero() {
+                        f(idx, wt);
+                    }
+                }
+            }
+            LinearClaimForm::OuterProduct { row_w, col_w, .. } => {
+                let cols = col_w.len();
+                for (i, &rw) in row_w.iter().enumerate() {
+                    if rw == U::zero() {
+                        continue;
+                    }
+                    let base = i * cols;
+                    for (k, &cw) in col_w.iter().enumerate() {
+                        if cw != U::zero() {
+                            f(base + k, rw.mul(&cw));
+                        }
+                    }
+                }
+            }
+            LinearClaimForm::Elem4Sparse { elems, basis } => {
+                for &(e, coeff) in elems {
+                    if coeff == U::zero() {
+                        continue;
+                    }
+                    let base = e * 4;
+                    for d in 0..4 {
+                        if basis[d] != U::zero() {
+                            f(base + d, coeff.mul(&basis[d]));
+                        }
+                    }
+                }
+            }
+            LinearClaimForm::Elem4Outer {
+                base_elem,
+                row_w,
+                col_w,
+                basis,
+                ..
+            } => {
+                let cols = col_w.len();
+                for (s, &rw) in row_w.iter().enumerate() {
+                    if rw == U::zero() {
+                        continue;
+                    }
+                    let row_base = base_elem + s * cols;
+                    for (t, &cw) in col_w.iter().enumerate() {
+                        if cw == U::zero() {
+                            continue;
+                        }
+                        let coeff = rw.mul(&cw);
+                        let base = (row_base + t) * 4;
+                        for d in 0..4 {
+                            if basis[d] != U::zero() {
+                                f(base + d, coeff.mul(&basis[d]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Bind linear evaluation claims into the Fiat-Shamir transcript before sampling batching `alphas`.
@@ -53,7 +269,7 @@ pub(crate) fn absorb_linear_claims<U: BinaryFieldElement>(
     for c in claims {
         fs.absorb_bytes(
             b"ligerito-v1-linear-claim-len",
-            &(c.weights.len() as u64).to_le_bytes(),
+            &(c.logical_len() as u64).to_le_bytes(),
         );
         fs.absorb_elem(c.value);
     }

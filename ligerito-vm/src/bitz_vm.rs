@@ -2936,7 +2936,7 @@ fn build_factor_consistency_claim(
     let a3 = a2.mul(&alpha);
     let a4 = a3.mul(&alpha);
 
-    let mut weights: Vec<(usize, F)> = Vec::new();
+    let mut elems: Vec<(usize, F)> = Vec::new();
     let mut const_rhs = F::zero();
     let mut if_w = vec![F::zero(); NUM_IF * l2];
 
@@ -2944,7 +2944,9 @@ fn build_factor_consistency_claim(
     let mut add_eq = |f_idx: usize, rhs_const: F, if_terms: &[(usize, F)], t: usize| {
         let coeff = p_pow;
         p_pow = p_pow.mul(&chi);
-        push_elem_weights(&mut weights, f_idx, coeff, b_basis);
+        if coeff != F::zero() {
+            elems.push((f_idx, coeff));
+        }
         const_rhs = const_rhs.add(&coeff.mul(&rhs_const));
         for &(slot, c) in if_terms {
             if_w[slot * l2 + t] = if_w[slot * l2 + t].add(&coeff.mul(&c));
@@ -3132,7 +3134,7 @@ fn build_factor_consistency_claim(
     // Subtract interface column weights into the same linear claim!
     for i in 0..if_w.len() {
         if if_w[i] != F::zero() {
-            push_elem_weights(&mut weights, lay.if_off + i, if_w[i], b_basis);
+            elems.push((lay.if_off + i, if_w[i]));
         }
     }
 
@@ -3140,11 +3142,11 @@ fn build_factor_consistency_claim(
     #[cfg(debug_assertions)]
     if let Some(e) = e_opt {
         let mut lhs = F::zero();
-        for &(limb, w) in &weights {
-            let fi = limb / 4;
-            let li = limb % 4;
+        for &(fi, coeff) in &elems {
             let d = decompose_bits_128(e[fi]);
-            lhs = lhs.add(&w.mul(&F::from(T::from(d[li]))));
+            for li in 0..4 {
+                lhs = lhs.add(&coeff.mul(&b_basis[li]).mul(&F::from(T::from(d[li]))));
+            }
         }
         debug_assert_eq!(lhs, const_rhs, "cm2 factor consistency claim mismatch");
     }
@@ -3152,10 +3154,7 @@ fn build_factor_consistency_claim(
     let _ = e_opt;
 
     (
-        LinearClaim {
-            weights,
-            value: const_rhs,
-        },
+        LinearClaim::elem4_sparse(elems, *b_basis, const_rhs),
         p_pow,
     )
 }
@@ -3261,7 +3260,7 @@ fn prove_gp_steps(
 
     // Note `prev_p` at `k == 0` is constant `1`!
     let mut prev_const = F::zero();
-    let mut weights = Vec::new();
+    let mut elems = Vec::with_capacity(6 * m);
     for side in 0..2 {
         let p_off = if side == 0 { lay.ws_p_off } else { lay.rs_p_off };
         let f_off = if side == 0 { lay.ws_f_off } else { lay.rs_f_off };
@@ -3269,11 +3268,17 @@ fn prove_gp_steps(
             let er = eq_r[side * m + k];
             if k == 0 {
                 prev_const = prev_const.add(&er);
-            } else {
-                push_elem_weights(&mut weights, p_off + k - 1, er, &b);
+            } else if er != F::zero() {
+                elems.push((p_off + k - 1, er));
             }
-            push_elem_weights(&mut weights, p_off + k, c_batch.mul(&er), &b);
-            push_elem_weights(&mut weights, f_off + k, c2.mul(&er), &b);
+            let ce = c_batch.mul(&er);
+            if ce != F::zero() {
+                elems.push((p_off + k, ce));
+            }
+            let c2e = c2.mul(&er);
+            if c2e != F::zero() {
+                elems.push((f_off + k, c2e));
+            }
         }
     }
     let val_ = finals[0]
@@ -3285,10 +3290,7 @@ fn prove_gp_steps(
             rounds,
             finals: finals.map(val),
         },
-        [LinearClaim {
-            weights,
-            value: val_,
-        }],
+        [LinearClaim::elem4_sparse(elems, b, val_)],
     )
 }
 
@@ -3327,7 +3329,7 @@ fn verify_gp_steps(
     let b = beta();
     let eq_r = eq_table(&r_pts);
     let mut prev_const = F::zero();
-    let mut weights = Vec::new();
+    let mut elems = Vec::with_capacity(6 * m);
     for side in 0..2 {
         let p_off = if side == 0 { lay.ws_p_off } else { lay.rs_p_off };
         let f_off = if side == 0 { lay.ws_f_off } else { lay.rs_f_off };
@@ -3335,21 +3337,24 @@ fn verify_gp_steps(
             let er = eq_r[side * m + k];
             if k == 0 {
                 prev_const = prev_const.add(&er);
-            } else {
-                push_elem_weights(&mut weights, p_off + k - 1, er, &b);
+            } else if er != F::zero() {
+                elems.push((p_off + k - 1, er));
             }
-            push_elem_weights(&mut weights, p_off + k, c_batch.mul(&er), &b);
-            push_elem_weights(&mut weights, f_off + k, c2.mul(&er), &b);
+            let ce = c_batch.mul(&er);
+            if ce != F::zero() {
+                elems.push((p_off + k, ce));
+            }
+            let c2e = c2.mul(&er);
+            if c2e != F::zero() {
+                elems.push((f_off + k, c2e));
+            }
         }
     }
     let val_ = finals[0]
         .add(&prev_const)
         .add(&c_batch.mul(&finals[1]))
         .add(&c2.mul(&finals[2]));
-    Some(LinearClaim {
-        weights,
-        value: val_,
-    })
+    Some(LinearClaim::elem4_sparse(elems, b, val_))
 }
 
 fn bitz_context(stmt: &Statement, final_pc: u32, rts: &[u32], romts: &[u32], ramts: &[u32]) -> [u8; 32] {
@@ -3675,13 +3680,14 @@ pub fn prove_vm_bitz_with_rate_profiled(
                             );
                             drop(p);
                             // Check final products match: ws_prod[m-1] == rs_prod[m-1]
-                            let mut eq_prod_w = Vec::new();
-                            push_elem_weights(&mut eq_prod_w, lay.ws_p_off + lay.m - 1, F::one(), &b_basis);
-                            push_elem_weights(&mut eq_prod_w, lay.rs_p_off + lay.m - 1, F::one(), &b_basis);
-                            let eq_prod_cl = LinearClaim {
-                                weights: eq_prod_w,
-                                value: F::zero(),
-                            };
+                            let eq_prod_cl = LinearClaim::elem4_sparse(
+                                vec![
+                                    (lay.ws_p_off + lay.m - 1, F::one()),
+                                    (lay.rs_p_off + lay.m - 1, F::one()),
+                                ],
+                                b_basis,
+                                F::zero(),
+                            );
 
                             // Running-product step zerocheck
                             let p = prof::start("cm2: gp steps zerocheck");
@@ -3706,23 +3712,15 @@ pub fn prove_vm_bitz_with_rate_profiled(
                             absorb_f(fs2, b"bitz-vm-if-cc", &if_col_claims);
                             let r_if_lane: Vec<F> = (0..r2).map(|_| chal(fs2)).collect();
                             let eq_if = eq_table(&r_if_lane);
-                            let mut if_w = Vec::new();
-                            for s in 0..NUM_IF {
-                                for t in 0..l2 {
-                                    push_elem_weights(
-                                        &mut if_w,
-                                        lay.if_off + s * l2 + t,
-                                        b_pows[s].mul(&eq_if[t]),
-                                        &b_basis,
-                                    );
-                                }
-                            }
                             let if_val = (0..l2)
                                 .fold(F::zero(), |acc, t| acc.add(&eq_if[t].mul(&if_col_claims[t])));
-                            let if_cm2_cl = LinearClaim {
-                                weights: if_w,
-                                value: if_val,
-                            };
+                            let if_cm2_cl = LinearClaim::elem4_outer(
+                                lay.if_off,
+                                b_pows.to_vec(),
+                                eq_if,
+                                b_basis,
+                                if_val,
+                            );
 
                             drop(p);
                             let cm2_claims_ms = t_cm2_claims.elapsed_ms();
@@ -4097,23 +4095,14 @@ pub async fn prove_vm_bitz_with_rate_webgpu_profiled_async(
                                 chi,
                                 &b_basis,
                             );
-                            let mut eq_prod_w = Vec::new();
-                            push_elem_weights(
-                                &mut eq_prod_w,
-                                lay_ref.ws_p_off + lay_ref.m - 1,
-                                F::one(),
-                                &b_basis,
+                            let eq_prod_cl = LinearClaim::elem4_sparse(
+                                vec![
+                                    (lay_ref.ws_p_off + lay_ref.m - 1, F::one()),
+                                    (lay_ref.rs_p_off + lay_ref.m - 1, F::one()),
+                                ],
+                                b_basis,
+                                F::zero(),
                             );
-                            push_elem_weights(
-                                &mut eq_prod_w,
-                                lay_ref.rs_p_off + lay_ref.m - 1,
-                                F::one(),
-                                &b_basis,
-                            );
-                            let eq_prod_cl = LinearClaim {
-                                weights: eq_prod_w,
-                                value: F::zero(),
-                            };
 
                             let (gp_proof, [gp_cl]) = prove_gp_steps(lay_ref, &e, &mut fs2);
 
@@ -4133,24 +4122,16 @@ pub async fn prove_vm_bitz_with_rate_webgpu_profiled_async(
                             absorb_f(&mut fs2, b"bitz-vm-if-cc", &if_col_claims);
                             let r_if_lane: Vec<F> = (0..r2).map(|_| chal(&mut fs2)).collect();
                             let eq_if = eq_table(&r_if_lane);
-                            let mut if_w = Vec::new();
-                            for s in 0..NUM_IF {
-                                for t in 0..l2 {
-                                    push_elem_weights(
-                                        &mut if_w,
-                                        lay_ref.if_off + s * l2 + t,
-                                        b_pows[s].mul(&eq_if[t]),
-                                        &b_basis,
-                                    );
-                                }
-                            }
                             let if_val = (0..l2).fold(F::zero(), |acc, t| {
                                 acc.add(&eq_if[t].mul(&if_col_claims[t]))
                             });
-                            let if_cm2_cl = LinearClaim {
-                                weights: if_w,
-                                value: if_val,
-                            };
+                            let if_cm2_cl = LinearClaim::elem4_outer(
+                                lay_ref.if_off,
+                                b_pows.to_vec(),
+                                eq_if,
+                                b_basis,
+                                if_val,
+                            );
 
                             let cm2_claims_ms = t_cm2_claims.elapsed_ms();
                             let t_cm2_open_start = Timer::now();
@@ -4614,23 +4595,14 @@ fn verify_vm_bitz_with_shape(
                         chi,
                         &b_basis,
                     );
-                    let mut eq_prod_w = Vec::new();
-                    push_elem_weights(
-                        &mut eq_prod_w,
-                        shape.lay.ws_p_off + shape.lay.m - 1,
-                        F::one(),
-                        &b_basis,
+                    let eq_prod_cl = LinearClaim::elem4_sparse(
+                        vec![
+                            (shape.lay.ws_p_off + shape.lay.m - 1, F::one()),
+                            (shape.lay.rs_p_off + shape.lay.m - 1, F::one()),
+                        ],
+                        b_basis,
+                        F::zero(),
                     );
-                    push_elem_weights(
-                        &mut eq_prod_w,
-                        shape.lay.rs_p_off + shape.lay.m - 1,
-                        F::one(),
-                        &b_basis,
-                    );
-                    let eq_prod_cl = LinearClaim {
-                        weights: eq_prod_w,
-                        value: F::zero(),
-                    };
                     let gp_cl = verify_gp_steps(&shape.lay, &proof.gp_proof, fs2)?;
 
                     let batch_if = chal(fs2);
@@ -4644,23 +4616,15 @@ fn verify_vm_bitz_with_shape(
                     absorb_f(fs2, b"bitz-vm-if-cc", &if_col_claims);
                     let r_if_lane: Vec<F> = (0..shape.r2).map(|_| chal(fs2)).collect();
                     let eq_if = eq_table(&r_if_lane);
-                    let mut if_w = Vec::new();
-                    for s in 0..NUM_IF {
-                        for t in 0..shape.l2 {
-                            push_elem_weights(
-                                &mut if_w,
-                                shape.lay.if_off + s * shape.l2 + t,
-                                b_pows[s].mul(&eq_if[t]),
-                                &b_basis,
-                            );
-                        }
-                    }
                     let if_val = (0..shape.l2)
                         .fold(F::zero(), |acc, t| acc.add(&eq_if[t].mul(&if_col_claims[t])));
-                    let if_cm2_cl = LinearClaim {
-                        weights: if_w,
-                        value: if_val,
-                    };
+                    let if_cm2_cl = LinearClaim::elem4_outer(
+                        shape.lay.if_off,
+                        b_pows.to_vec(),
+                        eq_if,
+                        b_basis,
+                        if_val,
+                    );
                     Some(vec![fac_cl, eq_prod_cl, gp_cl, if_cm2_cl])
                 },
             );

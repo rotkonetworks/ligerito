@@ -84,9 +84,9 @@ mod tests {
         let claim = ring_switch_claim(&z, &c, l1, l2, alpha, gamma);
 
         let mut lhs = F::zero();
-        for &(idx, w) in &claim.weights {
+        claim.for_each_weight(|idx, w| {
             lhs = lhs.add(&w.mul(&F::from(packed[idx])));
-        }
+        });
         assert_eq!(lhs, claim.value);
 
         let mut bad_c = c;

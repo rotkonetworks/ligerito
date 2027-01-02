@@ -405,10 +405,7 @@ where
     fs.absorb_root(&cm_0.root);
     let root_bytes = cm_0_root.root.unwrap_or([0u8; 32]);
     let (claims, aux) = select_claims(&mut fs, &root_bytes)?;
-    if claims
-        .iter()
-        .any(|c| c.weights.iter().any(|(idx, _)| *idx >= poly.len()))
-    {
+    if claims.iter().any(|c| !c.check_bounds(poly.len())) {
         return Err(crate::LigeritoError::InvalidProof);
     }
     absorb_linear_claims(&mut fs, &claims);
@@ -430,10 +427,7 @@ where
         let mut row_slot: Vec<Option<usize>> = vec![None; num_rows];
         let mut active_rows: Vec<(usize, Vec<U>, Vec<U>)> = Vec::new();
         for (claim, &alpha) in claims.iter().zip(alphas.iter()) {
-            for &(idx, w) in &claim.weights {
-                if w == U::zero() {
-                    continue;
-                }
+            claim.for_each_weight(|idx, w| {
                 let contrib = alpha.mul(&w);
                 let row_idx = idx >> k;
                 let col_idx = idx & col_mask;
@@ -450,7 +444,7 @@ where
                     row_slot[row_idx] = Some(active_rows.len());
                     active_rows.push((row_idx, v_row, q_row));
                 }
-            }
+            });
         }
 
         let mut rho = Vec::with_capacity(k);
@@ -661,10 +655,7 @@ where
     let p = prof::start("select_claims (caller)");
     let (claims, aux) = select_claims(&mut fs, &root_bytes)?;
     drop(p);
-    if claims
-        .iter()
-        .any(|c| c.weights.iter().any(|(idx, _)| *idx >= poly.len()))
-    {
+    if claims.iter().any(|c| !c.check_bounds(poly.len())) {
         return Err(crate::LigeritoError::InvalidProof);
     }
     if use_eval_claim_domain && claims.is_empty() {
@@ -692,10 +683,7 @@ where
         let mut row_slot: Vec<Option<usize>> = vec![None; num_rows];
         let mut active_rows: Vec<(usize, Vec<U>, Vec<U>)> = Vec::new();
         for (claim, &alpha) in claims.iter().zip(alphas.iter()) {
-            for &(idx, w) in &claim.weights {
-                if w == U::zero() {
-                    continue;
-                }
+            claim.for_each_weight(|idx, w| {
                 let contrib = alpha.mul(&w);
                 let row_idx = idx >> k;
                 let col_idx = idx & col_mask;
@@ -712,7 +700,7 @@ where
                     row_slot[row_idx] = Some(active_rows.len());
                     active_rows.push((row_idx, v_row, q_row));
                 }
-            }
+            });
         }
 
         let mut rho = Vec::with_capacity(k);

@@ -745,10 +745,7 @@ impl WebGpuProver {
         let root_bytes = cm_0_root.root.unwrap_or([0u8; 32]);
 
         let (mut fs, claims, aux) = select_claims(fs, root_bytes).await?;
-        if claims
-            .iter()
-            .any(|c| c.weights.iter().any(|(idx, _)| *idx >= poly.len()))
-        {
+        if claims.iter().any(|c| !c.check_bounds(poly.len())) {
             return Err(LigeritoError::InvalidProof.into());
         }
         absorb_linear_claims(&mut fs, &claims);
@@ -771,10 +768,7 @@ impl WebGpuProver {
             let mut row_slot: Vec<Option<usize>> = vec![None; num_rows];
             let mut active_rows: Vec<(usize, Vec<U>, Vec<U>)> = Vec::new();
             for (claim, &alpha) in claims.iter().zip(alphas.iter()) {
-                for &(idx, w) in &claim.weights {
-                    if w == U::zero() {
-                        continue;
-                    }
+                claim.for_each_weight(|idx, w| {
                     let contrib = alpha.mul(&w);
                     let row_idx = idx >> k;
                     let col_idx = idx & col_mask;
@@ -791,7 +785,7 @@ impl WebGpuProver {
                         row_slot[row_idx] = Some(active_rows.len());
                         active_rows.push((row_idx, v_row, q_row));
                     }
-                }
+                });
             }
 
             let mut rho = Vec::with_capacity(k);

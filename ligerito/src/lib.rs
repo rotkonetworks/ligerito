@@ -221,7 +221,7 @@ pub use transcript::{
 pub use security::{AdmissionError, AdmissionPolicy, MAX_GRIND_BITS};
 #[cfg(feature = "std")]
 pub use security::{admit, analyze_grinded, queries_for_bits_udr_grinded};
-pub use eval_proof::{EvalClaim, EvalSumcheckRound, LinearClaim};
+pub use eval_proof::{EvalClaim, EvalSumcheckRound, LinearClaim, LinearClaimForm};
 pub use verifier::{
     max_proof_bytes_for_config, verify, verify_blake3, verify_complete, verify_complete_blake3,
     verify_complete_sha256, verify_debug, verify_sha256, verify_with_evaluations,

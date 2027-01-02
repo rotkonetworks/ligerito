@@ -563,7 +563,7 @@ mod tests {
                 for &(idx, w) in &weights {
                     val = val.add(&w.mul(&BinaryElem128::from(poly[idx])));
                 }
-                Ok((vec![LinearClaim { weights, value: val }], val))
+                Ok((vec![LinearClaim::sparse(weights, val)], val))
             },
         )
         .unwrap();
@@ -578,10 +578,7 @@ mod tests {
                 let weights: Vec<(usize, BinaryElem128)> = (0..256)
                     .map(|i| (layout.private_index(i), fs.get_challenge::<BinaryElem128>()))
                     .collect();
-                Some(vec![LinearClaim {
-                    weights,
-                    value: claimed_val,
-                }])
+                Some(vec![LinearClaim::sparse(weights, claimed_val)])
             },
         )
         .unwrap();
@@ -598,10 +595,7 @@ mod tests {
                 let weights: Vec<(usize, BinaryElem128)> = (0..256)
                     .map(|i| (layout.private_index(i), fs.get_challenge::<BinaryElem128>()))
                     .collect();
-                Some(vec![LinearClaim {
-                    weights,
-                    value: forged_val,
-                }])
+                Some(vec![LinearClaim::sparse(weights, forged_val)])
             },
         )
         .unwrap();
