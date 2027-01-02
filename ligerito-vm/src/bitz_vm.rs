@@ -20,7 +20,10 @@ use ligerito::{
     verify_grinded_with_post_commit_linear_claims, AdmissionPolicy, FiatShamir,
     GrindedLigeritoProof, LinearClaim, Transcript, MAX_GRIND_BITS,
 };
-use ligerito_binary_fields::{BinaryElem128 as F, BinaryElem32 as T, BinaryFieldElement};
+use ligerito_binary_fields::{
+    simd::{carryless_mul_128_full, reduce_gf128},
+    BinaryElem128 as F, BinaryElem32 as T, BinaryFieldElement, BinaryPoly256,
+};
 use ligerito_bitz::gkr::{eq_eval, eq_table};
 use ligerito_bitz::ring_switch::{beta, decompose_bits_128, fe, ring_switch_claim, val};
 use ligerito_bitz::{
@@ -573,33 +576,137 @@ fn interpolate_deg3_f(g: &[F; 4], r: F) -> F {
     out
 }
 
-fn fold_f(arr: &[F], r: F) -> Vec<F> {
-    let one_m = F::one().add(&r);
-    #[cfg(feature = "parallel")]
-    if arr.len() / 2 >= 1024 {
-        return arr
-            .par_chunks_exact(2)
-            .map(|p| p[0].mul(&one_m).add(&p[1].mul(&r)))
-            .collect();
-    }
-    arr.chunks_exact(2)
-        .map(|p| p[0].mul(&one_m).add(&p[1].mul(&r)))
-        .collect()
+/// Unreduced 256-bit polynomial accumulator for GF(2^128) sumcheck inner loops.
+#[derive(Copy, Clone, Default)]
+struct Acc256 {
+    hi: u128,
+    lo: u128,
 }
 
-fn fold_f_into(src: &[F], dst: &mut [F], half: usize, one_m: F, r: F) {
+impl Acc256 {
+    #[inline(always)]
+    fn add_mul(&mut self, a: F, b: F) {
+        let (hi, lo) = carryless_mul_128_full(a.poly(), b.poly()).split();
+        self.hi ^= hi.value();
+        self.lo ^= lo.value();
+    }
+
+    #[cfg(feature = "parallel")]
+    #[inline(always)]
+    fn merge(&mut self, other: Self) {
+        self.hi ^= other.hi;
+        self.lo ^= other.lo;
+    }
+
+    #[inline(always)]
+    fn reduce(self) -> F {
+        F::from_poly(reduce_gf128(BinaryPoly256::from_parts(self.hi, self.lo)))
+    }
+}
+
+#[inline(always)]
+fn fold_pair_f(a: F, b: F, r: F) -> F {
+    if a == b {
+        a
+    } else {
+        a.add(&a.add(&b).mul(&r))
+    }
+}
+
+fn fold_f_into(src: &[F], dst: &mut [F], half: usize, r: F) {
     #[cfg(feature = "parallel")]
     if half >= 1024 {
         dst[..half]
             .par_iter_mut()
             .zip(src[..2 * half].par_chunks_exact(2))
             .for_each(|(out, p)| {
-                *out = p[0].mul(&one_m).add(&p[1].mul(&r));
+                *out = fold_pair_f(p[0], p[1], r);
             });
         return;
     }
     for i in 0..half {
-        dst[i] = src[2 * i].mul(&one_m).add(&src[2 * i + 1].mul(&r));
+        dst[i] = fold_pair_f(src[2 * i], src[2 * i + 1], r);
+    }
+}
+
+fn fold_cols5_into(src: &[Vec<F>; 5], dst: &mut [Vec<F>; 5], half: usize, r: F) {
+    let [s0, s1, s2, s3, s4] = src;
+    let [d0, d1, d2, d3, d4] = dst;
+    #[cfg(feature = "parallel")]
+    if half >= 1024 {
+        const CHUNK: usize = 512;
+        d0[..half]
+            .par_chunks_mut(CHUNK)
+            .zip(d1[..half].par_chunks_mut(CHUNK))
+            .zip(d2[..half].par_chunks_mut(CHUNK))
+            .zip(d3[..half].par_chunks_mut(CHUNK))
+            .zip(d4[..half].par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(ci, ((((o0, o1), o2), o3), o4))| {
+                let base = ci * CHUNK;
+                let len = o0.len();
+                for j in 0..len {
+                    let idx = (base + j) * 2;
+                    o0[j] = fold_pair_f(s0[idx], s0[idx + 1], r);
+                    o1[j] = fold_pair_f(s1[idx], s1[idx + 1], r);
+                    o2[j] = fold_pair_f(s2[idx], s2[idx + 1], r);
+                    o3[j] = fold_pair_f(s3[idx], s3[idx + 1], r);
+                    o4[j] = fold_pair_f(s4[idx], s4[idx + 1], r);
+                }
+            });
+        return;
+    }
+    for i in 0..half {
+        let idx = 2 * i;
+        d0[i] = fold_pair_f(s0[idx], s0[idx + 1], r);
+        d1[i] = fold_pair_f(s1[idx], s1[idx + 1], r);
+        d2[i] = fold_pair_f(s2[idx], s2[idx + 1], r);
+        d3[i] = fold_pair_f(s3[idx], s3[idx + 1], r);
+        d4[i] = fold_pair_f(s4[idx], s4[idx + 1], r);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_cols4_into(
+    s0: &[F],
+    s1: &[F],
+    s2: &[F],
+    s3: &[F],
+    d0: &mut [F],
+    d1: &mut [F],
+    d2: &mut [F],
+    d3: &mut [F],
+    half: usize,
+    r: F,
+) {
+    #[cfg(feature = "parallel")]
+    if half >= 1024 {
+        const CHUNK: usize = 512;
+        d0[..half]
+            .par_chunks_mut(CHUNK)
+            .zip(d1[..half].par_chunks_mut(CHUNK))
+            .zip(d2[..half].par_chunks_mut(CHUNK))
+            .zip(d3[..half].par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(ci, (((o0, o1), o2), o3))| {
+                let base = ci * CHUNK;
+                let len = o0.len();
+                for j in 0..len {
+                    let idx = (base + j) * 2;
+                    o0[j] = fold_pair_f(s0[idx], s0[idx + 1], r);
+                    o1[j] = fold_pair_f(s1[idx], s1[idx + 1], r);
+                    o2[j] = fold_pair_f(s2[idx], s2[idx + 1], r);
+                    o3[j] = fold_pair_f(s3[idx], s3[idx + 1], r);
+                }
+            });
+        return;
+    }
+    for i in 0..half {
+        let idx = 2 * i;
+        d0[i] = fold_pair_f(s0[idx], s0[idx + 1], r);
+        d1[i] = fold_pair_f(s1[idx], s1[idx + 1], r);
+        d2[i] = fold_pair_f(s2[idx], s2[idx + 1], r);
+        d3[i] = fold_pair_f(s3[idx], s3[idx + 1], r);
     }
 }
 
@@ -2337,6 +2444,48 @@ const BW_ROWS: [usize; 5] = [RS1_VAL, OP_B, XOR_OUT, AND_OUT, OR_OUT];
 
 /// Prove `(xor + rs1 + op_b) + lam*(rs1*op_b + and) + lam^2*(or + xor + and) == 0`
 /// across all `32 * l2` bit positions directly on `cm_1`'s committed bit matrix `bits`.
+#[inline(always)]
+fn eval_bw_h(cols: &[Vec<F>; 5], idx0: usize, lam: F, lam2: F) -> [F; 3] {
+    let idx1 = idx0 + 1;
+    let a0 = cols[0][idx0];
+    let da = cols[0][idx1].add(&a0);
+    let b0 = cols[1][idx0];
+    let db = cols[1][idx1].add(&b0);
+    let x0 = cols[2][idx0];
+    let dx = cols[2][idx1].add(&x0);
+    let n0 = cols[3][idx0];
+    let dn = cols[3][idx1].add(&n0);
+    let o0 = cols[4][idx0];
+    let do_ = cols[4][idx1].add(&o0);
+
+    let f1_0 = x0.add(&a0).add(&b0);
+    let df1 = dx.add(&da).add(&db);
+    let f3_0 = o0.add(&x0).add(&n0);
+    let df3 = do_.add(&dx).add(&dn);
+
+    let lin0 = f1_0.add(&lam2.mul(&f3_0));
+    let dlin = df1.add(&lam2.mul(&df3));
+    let lin2 = lin0.add(&mul_x_f(dlin));
+    let lin3 = lin2.add(&dlin);
+
+    let f2_0 = a0.mul(&b0).add(&n0);
+    let a2 = a0.add(&mul_x_f(da));
+    let b2 = b0.add(&mul_x_f(db));
+    let n2 = n0.add(&mul_x_f(dn));
+    let f2_2 = a2.mul(&b2).add(&n2);
+
+    let a3 = a2.add(&da);
+    let b3 = b2.add(&db);
+    let n3 = n2.add(&dn);
+    let f2_3 = a3.mul(&b3).add(&n3);
+
+    [
+        lin0.add(&lam.mul(&f2_0)),
+        lin2.add(&lam.mul(&f2_2)),
+        lin3.add(&lam.mul(&f2_3)),
+    ]
+}
+
 fn prove_bitwise_zerocheck(
     bits: &[u8],
     l1: usize,
@@ -2351,52 +2500,77 @@ fn prove_bitwise_zerocheck(
     let lam = chal(fs);
     let lam2 = lam.mul(&lam);
     let tau: Vec<F> = (0..n_vars).map(|_| chal(fs)).collect();
-    let mut eq = eq_table(&tau);
-    let p2 = fe(2);
-    let p3 = fe(3);
+    // `eq_table` is LSB-first: `tau[..r2]` are lane LSBs `c` and `tau[r2..]` are bit MSBs `b`,
+    // so `eq[b * l2 + c] == eq_bit[b] * eq_lane[c]`.
+    let mut eq_lane = eq_table(&tau[..r2]);
+    let mut eq_bit = eq_table(&tau[r2..]);
 
     let mut claim = F::zero();
     let mut rounds = Vec::with_capacity(n_vars);
     let mut r_pts = Vec::with_capacity(n_vars);
 
     // Round 0 directly from packed u8 `bits` (each column's 32 bit-rows are contiguous of length
-    // `total = 32 * l2`, so pair `(2*i, 2*i+1)` works uniformly for both `l2 >= 2` and `l2 == 1`).
-    // Since all 3 bitwise relations hold at every bit position:
+    // `total = 32 * l2`). Since all 3 bitwise relations hold at every bit position:
     //   f1(X) = 0, f3(X) = 0 identically (linear with roots at 0, 1),
-    //   f2(X) = (da & db) * X * (X + 1), which equals (da & db) * p2 * p3 at both p2 and p3.
+    //   f2(X) = (da & db) * X * (X + 1), which equals (da & db) * fe(6) at both x=2 and x=3.
     let half0 = total / 2;
     let a_bits = &bits[BW_ROWS[0] * total..(BW_ROWS[0] + 1) * total];
     let b_bits = &bits[BW_ROWS[1] * total..(BW_ROWS[1] + 1) * total];
-    let eval_pair0 = |i: usize| -> [F; 2] {
-        let da = (a_bits[2 * i] ^ a_bits[2 * i + 1]) & 1;
-        let db = (b_bits[2 * i] ^ b_bits[2 * i + 1]) & 1;
-        if (da & db) != 0 {
-            [eq[2 * i], eq[2 * i + 1]]
+    let acc_e = if r2 > 0 {
+        let lane_half0 = l2 / 2;
+        let eval_bit_row0 = |b: usize| -> [F; 2] {
+            let row_off = b * l2;
+            let a_row = &a_bits[row_off..row_off + l2];
+            let b_row = &b_bits[row_off..row_off + l2];
+            let mut re0 = F::zero();
+            let mut re1 = F::zero();
+            for j in 0..lane_half0 {
+                let da = a_row[2 * j] ^ a_row[2 * j + 1];
+                let db = b_row[2 * j] ^ b_row[2 * j + 1];
+                if ((da & db) & 1) != 0 {
+                    re0 = re0.add(&eq_lane[2 * j]);
+                    re1 = re1.add(&eq_lane[2 * j + 1]);
+                }
+            }
+            let eb = eq_bit[b];
+            [re0.mul(&eb), re1.mul(&eb)]
+        };
+        #[cfg(feature = "parallel")]
+        if half0 >= 512 {
+            (0..n_bits).into_par_iter().map(eval_bit_row0).reduce(
+                || [F::zero(); 2],
+                |x, y| [x[0].add(&y[0]), x[1].add(&y[1])],
+            )
         } else {
-            [F::zero(), F::zero()]
+            (0..n_bits).map(eval_bit_row0).fold(
+                [F::zero(); 2],
+                |x, y| [x[0].add(&y[0]), x[1].add(&y[1])],
+            )
         }
-    };
-    #[cfg(feature = "parallel")]
-    let acc_e = if half0 >= 512 {
-        (0..half0).into_par_iter().map(eval_pair0).reduce(
-            || [F::zero(); 2],
-            |x, y| [x[0].add(&y[0]), x[1].add(&y[1])],
-        )
+        #[cfg(not(feature = "parallel"))]
+        {
+            (0..n_bits).map(eval_bit_row0).fold(
+                [F::zero(); 2],
+                |x, y| [x[0].add(&y[0]), x[1].add(&y[1])],
+            )
+        }
     } else {
-        (0..half0).map(eval_pair0).fold(
-            [F::zero(); 2],
-            |x, y| [x[0].add(&y[0]), x[1].add(&y[1])],
-        )
+        let mut acc = [F::zero(); 2];
+        for i in 0..half0 {
+            let da = a_bits[2 * i] ^ a_bits[2 * i + 1];
+            let db = b_bits[2 * i] ^ b_bits[2 * i + 1];
+            if ((da & db) & 1) != 0 {
+                acc[0] = acc[0].add(&eq_bit[2 * i]);
+                acc[1] = acc[1].add(&eq_bit[2 * i + 1]);
+            }
+        }
+        acc
     };
-    #[cfg(not(feature = "parallel"))]
-    let acc_e = (0..half0).map(eval_pair0).fold(
-        [F::zero(); 2],
-        |x, y| [x[0].add(&y[0]), x[1].add(&y[1])],
-    );
     let acc_de = acc_e[0].add(&acc_e[1]);
-    let scale0 = lam.mul(&p2.mul(&p3));
-    let g2 = acc_e[0].add(&acc_de.mul(&p2)).mul(&scale0);
-    let g3 = acc_e[0].add(&acc_de.mul(&p3)).mul(&scale0);
+    let scale0 = lam.mul(&fe(6));
+    let e2_0 = acc_e[0].add(&mul_x_f(acc_de));
+    let g2 = e2_0.mul(&scale0);
+    let g3 = e2_0.add(&acc_de).mul(&scale0);
     let g0_round = [F::zero(), F::zero(), g2, g3];
     debug_assert_eq!(g0_round[0].add(&g0_round[1]), claim);
     absorb_f(fs, b"bitz-vm-bw-round", &g0_round);
@@ -2422,70 +2596,57 @@ fn prove_bitwise_zerocheck(
             .map(|p| lut0[(((p[0] & 1) << 1) | (p[1] & 1)) as usize])
             .collect()
     });
-    let mut eq_next = vec![F::zero(); half0];
-    fold_f_into(&eq, &mut eq_next, half0, one_m0, r0);
-    std::mem::swap(&mut eq, &mut eq_next);
+    let mut cols_next: [Vec<F>; 5] = std::array::from_fn(|_| vec![F::zero(); half0 / 2]);
+    let mut eq_lane_next = vec![F::zero(); l2 / 2];
+    let mut eq_bit_next = vec![F::zero(); n_bits / 2];
+    if r2 > 0 {
+        fold_f_into(&eq_lane, &mut eq_lane_next, l2 / 2, r0);
+        std::mem::swap(&mut eq_lane, &mut eq_lane_next);
+    } else {
+        fold_f_into(&eq_bit, &mut eq_bit_next, half0, r0);
+        std::mem::swap(&mut eq_bit, &mut eq_bit_next);
+    }
+    let mut cur_lane_len = if r2 > 0 { l2 / 2 } else { 1 };
     let mut cur_len = half0;
-    let mut col_scratch = vec![F::zero(); half0 / 2];
 
-    for _ in 1..n_vars {
+    // Rounds `1..r2`: fold only `eq_lane` and pull `eq_bit[b]` once per bit-row `b`.
+    for _ in 1..r2 {
+        let lane_half = cur_lane_len / 2;
         let half = cur_len / 2;
-        let eval_pair = |i: usize| -> [F; 3] {
-            let a0 = cols[0][2 * i];
-            let da = cols[0][2 * i + 1].add(&a0);
-            let b0 = cols[1][2 * i];
-            let db = cols[1][2 * i + 1].add(&b0);
-            let x0 = cols[2][2 * i];
-            let dx = cols[2][2 * i + 1].add(&x0);
-            let n0 = cols[3][2 * i];
-            let dn = cols[3][2 * i + 1].add(&n0);
-            let o0 = cols[4][2 * i];
-            let do_ = cols[4][2 * i + 1].add(&o0);
-            let e0 = eq[2 * i];
-            let de = eq[2 * i + 1].add(&e0);
-            let f1_0 = x0.add(&a0).add(&b0);
-            let f2_0 = a0.mul(&b0).add(&n0);
-            let f3_0 = o0.add(&x0).add(&n0);
-            let g0 = e0.mul(&f1_0.add(&lam.mul(&f2_0)).add(&lam2.mul(&f3_0)));
-
-            let a2 = a0.add(&da.mul(&p2));
-            let b2 = b0.add(&db.mul(&p2));
-            let x2 = x0.add(&dx.mul(&p2));
-            let n2 = n0.add(&dn.mul(&p2));
-            let o2 = o0.add(&do_.mul(&p2));
-            let e2 = e0.add(&de.mul(&p2));
-            let f1_2 = x2.add(&a2).add(&b2);
-            let f2_2 = a2.mul(&b2).add(&n2);
-            let f3_2 = o2.add(&x2).add(&n2);
-            let g2 = e2.mul(&f1_2.add(&lam.mul(&f2_2)).add(&lam2.mul(&f3_2)));
-
-            let a3 = a0.add(&da.mul(&p3));
-            let b3 = b0.add(&db.mul(&p3));
-            let x3 = x0.add(&dx.mul(&p3));
-            let n3 = n0.add(&dn.mul(&p3));
-            let o3 = o0.add(&do_.mul(&p3));
-            let e3 = e0.add(&de.mul(&p3));
-            let f1_3 = x3.add(&a3).add(&b3);
-            let f2_3 = a3.mul(&b3).add(&n3);
-            let f3_3 = o3.add(&x3).add(&n3);
-            let g3 = e3.mul(&f1_3.add(&lam.mul(&f2_3)).add(&lam2.mul(&f3_3)));
-
-            [g0, g2, g3]
+        let eval_bit_row = |b: usize| -> [F; 3] {
+            let row_base = b * cur_lane_len;
+            let mut row_acc = [Acc256::default(); 3];
+            for j in 0..lane_half {
+                let [h0, h2, h3] = eval_bw_h(&cols, row_base + 2 * j, lam, lam2);
+                let e0 = eq_lane[2 * j];
+                let de = eq_lane[2 * j + 1].add(&e0);
+                let e2 = e0.add(&mul_x_f(de));
+                let e3 = e2.add(&de);
+                row_acc[0].add_mul(e0, h0);
+                row_acc[1].add_mul(e2, h2);
+                row_acc[2].add_mul(e3, h3);
+            }
+            let eb = eq_bit[b];
+            [
+                row_acc[0].reduce().mul(&eb),
+                row_acc[1].reduce().mul(&eb),
+                row_acc[2].reduce().mul(&eb),
+            ]
         };
         #[cfg(feature = "parallel")]
         let acc = if half >= 512 {
-            (0..half).into_par_iter().map(eval_pair).reduce(
+            (0..n_bits).into_par_iter().map(eval_bit_row).reduce(
                 || [F::zero(); 3],
                 |x, y| [x[0].add(&y[0]), x[1].add(&y[1]), x[2].add(&y[2])],
             )
         } else {
-            (0..half).map(eval_pair).fold(
+            (0..n_bits).map(eval_bit_row).fold(
                 [F::zero(); 3],
                 |x, y| [x[0].add(&y[0]), x[1].add(&y[1]), x[2].add(&y[2])],
             )
         };
         #[cfg(not(feature = "parallel"))]
-        let acc = (0..half).map(eval_pair).fold(
+        let acc = (0..n_bits).map(eval_bit_row).fold(
             [F::zero(); 3],
             |x, y| [x[0].add(&y[0]), x[1].add(&y[1]), x[2].add(&y[2])],
         );
@@ -2496,13 +2657,52 @@ fn prove_bitwise_zerocheck(
         claim = interpolate_deg3_f(&g, rj);
         rounds.push(g.map(val));
         r_pts.push(rj);
-        let one_m = F::one().add(&rj);
-        for c in &mut cols {
-            fold_f_into(c, &mut col_scratch, half, one_m, rj);
-            std::mem::swap(c, &mut col_scratch);
+
+        fold_cols5_into(&cols, &mut cols_next, half, rj);
+        std::mem::swap(&mut cols, &mut cols_next);
+        fold_f_into(&eq_lane, &mut eq_lane_next, lane_half, rj);
+        std::mem::swap(&mut eq_lane, &mut eq_lane_next);
+        cur_lane_len = lane_half;
+        cur_len = half;
+    }
+
+    // At round `r2`, fold the scalar `eq_lane[0]` into `eq_bit`, then run rounds `r2..n_vars`.
+    if r2 > 0 {
+        let lane_scalar = eq_lane[0];
+        for eb in &mut eq_bit {
+            *eb = eb.mul(&lane_scalar);
         }
-        fold_f_into(&eq, &mut eq_next, half, one_m, rj);
-        std::mem::swap(&mut eq, &mut eq_next);
+    }
+    for round in r2.max(1)..n_vars {
+        let half = cur_len / 2;
+        let mut acc = [Acc256::default(); 3];
+        for i in 0..half {
+            let [h0, h2, h3] = eval_bw_h(&cols, 2 * i, lam, lam2);
+            let e0 = eq_bit[2 * i];
+            let de = eq_bit[2 * i + 1].add(&e0);
+            let e2 = e0.add(&mul_x_f(de));
+            let e3 = e2.add(&de);
+            acc[0].add_mul(e0, h0);
+            acc[1].add_mul(e2, h2);
+            acc[2].add_mul(e3, h3);
+        }
+        let g0 = acc[0].reduce();
+        let g2 = acc[1].reduce();
+        let g3 = acc[2].reduce();
+        let g = [g0, claim.add(&g0), g2, g3];
+        debug_assert_eq!(g[0].add(&g[1]), claim);
+        absorb_f(fs, b"bitz-vm-bw-round", &g);
+        let rj = chal(fs);
+        claim = interpolate_deg3_f(&g, rj);
+        rounds.push(g.map(val));
+        r_pts.push(rj);
+
+        fold_cols5_into(&cols, &mut cols_next, half, rj);
+        std::mem::swap(&mut cols, &mut cols_next);
+        if round + 1 < n_vars {
+            fold_f_into(&eq_bit, &mut eq_bit_next, half, rj);
+            std::mem::swap(&mut eq_bit, &mut eq_bit_next);
+        }
         cur_len = half;
     }
 
@@ -3273,9 +3473,102 @@ fn prove_gp_steps(
     let mut claim = F::zero();
     let mut rounds = Vec::with_capacity(n_vars);
     let mut r_pts = Vec::with_capacity(n_vars);
-    for _ in 0..n_vars {
-        let half = eq.len() / 2;
-        let eval_pair = |i: usize| -> [F; 3] {
+
+    // Round 0 shortcut: since `cur_p[i] == prev_p[i] * fac[i]` at every index,
+    //   P_i(0) = P_i(1) = 0, and P_i(2) = P_i(3) = dp * df * fe(6).
+    let half0 = total / 2;
+    let eval_pair0 = |acc: &mut [Acc256; 2], i: usize| {
+        let p0 = prev_p[2 * i];
+        let dp = prev_p[2 * i + 1].add(&p0);
+        if dp == F::zero() {
+            return;
+        }
+        let f0 = fac[2 * i];
+        let df = fac[2 * i + 1].add(&f0);
+        if df == F::zero() {
+            return;
+        }
+        let dpdf = dp.mul(&df);
+        let e0 = eq[2 * i];
+        let de = eq[2 * i + 1].add(&e0);
+        let ev2 = e0.add(&mul_x_f(de));
+        let ev3 = ev2.add(&de);
+        acc[0].add_mul(ev2, dpdf);
+        acc[1].add_mul(ev3, dpdf);
+    };
+    #[cfg(feature = "parallel")]
+    let acc0 = if half0 >= 512 {
+        (0..half0)
+            .into_par_iter()
+            .fold(
+                || [Acc256::default(); 2],
+                |mut acc, i| {
+                    eval_pair0(&mut acc, i);
+                    acc
+                },
+            )
+            .reduce(
+                || [Acc256::default(); 2],
+                |mut x, y| {
+                    x[0].merge(y[0]);
+                    x[1].merge(y[1]);
+                    x
+                },
+            )
+    } else {
+        let mut acc = [Acc256::default(); 2];
+        for i in 0..half0 {
+            eval_pair0(&mut acc, i);
+        }
+        acc
+    };
+    #[cfg(not(feature = "parallel"))]
+    let acc0 = {
+        let mut acc = [Acc256::default(); 2];
+        for i in 0..half0 {
+            eval_pair0(&mut acc, i);
+        }
+        acc
+    };
+    let s6 = fe(6);
+    let g0_round = [
+        F::zero(),
+        F::zero(),
+        acc0[0].reduce().mul(&s6),
+        acc0[1].reduce().mul(&s6),
+    ];
+    debug_assert_eq!(g0_round[0].add(&g0_round[1]), claim);
+    absorb_f(fs, b"bitz-vm-gp-round", &g0_round);
+    let r0 = chal(fs);
+    claim = interpolate_deg3_f(&g0_round, r0);
+    rounds.push(g0_round.map(val));
+    r_pts.push(r0);
+
+    let mut prev_p_next = vec![F::zero(); half0];
+    let mut cur_p_next = vec![F::zero(); half0];
+    let mut fac_next = vec![F::zero(); half0];
+    let mut eq_next = vec![F::zero(); half0];
+    fold_cols4_into(
+        &prev_p,
+        &cur_p,
+        &fac,
+        &eq,
+        &mut prev_p_next,
+        &mut cur_p_next,
+        &mut fac_next,
+        &mut eq_next,
+        half0,
+        r0,
+    );
+    std::mem::swap(&mut prev_p, &mut prev_p_next);
+    std::mem::swap(&mut cur_p, &mut cur_p_next);
+    std::mem::swap(&mut fac, &mut fac_next);
+    std::mem::swap(&mut eq, &mut eq_next);
+    let mut cur_len = half0;
+
+    for _ in 1..n_vars {
+        let half = cur_len / 2;
+        let eval_pair = |acc: &mut [Acc256; 3], i: usize| {
             let p0 = prev_p[2 * i];
             let dp = prev_p[2 * i + 1].add(&p0);
             let c0 = cur_p[2 * i];
@@ -3284,50 +3577,87 @@ fn prove_gp_steps(
             let df = fac[2 * i + 1].add(&f0);
             let e0 = eq[2 * i];
             let de = eq[2 * i + 1].add(&e0);
-            let g0 = e0.mul(&c0.add(&p0.mul(&f0)));
+            let h0 = c0.add(&p0.mul(&f0));
 
             let pv2 = p0.add(&mul_x_f(dp));
             let cv2 = c0.add(&mul_x_f(dc));
             let fv2 = f0.add(&mul_x_f(df));
             let ev2 = e0.add(&mul_x_f(de));
-            let g2 = ev2.mul(&cv2.add(&pv2.mul(&fv2)));
+            let h2 = cv2.add(&pv2.mul(&fv2));
 
             let pv3 = pv2.add(&dp);
             let cv3 = cv2.add(&dc);
             let fv3 = fv2.add(&df);
             let ev3 = ev2.add(&de);
-            let g3 = ev3.mul(&cv3.add(&pv3.mul(&fv3)));
+            let h3 = cv3.add(&pv3.mul(&fv3));
 
-            [g0, g2, g3]
+            acc[0].add_mul(e0, h0);
+            acc[1].add_mul(ev2, h2);
+            acc[2].add_mul(ev3, h3);
         };
         #[cfg(feature = "parallel")]
         let acc = if half >= 512 {
-            (0..half).into_par_iter().map(eval_pair).reduce(
-                || [F::zero(); 3],
-                |x, y| [x[0].add(&y[0]), x[1].add(&y[1]), x[2].add(&y[2])],
-            )
+            (0..half)
+                .into_par_iter()
+                .fold(
+                    || [Acc256::default(); 3],
+                    |mut acc, i| {
+                        eval_pair(&mut acc, i);
+                        acc
+                    },
+                )
+                .reduce(
+                    || [Acc256::default(); 3],
+                    |mut x, y| {
+                        x[0].merge(y[0]);
+                        x[1].merge(y[1]);
+                        x[2].merge(y[2]);
+                        x
+                    },
+                )
         } else {
-            (0..half).map(eval_pair).fold(
-                [F::zero(); 3],
-                |x, y| [x[0].add(&y[0]), x[1].add(&y[1]), x[2].add(&y[2])],
-            )
+            let mut acc = [Acc256::default(); 3];
+            for i in 0..half {
+                eval_pair(&mut acc, i);
+            }
+            acc
         };
         #[cfg(not(feature = "parallel"))]
-        let acc = (0..half).map(eval_pair).fold(
-            [F::zero(); 3],
-            |x, y| [x[0].add(&y[0]), x[1].add(&y[1]), x[2].add(&y[2])],
-        );
-        let g = [acc[0], claim.add(&acc[0]), acc[1], acc[2]];
+        let acc = {
+            let mut acc = [Acc256::default(); 3];
+            for i in 0..half {
+                eval_pair(&mut acc, i);
+            }
+            acc
+        };
+        let g0 = acc[0].reduce();
+        let g2 = acc[1].reduce();
+        let g3 = acc[2].reduce();
+        let g = [g0, claim.add(&g0), g2, g3];
         debug_assert_eq!(g[0].add(&g[1]), claim);
         absorb_f(fs, b"bitz-vm-gp-round", &g);
         let rj = chal(fs);
         claim = interpolate_deg3_f(&g, rj);
         rounds.push(g.map(val));
         r_pts.push(rj);
-        prev_p = fold_f(&prev_p, rj);
-        cur_p = fold_f(&cur_p, rj);
-        fac = fold_f(&fac, rj);
-        eq = fold_f(&eq, rj);
+
+        fold_cols4_into(
+            &prev_p,
+            &cur_p,
+            &fac,
+            &eq,
+            &mut prev_p_next,
+            &mut cur_p_next,
+            &mut fac_next,
+            &mut eq_next,
+            half,
+            rj,
+        );
+        std::mem::swap(&mut prev_p, &mut prev_p_next);
+        std::mem::swap(&mut cur_p, &mut cur_p_next);
+        std::mem::swap(&mut fac, &mut fac_next);
+        std::mem::swap(&mut eq, &mut eq_next);
+        cur_len = half;
     }
     let finals = [prev_p[0], cur_p[0], fac[0]];
     absorb_f(fs, b"bitz-vm-gp-finals", &finals);
